@@ -1,0 +1,850 @@
+import type { ClientOptions, Sink } from 'graphql-ws';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { UploadResponse } from './chat-v2.transport.ts';
+import type { ChatEvent } from './chat.type.ts';
+
+import { getFailureReason } from './chat-transport.error.ts';
+import { ChatV2Transport, toChatV2Error, toSendKey } from './chat-v2.transport.ts';
+
+const ME = { id: 'user-1', name: 'Linh' };
+const REMOTE_ID = '11111111-1111-4111-8111-111111111111';
+const API = 'http://api.test';
+
+interface Call {
+    operationName: string;
+    variables: { input?: Record<string, unknown> };
+    headers: Record<string, string>;
+    credentials?: RequestCredentials;
+}
+
+type Handler = (call: Call) => unknown;
+
+function ok(field: string, result: unknown) {
+    return { data: { [field]: { success: true, message: 'OK', result } } };
+}
+
+function graphqlError(code: string, message: string) {
+    return { errors: [{ message, extensions: { code } }] };
+}
+
+function remoteMessage(id: string, sequence: string, extra: Record<string, unknown> = {}) {
+    return {
+        id,
+        authorId: 'agent-7',
+        authorName: 'An',
+        kind: 'AGENT',
+        sequence,
+        sentAt: '2026-11-27T03:00:00.000Z',
+        contentFormat: 'PLAIN',
+        body: `body ${id}`,
+        attachments: [],
+        ...extra,
+    };
+}
+
+function conversation(extra: Record<string, unknown> = {}) {
+    return {
+        id: REMOTE_ID,
+        channel: 'GENERAL',
+        orderId: null,
+        latestMessageSequence: '01M6J7ZHW00000000000000002',
+        lastMessageAt: '2026-11-27T03:00:00.000Z',
+        lastReadSequence: '01M6J7ZHW00000000000000001',
+        unreadCount: 1,
+        unreadCountCapped: false,
+        ...extra,
+    };
+}
+
+class FakeBackend {
+    calls: Call[] = [];
+    assetReads: Array<{ url: string; init?: RequestInit | undefined }> = [];
+    handlers = new Map<string, Handler>();
+
+    constructor() {
+        this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
+        this.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
+            uploadAvailable: true,
+            formats: ['JPEG', 'PNG'],
+            maxAttachments: 3,
+            maxBytes: 4 * 1024 * 1024,
+        }));
+    }
+
+    on(operationName: string, handler: Handler) {
+        this.handlers.set(operationName, handler);
+    }
+
+    count(operationName: string) {
+        return this.calls.filter(call => call.operationName === operationName).length;
+    }
+
+    last(operationName: string) {
+        return this.calls.filter(call => call.operationName === operationName).at(-1)!;
+    }
+
+    fetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+
+        if (!url.endsWith('/graphql')) {
+            this.assetReads.push({ url, init });
+
+            return new Response('image-bytes', { status: 200 });
+        }
+
+        const body = JSON.parse(String(init?.body)) as { operationName: string; variables: Call['variables'] };
+        const call: Call = {
+            operationName: body.operationName,
+            variables: body.variables,
+            headers: init?.headers as Record<string, string>,
+            ...(init?.credentials ? { credentials: init.credentials } : {}),
+        };
+
+        this.calls.push(call);
+
+        const handler = this.handlers.get(body.operationName);
+
+        if (!handler) {
+            throw new Error(`No handler for ${body.operationName}`);
+        }
+
+        return new Response(JSON.stringify(handler(call)), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+}
+
+class FakeWs {
+    options?: ClientOptions;
+    subscriptions: Array<{ payload: { query: string; variables?: Record<string, unknown> | null }; sink: Sink; disposed: boolean }> = [];
+    disposed = false;
+
+    create = (options: ClientOptions) => {
+        this.options = options;
+
+        return {
+            subscribe: (payload: { query: string; variables?: Record<string, unknown> | null }, sink: Sink) => {
+                const entry = { payload, sink, disposed: false };
+
+                this.subscriptions.push(entry);
+
+                return () => {
+                    entry.disposed = true;
+                };
+            },
+            dispose: async () => {
+                this.disposed = true;
+            },
+        };
+    };
+
+    get active() {
+        return this.subscriptions.filter(entry => !entry.disposed);
+    }
+
+    signal(kind: string, sequence: string | null = null) {
+        this.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind, conversationId: REMOTE_ID, sequence } } });
+    }
+}
+
+async function flush() {
+    for (let index = 0; index < 10; index += 1) {
+        await Promise.resolve();
+        await new Promise(resolve => setTimeout(resolve, 0));
+    }
+}
+
+describe('ChatV2Transport', () => {
+    let backend: FakeBackend;
+    let ws: FakeWs;
+    let uploads: Array<{ url: string; file: File }>;
+    let uploadResponses: UploadResponse[];
+    let events: ChatEvent[];
+    let transport: ChatV2Transport;
+
+    beforeEach(() => {
+        backend = new FakeBackend();
+        ws = new FakeWs();
+        uploads = [];
+        uploadResponses = [];
+        events = [];
+        transport = new ChatV2Transport({
+            graphqlUrl: `${API}/graphql`,
+            graphqlWsUrl: 'ws://api.test/graphql',
+            apiOrigin: `${API}/`,
+            fetch: backend.fetch,
+            createWsClient: ws.create,
+            uploadBytes: async (url, file, onProgress) => {
+                uploads.push({ url, file });
+                onProgress(1);
+
+                return uploadResponses.shift() ?? { status: 204 };
+            },
+            sleep: async () => undefined,
+        });
+        transport.subscribe(event => events.push(event));
+    });
+
+    afterEach(() => {
+        transport.disconnect();
+        vi.useRealTimers();
+    });
+
+    describe('connect', () => {
+        it('reports chat as unavailable when the backend has it switched off', async () => {
+            backend.on('GetChatV2Conversation', () => graphqlError('CHAT_V2_DISABLED', 'Chat is unavailable.'));
+
+            const error = await transport.connect(ME).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('chatUnavailable');
+        });
+
+        it('takes image limits from the backend media policy', async () => {
+            await transport.connect(ME);
+
+            expect(transport.capabilities.imageMimeTypes).toEqual(['image/jpeg', 'image/png']);
+            expect(transport.capabilities.maxAttachmentBytes).toBe(4 * 1024 * 1024);
+            expect(transport.capabilities.reactions).toBe(false);
+        });
+
+        it('turns images off when uploads are unavailable', async () => {
+            backend.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
+                uploadAvailable: false,
+                formats: ['JPEG'],
+                maxAttachments: 3,
+                maxBytes: 1,
+            }));
+
+            await transport.connect(ME);
+
+            expect(transport.capabilities.images).toBe(false);
+        });
+
+        it('sends every request with cookies and primary consistency, and marks only writes for the write route', async () => {
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: REMOTE_ID, messageId: 'm1', sequence: 's1', sentAt: '2026-11-27T03:00:00.000Z' }));
+            await transport.connect(ME);
+            await transport.sendMessage({ clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, kind: 'text', text: 'hi' });
+
+            const read = backend.last('GetChatV2Conversation');
+            const write = backend.last('SendChatV2Message');
+
+            expect(read.credentials).toBe('include');
+            expect(read.headers['X-Chat-Consistency']).toBe('primary');
+            expect(read.headers['X-Chat-Route']).toBeUndefined();
+            expect(write.headers['X-Chat-Route']).toBe('write');
+        });
+    });
+
+    describe('conversations', () => {
+        it('opens an Order by scope and keeps the UI id stable', async () => {
+            await transport.connect(ME);
+
+            const opened = await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+            expect(opened).toMatchObject({ id: 'ORDER-o-9', kind: 'order', title: 'CNL-9', orderCode: 'CNL-9', unreadCount: 0 });
+            expect(backend.last('GetChatV2Conversation').variables.input).toEqual({ audience: 'CUSTOMER', channel: 'ORDER', orderId: 'o-9' });
+        });
+
+        it('carries the backend read mark and capped unread count', async () => {
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation({ unreadCount: 100, unreadCountCapped: true })));
+            await transport.connect(ME);
+
+            const [general] = await transport.listConversations();
+
+            expect(general).toMatchObject({ unreadCount: 100, unreadCountCapped: true, myLastReadSequence: '01M6J7ZHW00000000000000001' });
+        });
+
+        it('has no history before the first message', async () => {
+            await transport.connect(ME);
+
+            expect(await transport.listMessages(`GENERAL-${ME.id}`)).toEqual({ messages: [], hasMore: false });
+            expect(backend.count('GetChatV2Messages')).toBe(0);
+        });
+    });
+
+    describe('messages', () => {
+        beforeEach(() => {
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation()));
+        });
+
+        it('maps authors: customer messages are mine, agents keep their names', async () => {
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+                items: [
+                    remoteMessage('m1', 's1', { kind: 'CUSTOMER', authorId: 'some-other-id', authorName: null }),
+                    remoteMessage('m2', 's2'),
+                ],
+                nextCursor: null,
+            }));
+            await transport.connect(ME);
+
+            const { messages } = await transport.listMessages(`GENERAL-${ME.id}`);
+
+            expect(messages.map(message => [message.senderId, message.senderName, message.sequence])).toEqual([
+                [ME.id, ME.name, 's1'],
+                ['agent-7', 'An', 's2'],
+            ]);
+        });
+
+        it('turns attachments into protected absolute image URLs', async () => {
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+                items: [remoteMessage('m1', 's1', {
+                    body: '',
+                    attachments: [{ id: 'att-1', byteSize: 10, format: 'PNG', width: 600, height: 300, mime: 'image/png', originalUrl: '/rest/chat-v2/images/att-1?audience=CUSTOMER' }],
+                })],
+                nextCursor: null,
+            }));
+            await transport.connect(ME);
+
+            const [message] = (await transport.listMessages(`GENERAL-${ME.id}`)).messages;
+
+            expect(message?.kind).toBe('image');
+            expect(message?.attachments).toEqual([expect.objectContaining({
+                id: 'att-1',
+                url: `${API}/rest/chat-v2/images/att-1?audience=CUSTOMER`,
+                isProtected: true,
+                width: 600,
+                height: 300,
+            })]);
+        });
+
+        it('pages back with the server cursor for the oldest loaded message', async () => {
+            backend.on('GetChatV2Messages', ({ variables }) => (variables.input?.['cursor']
+                ? ok('chatV2Messages', { items: [remoteMessage('m0', 's0')], nextCursor: null })
+                : ok('chatV2Messages', { items: [remoteMessage('m1', 's1'), remoteMessage('m2', 's2')], nextCursor: 'CURSOR-1' })));
+            await transport.connect(ME);
+
+            const first = await transport.listMessages(`GENERAL-${ME.id}`, { limit: 200 });
+            const older = await transport.listMessages(`GENERAL-${ME.id}`, { beforeId: 'm1' });
+
+            expect(first.hasMore).toBe(true);
+            expect(backend.calls.find(call => call.operationName === 'GetChatV2Messages')?.variables.input?.['limit']).toBe(50);
+            expect(backend.last('GetChatV2Messages').variables.input?.['cursor']).toBe('CURSOR-1');
+            expect(older).toEqual({ messages: [expect.objectContaining({ id: 'm0' })], hasMore: false });
+        });
+
+        it('marks read with the message sequence, and skips a message without one', async () => {
+            backend.on('MarkChatV2Read', () => ok('markChatV2Read', { lastReadSequence: 's2' }));
+            await transport.connect(ME);
+
+            await transport.markRead(`GENERAL-${ME.id}`, { id: 'local', createdAt: '2026-11-27T03:00:00.000Z' });
+            expect(backend.count('MarkChatV2Read')).toBe(0);
+
+            await transport.markRead(`GENERAL-${ME.id}`, { id: 'm2', createdAt: '2026-11-27T03:00:00.000Z', sequence: 's2' });
+            expect(backend.last('MarkChatV2Read').variables.input).toEqual({ audience: 'CUSTOMER', conversationId: REMOTE_ID, sequence: 's2' });
+        });
+    });
+
+    describe('sending', () => {
+        it('starts by scope, then uses the returned conversation id, with the client id as the retry key', async () => {
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: REMOTE_ID, messageId: 'm1', sequence: 's1', sentAt: '2026-11-27T03:00:00.000Z' }));
+            await transport.connect(ME);
+
+            const sent = await transport.sendMessage({ clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, kind: 'text', text: 'hello' });
+
+            expect(backend.last('SendChatV2Message').variables.input).toEqual({
+                audience: 'CUSTOMER',
+                channel: 'GENERAL',
+                sendKey: 'local-1',
+                text: 'hello',
+                attachmentIds: [],
+            });
+            expect(sent).toMatchObject({ id: 'm1', clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, senderId: ME.id, sequence: 's1', delivery: 'sent' });
+
+            await transport.sendMessage({ clientId: 'local-2', conversationId: `GENERAL-${ME.id}`, kind: 'text', text: 'again' });
+
+            expect(backend.last('SendChatV2Message').variables.input).toMatchObject({ conversationId: REMOTE_ID, sendKey: 'local-2' });
+            expect(backend.last('SendChatV2Message').variables.input).not.toHaveProperty('channel');
+        });
+
+        it('sends an image by its uploaded attachment id', async () => {
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: REMOTE_ID, messageId: 'm1', sequence: 's1', sentAt: '2026-11-27T03:00:00.000Z' }));
+            await transport.connect(ME);
+            await transport.sendMessage({
+                clientId: 'local-1',
+                conversationId: `GENERAL-${ME.id}`,
+                kind: 'image',
+                text: '',
+                attachment: { id: 'att-1', url: 'x', name: 'a.png', size: 1, mimeType: 'image/png' },
+            });
+
+            expect(backend.last('SendChatV2Message').variables.input?.['attachmentIds']).toEqual(['att-1']);
+        });
+
+        it('explains an unpaid Order', async () => {
+            backend.on('SendChatV2Message', () => graphqlError('FORBIDDEN', 'Order chat starts after payment.'));
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-1' });
+
+            const error = await transport.sendMessage({ clientId: 'local-1', conversationId: 'ORDER-o-1', kind: 'text', text: 'hi' }).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('orderUnpaid');
+        });
+
+        it('treats a lost connection as temporary, so the same key can be retried', async () => {
+            await transport.connect(ME);
+            backend.fetch = async () => {
+                throw new TypeError('Failed to fetch');
+            };
+
+            const error = await transport.sendMessage({ clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, kind: 'text', text: 'hi' }).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('temporary');
+        });
+
+        it('refuses message kinds the API doesn\'t have', async () => {
+            await transport.connect(ME);
+
+            const error = await transport.sendMessage({ clientId: 'l', conversationId: `GENERAL-${ME.id}`, kind: 'location', text: '', location: { latitude: 1, longitude: 2 } })
+                .catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('invalidInput');
+            expect(backend.count('SendChatV2Message')).toBe(0);
+        });
+    });
+
+    describe('image upload', () => {
+        beforeEach(() => {
+            backend.on('CreateChatV2ImageIntent', () => ok('createChatV2ImageIntent', { id: 'att-1', state: 'UPLOADING' }));
+            backend.on('CompleteChatV2ImageUpload', () => ok('completeChatV2ImageUpload', {
+                id: 'att-1',
+                state: 'READY',
+                byteSize: 99,
+                format: 'PNG',
+                width: 600,
+                height: 300,
+                mime: 'image/png',
+                originalUrl: '/rest/chat-v2/images/att-1?audience=CUSTOMER',
+            }));
+        });
+
+        it('creates an intent, uploads the bytes, then completes it', async () => {
+            const progress: number[] = [];
+
+            await transport.connect(ME);
+
+            const attachment = await transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png', { type: 'image/png' }), percent => progress.push(percent));
+
+            expect(backend.last('CreateChatV2ImageIntent').variables.input).toEqual({ audience: 'CUSTOMER', channel: 'GENERAL' });
+            expect(uploads[0]?.url).toBe(`${API}/rest/chat-v2/images/att-1?audience=CUSTOMER`);
+            expect(backend.last('CompleteChatV2ImageUpload').variables.input).toEqual({ audience: 'CUSTOMER', attachmentId: 'att-1' });
+            expect(attachment).toMatchObject({ id: 'att-1', url: `${API}/rest/chat-v2/images/att-1?audience=CUSTOMER`, isProtected: true, size: 99 });
+            expect(progress.at(-1)).toBe(100);
+        });
+
+        it('retries a busy server on the same intent', async () => {
+            uploadResponses = [{ status: 503, retryAfter: 1 }, { status: 204 }];
+            await transport.connect(ME);
+            await transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png', { type: 'image/png' }), () => undefined);
+
+            expect(uploads).toHaveLength(2);
+            expect(backend.count('CreateChatV2ImageIntent')).toBe(1);
+        });
+
+        it('gives up after three busy answers', async () => {
+            uploadResponses = [{ status: 503 }, { status: 503 }, { status: 503 }];
+            await transport.connect(ME);
+
+            const error = await transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png'), () => undefined).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('temporary');
+            expect(backend.count('CompleteChatV2ImageUpload')).toBe(0);
+        });
+
+        it('reports an expired intent so the retry starts a fresh one', async () => {
+            uploadResponses = [{ status: 409, code: 'UPLOAD_NOT_READY' }];
+            await transport.connect(ME);
+
+            const error = await transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png'), () => undefined).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('attachmentExpired');
+        });
+
+        it('reads a protected image with the login cookie', async () => {
+            await transport.connect(ME);
+
+            const blob = await transport.loadAttachment(`${API}/rest/chat-v2/images/att-1?audience=CUSTOMER`);
+
+            expect(blob.size).toBe('image-bytes'.length);
+            expect(backend.assetReads).toEqual([{ url: `${API}/rest/chat-v2/images/att-1?audience=CUSTOMER`, init: { credentials: 'include' } }]);
+        });
+    });
+
+    describe('live updates', () => {
+        let page: ReturnType<typeof remoteMessage>[];
+
+        beforeEach(() => {
+            page = [remoteMessage('m1', 's1')];
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation()));
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', { items: page, nextCursor: null }));
+        });
+
+        it('listens only while the conversation is watched, with the customer audience', async () => {
+            await transport.connect(ME);
+
+            const release = transport.watch(`GENERAL-${ME.id}`);
+
+            expect(ws.options?.connectionParams).toEqual({ chatV2Audience: 'CUSTOMER' });
+            expect(ws.active).toHaveLength(1);
+            expect(ws.active[0]?.payload.variables).toEqual({ input: { audience: 'CUSTOMER', conversationId: REMOTE_ID } });
+
+            release();
+            expect(ws.active).toHaveLength(0);
+        });
+
+        it('treats the thread\'s first page as history, then announces only new messages', async () => {
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            ws.signal('LISTENER_READY');
+            await flush();
+            // Nothing to compare with before the thread has loaded, so no message refetch yet.
+            expect(backend.count('GetChatV2Messages')).toBe(0);
+
+            await transport.listMessages(`GENERAL-${ME.id}`);
+            await flush();
+            expect(events.filter(event => event.type === 'message:new')).toEqual([]);
+            expect(events).toContainEqual({ type: 'connection', status: 'connected' });
+
+            page = [...page, remoteMessage('m2', 's2')];
+            ws.signal('MESSAGE', 's2');
+            await flush();
+
+            const announced = events.filter(event => event.type === 'message:new');
+
+            expect(announced).toHaveLength(1);
+            expect(announced[0]).toMatchObject({ message: { id: 'm2', conversationId: `GENERAL-${ME.id}` } });
+        });
+
+        it('collapses a burst of hints into one refetch plus one follow-up', async () => {
+            let release: () => void = () => undefined;
+
+            backend.on('GetChatV2Messages', () => {
+                return new Promise<unknown>((resolve) => {
+                    release = () => resolve(ok('chatV2Messages', { items: page, nextCursor: null }));
+                });
+            });
+            backend.fetch = (async (_input, init) => {
+                const body = JSON.parse(String(init?.body)) as { operationName: string; variables: Call['variables'] };
+                const result = await backend.handlers.get(body.operationName)!({ operationName: body.operationName, variables: body.variables, headers: {} });
+
+                backend.calls.push({ operationName: body.operationName, variables: body.variables, headers: {} });
+
+                return new Response(JSON.stringify(result));
+            }) as typeof fetch;
+            transport = new ChatV2Transport({ graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://x', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create });
+            await transport.connect(ME);
+            // The thread's first page; it is the baseline for later refetches.
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', { items: page, nextCursor: null }));
+            await transport.listMessages(`GENERAL-${ME.id}`);
+            backend.on('GetChatV2Messages', () => {
+                return new Promise<unknown>((resolve) => {
+                    release = () => resolve(ok('chatV2Messages', { items: page, nextCursor: null }));
+                });
+            });
+            transport.watch(`GENERAL-${ME.id}`);
+
+            ws.signal('LISTENER_READY');
+            ws.signal('MESSAGE');
+            ws.signal('MESSAGE');
+            ws.signal('MESSAGE');
+            await flush();
+            release();
+            await flush();
+            release();
+            await flush();
+
+            // One for the thread's page, then one refetch plus one follow-up for the burst.
+            expect(backend.count('GetChatV2Messages')).toBe(3);
+        });
+
+        it('announces a message that arrived between the thread\'s first page and the listener', async () => {
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+            ws.signal('LISTENER_READY');
+            await flush();
+
+            const loading = transport.listMessages(`GENERAL-${ME.id}`);
+
+            page = [...page, remoteMessage('m2', 's2')];
+            await loading;
+            await flush();
+
+            expect(events.filter(event => event.type === 'message:new').map(event => event.type === 'message:new' && event.message.id)).toEqual(['m2']);
+        });
+
+        it('pages back after a long gap, so nothing between the old and new messages is skipped', async () => {
+            await transport.connect(ME);
+            await transport.listMessages(`GENERAL-${ME.id}`);
+            transport.watch(`GENERAL-${ME.id}`);
+            backend.on('GetChatV2Messages', ({ variables }) => (variables.input?.['cursor']
+                ? ok('chatV2Messages', { items: [remoteMessage('m1', 's1'), remoteMessage('m2', 's2')], nextCursor: 'C2' })
+                : ok('chatV2Messages', { items: [remoteMessage('m3', 's3'), remoteMessage('m4', 's4')], nextCursor: 'C1' })));
+
+            ws.signal('MESSAGE');
+            await flush();
+
+            expect(events.filter(event => event.type === 'message:new').map(event => event.type === 'message:new' && event.message.id)).toEqual(['m2', 'm3', 'm4']);
+            expect(backend.count('GetChatV2Messages')).toBe(3);
+        });
+
+        it('fails, rather than reporting the end of history, when paging from a message it has no cursor for', async () => {
+            await transport.connect(ME);
+
+            const error = await transport.listMessages(`GENERAL-${ME.id}`, { beforeId: 'local-1' }).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('temporary');
+        });
+
+        it('retries once when a subscription both errors and completes', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            const [first] = ws.active;
+
+            first!.sink.next({ errors: [{ message: 'busy', extensions: { code: 'QUOTA_EXCEEDED' } }] } as never);
+            first!.sink.complete();
+            await vi.advanceTimersByTimeAsync(31_000);
+
+            expect(ws.subscriptions).toHaveLength(2);
+            expect(ws.active).toHaveLength(1);
+        });
+
+        it('replaces "Reconnecting" with a failure when the session ends during a retry', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            ws.active[0]!.sink.error([{ message: 'busy', extensions: { code: 'RETRYABLE_DEPENDENCY' } }]);
+            await vi.advanceTimersByTimeAsync(31_000);
+            ws.active[0]!.sink.error([{ message: 'no', extensions: { code: 'UNAUTHENTICATED' } }]);
+
+            expect(events.filter(event => event.type === 'connection').at(-1)).toEqual({ type: 'connection', status: 'failed' });
+        });
+
+        it('stops for good when the backend refuses the Origin', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            ws.active[0]!.sink.error({ code: 4403, reason: 'Forbidden' });
+            await vi.advanceTimersByTimeAsync(60_000);
+
+            expect(ws.subscriptions).toHaveLength(1);
+            expect(events.filter(event => event.type === 'connection').at(-1)).toEqual({ type: 'connection', status: 'unavailable' });
+        });
+
+        it('starts listening once the first message creates the conversation', async () => {
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: REMOTE_ID, messageId: 'm1', sequence: 's1', sentAt: '2026-11-27T03:00:00.000Z' }));
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            expect(ws.active).toHaveLength(0);
+
+            await transport.sendMessage({ clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, kind: 'text', text: 'hi' });
+
+            expect(ws.active).toHaveLength(1);
+        });
+
+        it('reconnects after a retryable failure', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            ws.active[0]!.sink.error([{ message: 'busy', extensions: { code: 'RETRYABLE_DEPENDENCY' } }]);
+
+            expect(events).toContainEqual({ type: 'connection', status: 'reconnecting' });
+
+            await vi.advanceTimersByTimeAsync(31_000);
+
+            expect(ws.subscriptions).toHaveLength(2);
+        });
+
+        it('stops for good when the session is gone', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            ws.active[0]!.sink.error([{ message: 'no', extensions: { code: 'UNAUTHENTICATED' } }]);
+            await vi.advanceTimersByTimeAsync(60_000);
+
+            expect(ws.subscriptions).toHaveLength(1);
+        });
+
+        it('doesn\'t retry an Origin the backend refuses', async () => {
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            expect(ws.options?.shouldRetry?.({ code: 4403 } as CloseEvent)).toBe(false);
+            expect(ws.options?.shouldRetry?.({ code: 1013 } as CloseEvent)).toBe(true);
+        });
+
+        it('closes everything on disconnect and ignores late hints', async () => {
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            const [subscription] = ws.active;
+
+            transport.disconnect();
+
+            expect(ws.active).toHaveLength(0);
+            expect(ws.disposed).toBe(true);
+
+            subscription!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: REMOTE_ID, sequence: 's9' } } });
+            await flush();
+            expect(events.filter(event => event.type === 'message:new')).toEqual([]);
+        });
+    });
+});
+
+describe('ChatV2Transport for staff', () => {
+    let backend: FakeBackend;
+    let ws: FakeWs;
+    let events: ChatEvent[];
+    let transport: ChatV2Transport;
+    let inbox: Array<ReturnType<typeof conversation>>;
+
+    function createStaffTransport(extra: Partial<ConstructorParameters<typeof ChatV2Transport>[0]> = {}) {
+        transport = new ChatV2Transport({
+            audience: 'STAFF',
+            graphqlUrl: `${API}/graphql`,
+            graphqlWsUrl: 'ws://api.test/graphql',
+            apiOrigin: API,
+            fetch: backend.fetch,
+            createWsClient: ws.create,
+            uploadBytes: async () => ({ status: 204 }),
+            sleep: async () => undefined,
+            ...extra,
+        });
+        transport.subscribe(event => events.push(event));
+    }
+
+    beforeEach(() => {
+        backend = new FakeBackend();
+        ws = new FakeWs();
+        events = [];
+        inbox = [
+            conversation({ id: 'conv-general', unreadCount: 2 }),
+            conversation({ id: 'conv-order', channel: 'ORDER', orderId: 'o-7' }),
+        ];
+        backend.on('GetChatV2Conversations', () => ok('chatV2Conversations', { items: inbox, nextCursor: null }));
+        backend.on('GetChatV2Conversation', ({ variables }) => ok('chatV2Conversation', inbox.find(item => item.id === variables.input?.['conversationId']) ?? null));
+        backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+            items: [remoteMessage('m1', 's1'), remoteMessage('m2', 's2', { kind: 'CUSTOMER', authorId: 'cust-1', authorName: null })],
+            nextCursor: null,
+        }));
+        createStaffTransport();
+    });
+
+    afterEach(() => {
+        transport.disconnect();
+    });
+
+    it('loads the shared inbox on connect and listens to it with the staff audience', async () => {
+        await transport.connect(ME);
+
+        const list = await transport.listConversations();
+
+        expect(list.map(item => [item.id, item.kind, item.title, item.unreadCount])).toEqual([
+            ['GENERAL-conv-general', 'general', 'Customer', 2],
+            ['ORDER-o-7', 'order', 'o-7', 1],
+        ]);
+        expect(backend.last('GetChatV2Conversations').variables.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50 });
+        expect(ws.options?.connectionParams).toEqual({ chatV2Audience: 'STAFF' });
+        expect(ws.active[0]?.payload.variables).toEqual({ audience: 'STAFF' });
+        expect(backend.last('GetChatV2MediaCapabilities').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-general' });
+    });
+
+    it('refetches the inbox on a hint', async () => {
+        await transport.connect(ME);
+        inbox = [conversation({ id: 'conv-new', unreadCount: 1 }), ...inbox];
+
+        ws.active[0]!.sink.next({ data: { chatV2Inbox: { kind: 'INBOX', conversationId: 'conv-new', sequence: 's9' } } });
+        await flush();
+
+        expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: 'GENERAL-conv-new', unreadCount: 1 }) });
+    });
+
+    it('puts agent messages on my side and keeps the customer\'s name', async () => {
+        await transport.connect(ME);
+
+        const { messages } = await transport.listMessages('GENERAL-conv-general');
+
+        expect(messages.map(message => [message.senderId, message.senderName])).toEqual([[ME.id, 'An'], ['cust-1', 'Customer']]);
+        expect(backend.last('GetChatV2Messages').variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general' });
+    });
+
+    it('opens a conversation by its backend id, and files an Order chat under its Order', async () => {
+        await transport.connect(ME);
+
+        const opened = await transport.openConversation({ conversationId: 'conv-order' });
+
+        expect(opened).toMatchObject({ id: 'ORDER-o-7', kind: 'order' });
+    });
+
+    it('refuses to open a general chat without an id, since staff have none of their own', async () => {
+        await transport.connect(ME);
+
+        const error = await transport.openConversation({}).catch((caught: unknown) => caught);
+
+        expect(getFailureReason(error)).toBe('invalidInput');
+    });
+
+    it('sends and uploads with the staff audience', async () => {
+        const uploads: string[] = [];
+
+        createStaffTransport({
+            uploadBytes: async (url) => {
+                uploads.push(url);
+
+                return { status: 204 };
+            },
+        });
+        backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: 'conv-general', messageId: 'm9', sequence: 's9', sentAt: '2026-11-27T03:00:00.000Z' }));
+        backend.on('CreateChatV2ImageIntent', () => ok('createChatV2ImageIntent', { id: 'att-1', state: 'UPLOADING' }));
+        backend.on('CompleteChatV2ImageUpload', () => ok('completeChatV2ImageUpload', { id: 'att-1', state: 'READY', originalUrl: '/rest/chat-v2/images/att-1?audience=STAFF' }));
+        await transport.connect(ME);
+
+        await transport.sendMessage({ clientId: 'local-1', conversationId: 'GENERAL-conv-general', kind: 'text', text: 'hi' });
+        await transport.uploadAttachment('GENERAL-conv-general', new File(['x'], 'a.png', { type: 'image/png' }), () => undefined);
+
+        expect(backend.last('SendChatV2Message').variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general' });
+        expect(uploads).toEqual([`${API}/rest/chat-v2/images/att-1?audience=STAFF`]);
+    });
+
+    it('names conversations with the host app\'s titles', async () => {
+        createStaffTransport({ conversationTitle: info => (info.channel === 'GENERAL' ? `Chat ${info.conversationId}` : undefined) });
+        await transport.connect(ME);
+
+        const list = await transport.listConversations();
+
+        expect(list.map(item => item.title)).toEqual(['Chat conv-general', 'o-7']);
+    });
+});
+
+describe('toChatV2Error', () => {
+    it.each([
+        ['CHAT_V2_DISABLED', '', 'chatUnavailable'],
+        ['UNAUTHENTICATED', '', 'signedOut'],
+        ['FORBIDDEN', 'Order chat starts after payment.', 'orderUnpaid'],
+        ['FORBIDDEN', 'That Order is not available in this chat.', 'orderUnavailable'],
+        ['QUOTA_EXCEEDED', '', 'rateLimited'],
+        ['UPLOAD_NOT_READY', '', 'attachmentExpired'],
+        ['INVALID_INPUT', '', 'invalidInput'],
+        [400, 'GraphQL document exceeds the limit', 'invalidInput'],
+        ['RETRYABLE_DEPENDENCY', '', 'temporary'],
+        ['INDETERMINATE_COMMIT', '', 'temporary'],
+        [undefined, '', 'temporary'],
+    ])('maps %s %s to %s', (code, message, reason) => {
+        expect(toChatV2Error(code, message).reason).toBe(reason);
+    });
+});
+
+describe('toSendKey', () => {
+    it('keeps valid keys and replaces anything the backend refuses', () => {
+        expect(toSendKey('local-1_a')).toBe('local-1_a');
+        expect(toSendKey('a.b c')).toBe('a_b_c');
+        expect(toSendKey('x'.repeat(200))).toHaveLength(128);
+    });
+});

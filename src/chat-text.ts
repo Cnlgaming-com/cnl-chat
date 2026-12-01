@@ -1,0 +1,167 @@
+'use client';
+
+import { createContext, use } from 'react';
+
+import type { ChatMessage } from './chat.type.ts';
+
+/**
+ * English text for every string the chat shows. The host app translates through
+ * `ChatProvider`'s `translate`, and anything it leaves untranslated falls back to this.
+ */
+export const CHAT_COPY = {
+    actionCopy: 'Copy text',
+    actionDelete: 'Delete',
+    actionEdit: 'Edit',
+    actionMore: 'More actions',
+    actionReact: 'Add reaction',
+    actionReply: 'Reply',
+    alertDesktop: 'Browser notifications',
+    alertDesktopBlocked: 'Notifications are blocked in your browser settings.',
+    alertSound: 'Message sound',
+    alertsTitle: 'Notification settings',
+    attachFile: 'Photo or file',
+    attachMenu: 'Attach',
+    attachmentBlocked: 'This file type can\'t be sent.',
+    attachmentEmpty: 'This file is empty.',
+    attachmentTooLarge: 'Files can be up to {limit}.',
+    attachmentUnsupported: 'This file type can\'t be sent here.',
+    attachPhoto: 'Photo',
+    back: 'Back to conversations',
+    cancel: 'Cancel',
+    chatUnavailable: 'Chat is unavailable right now.',
+    close: 'Close',
+    connectionReconnecting: 'Connection lost. Reconnecting…',
+    conversationEmpty: 'No conversations found.',
+    conversationSearch: 'Search conversations',
+    conversationsAll: 'All',
+    conversationsGeneral: 'General',
+    conversationsOrders: 'Orders',
+    conversationsTitle: 'Messages',
+    copied: 'Copied',
+    dayToday: 'Today',
+    dayYesterday: 'Yesterday',
+    deleteConfirmBody: 'This can\'t be undone.',
+    deleteConfirmTitle: 'Delete this message?',
+    discard: 'Discard',
+    downloadFile: 'Download {name}',
+    dropFiles: 'Drop files to send',
+    edited: 'edited',
+    editingMessage: 'Editing message',
+    emojiPicker: 'Add emoji',
+    failureAttachmentExpired: 'This image expired. Retry or remove it.',
+    failureChatUnavailable: 'Chat is unavailable right now.',
+    failureInvalidInput: 'This message can\'t be sent.',
+    failureOrderUnavailable: 'This order isn\'t available in chat.',
+    failureOrderUnpaid: 'Order chat starts after payment.',
+    failureRateLimited: 'You\'re sending too fast. Wait a moment, then retry.',
+    failureSignedOut: 'Please log in again.',
+    failureTemporary: 'Couldn\'t reach chat. Retry in a moment.',
+    genericError: 'Something went wrong. Please try again.',
+    imageUnavailable: 'Image unavailable',
+    liveSupport: 'Live Support',
+    loadFailed: 'Chat failed to load.',
+    loadingOlder: 'Loading earlier messages…',
+    locationDenied: 'We couldn\'t get your location. Check your browser permissions.',
+    locationOpen: 'Open in maps',
+    locationSend: 'Share location',
+    locationShareBody: 'Support will see your current location.',
+    locationShareConfirm: 'Share',
+    locationShareTitle: 'Share your location?',
+    locationTitle: 'Shared location',
+    messageDeleted: 'This message was deleted.',
+    messageInput: 'Type a message…',
+    newMessages: '{count} new',
+    notSent: 'Not sent',
+    online: 'Online',
+    offline: 'Offline',
+    previewFile: 'File',
+    previewImage: 'Photo',
+    previewLocation: 'Location',
+    previewVoice: 'Voice message',
+    readTick: 'Read',
+    replyingTo: 'Replying to {name}',
+    retry: 'Retry',
+    save: 'Save',
+    scrollToBottom: 'Go to latest messages',
+    searchClose: 'Close search',
+    searchCount: '{current} of {total}',
+    searchEmpty: 'No results',
+    searchNext: 'Next result',
+    searchOpen: 'Search in conversation',
+    searchPlaceholder: 'Search messages',
+    searchPrevious: 'Previous result',
+    send: 'Send',
+    sendingTick: 'Sending',
+    sentTick: 'Sent',
+    typingOne: '{name} is typing…',
+    typingMany: 'Several people are typing…',
+    unreadDivider: 'Unread messages',
+    voiceCancel: 'Cancel recording',
+    voiceDenied: 'We couldn\'t access your microphone. Check your browser permissions.',
+    voicePause: 'Pause',
+    voicePlay: 'Play',
+    voiceRecord: 'Record a voice message',
+    voiceSend: 'Send voice message',
+    voiceUnsupported: 'Voice messages aren\'t supported in this browser.',
+    // Copy that already exists in the backend translations. See CHAT_EXISTING_KEYS.
+    loginButton: 'Log in',
+    loginRequired: 'Please log in',
+    loginRequiredDescription: 'Log in to chat with our support team.',
+    welcomeGeneral: 'Welcome to support.',
+    welcomeGeneralHelp: 'Send us a message and we\'ll help you out.',
+    welcomeOrder: 'Your order was created:',
+    welcomeOrderHelp: 'Message us here for help with this order.',
+} as const;
+
+export type ChatCopyKey = keyof typeof CHAT_COPY;
+
+export type ChatTextValues = Record<string, string | number>;
+
+export function interpolateChatCopy(template: string, values?: ChatTextValues): string {
+    if (!values) {
+        return template;
+    }
+
+    return template.replace(/\{(\w+)\}/g, (placeholder, name: string) => String(values[name] ?? placeholder));
+}
+
+/** Returns the translation for a chat text key, or `undefined` to use the English default. */
+export type ChatTranslate = (key: ChatCopyKey, values?: ChatTextValues) => string | undefined;
+
+export function createChatText(translate?: ChatTranslate, locale = 'en-US') {
+    return {
+        /** BCP 47 locale for dates and numbers. */
+        locale,
+        text(key: ChatCopyKey, values?: ChatTextValues): string {
+            return translate?.(key, values) ?? interpolateChatCopy(CHAT_COPY[key], values);
+        },
+    };
+}
+
+export type ChatText = ReturnType<typeof createChatText>;
+
+export const ChatTextContext = createContext<ChatText>(createChatText());
+
+export function useChatText(): ChatText {
+    return use(ChatTextContext);
+}
+
+/** One-line description of a message, for notifications, the inbox and reply quotes. */
+export function getMessagePreview(message: Pick<ChatMessage, 'kind' | 'text' | 'deletedAt'>, { text }: Pick<ChatText, 'text'>): string {
+    if (message.deletedAt) {
+        return text('messageDeleted');
+    }
+
+    switch (message.kind) {
+        case 'image':
+            return message.text || text('previewImage');
+        case 'file':
+            return message.text || text('previewFile');
+        case 'voice':
+            return text('previewVoice');
+        case 'location':
+            return text('previewLocation');
+        default:
+            return message.text;
+    }
+}

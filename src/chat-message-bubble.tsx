@@ -1,0 +1,240 @@
+'use client';
+
+import { CheckOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, EllipsisOutlined, ExclamationCircleFilled, RollbackOutlined, SmileOutlined } from '@ant-design/icons';
+import { Avatar, Button, Dropdown, Tooltip } from 'antd';
+import { memo } from 'react';
+
+import type { ChatCopyKey } from './chat-text.ts';
+import type { ChatFailureReason, ChatMessage } from './chat.type.ts';
+
+import { CHAT_QUICK_REACTIONS, ChatEmojiPicker } from './chat-emoji-picker.tsx';
+import { ChatMessageContent } from './chat-message-content.tsx';
+import { useChat } from './chat-provider.tsx';
+import { getMessagePreview, useChatText } from './chat-text.ts';
+import { isReadByPeer } from './chat.util.ts';
+
+const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
+    attachmentExpired: 'failureAttachmentExpired',
+    chatUnavailable: 'failureChatUnavailable',
+    invalidInput: 'failureInvalidInput',
+    orderUnavailable: 'failureOrderUnavailable',
+    orderUnpaid: 'failureOrderUnpaid',
+    rateLimited: 'failureRateLimited',
+    signedOut: 'failureSignedOut',
+    temporary: 'failureTemporary',
+};
+
+const TOOLBAR_BUTTON = 'flex size-7 cursor-pointer items-center justify-center rounded border-none bg-transparent text-sm text-white hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-primary-light';
+
+export interface ChatMessageHandlers {
+    onReply: (message: ChatMessage) => void;
+    onEdit: (message: ChatMessage) => void;
+    onDelete: (message: ChatMessage) => void;
+    onCopy: (message: ChatMessage) => void;
+    onToggleReaction: (message: ChatMessage, emoji: string) => void;
+    onRetry: (clientId: string) => void;
+    onDiscard: (clientId: string) => void;
+    onJump: (messageId: string) => void;
+}
+
+function DeliveryTicks({ message, isRead }: { message: ChatMessage; isRead: boolean }) {
+    const { text } = useChatText();
+
+    if (message.delivery === 'sending') {
+        return <ClockCircleOutlined aria-label={text('sendingTick')} className="text-[10px]" />;
+    }
+    if (message.delivery === 'failed') {
+        return null;
+    }
+
+    return (
+        <span
+            role="img"
+            aria-label={text(isRead ? 'readTick' : 'sentTick')}
+            data-testid={isRead ? 'tick-read' : 'tick-sent'}
+            className={`inline-flex text-[10px] ${isRead ? 'text-primary-extra' : ''}`}
+        >
+            <CheckOutlined />
+            {isRead && <CheckOutlined className="-ml-1.5" />}
+        </span>
+    );
+}
+
+interface ChatMessageBubbleProps extends ChatMessageHandlers {
+    message: ChatMessage;
+    isMine: boolean;
+    isGroupStart: boolean;
+    isGroupEnd: boolean;
+    isHighlighted: boolean;
+    peerLastReadAt?: string | undefined;
+    meId: string;
+    query?: string | undefined;
+}
+
+function ChatMessageBubbleComponent({
+    message,
+    isMine,
+    isGroupStart,
+    isGroupEnd,
+    isHighlighted,
+    peerLastReadAt,
+    meId,
+    query,
+    onReply,
+    onEdit,
+    onDelete,
+    onCopy,
+    onToggleReaction,
+    onRetry,
+    onDiscard,
+    onJump,
+}: ChatMessageBubbleProps) {
+    const chatText = useChatText();
+    const { text, locale } = chatText;
+    const { capabilities } = useChat();
+    const isDeleted = !!message.deletedAt;
+    const isSent = message.delivery === 'sent';
+    const canAct = isSent && !isDeleted;
+    const time = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }).format(new Date(message.createdAt));
+
+    const moreItems = [
+        ...(message.text ? [{ key: 'copy', label: text('actionCopy'), onClick: () => onCopy(message) }] : []),
+        ...(isMine && message.kind === 'text' && capabilities.edit
+            ? [{ key: 'edit', icon: <EditOutlined />, label: text('actionEdit'), onClick: () => onEdit(message) }]
+            : []),
+        ...(isMine && capabilities.delete
+            ? [{ key: 'delete', danger: true, icon: <DeleteOutlined />, label: text('actionDelete'), onClick: () => onDelete(message) }]
+            : []),
+    ];
+    const hasToolbar = canAct && (capabilities.reactions || capabilities.reply || moreItems.length > 0);
+
+    return (
+        <div
+            data-message-id={message.id}
+            className={`flex gap-2 px-3 ${isMine ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : 'mt-0.5'}`}
+        >
+            {!isMine && (
+                <div className="w-7 shrink-0">
+                    {isGroupEnd && (
+                        <Avatar size={28} src={message.senderAvatarUrl} className="bg-primary-dark! text-xs!">
+                            {message.senderName.charAt(0).toUpperCase()}
+                        </Avatar>
+                    )}
+                </div>
+            )}
+
+            <div className={`flex max-w-[78%] min-w-0 flex-col ${isMine ? 'items-end' : 'items-start'}`}>
+                {/* tabIndex: tapping focuses the bubble, which is how touch screens reach the toolbar. */}
+                <div
+                    tabIndex={canAct ? 0 : undefined}
+                    className={[
+                        'group relative max-w-full rounded-2xl px-3 py-2 text-sm leading-snug text-white outline-none transition-shadow',
+                        isMine ? 'bg-primary-dark' : 'bg-secondary',
+                        isMine && isGroupEnd ? 'rounded-br-sm' : '',
+                        !isMine && isGroupEnd ? 'rounded-bl-sm' : '',
+                        isHighlighted ? 'ring-2 ring-primary-extra' : '',
+                        message.delivery === 'failed' ? 'ring-1 ring-red' : '',
+                    ].join(' ')}
+                >
+                    {!isMine && isGroupStart && (
+                        <div className="mb-0.5 text-xs font-semibold text-primary-extra">{message.senderName}</div>
+                    )}
+
+                    {message.replyTo && !isDeleted && (
+                        <button
+                            type="button"
+                            onClick={() => onJump(message.replyTo!.messageId)}
+                            className="mb-1.5 block w-full cursor-pointer rounded border-0 border-l-2 border-solid border-primary-extra bg-black/25 px-2 py-1 text-left text-xs text-white"
+                        >
+                            <span className="block font-semibold text-primary-extra">{message.replyTo.senderName}</span>
+                            <span className="line-clamp-2 opacity-85">{getMessagePreview(message.replyTo, chatText)}</span>
+                        </button>
+                    )}
+
+                    {isDeleted
+                        ? <span className="italic opacity-70">{text('messageDeleted')}</span>
+                        : <ChatMessageContent message={message} query={query} />}
+
+                    <div className="mt-0.5 flex items-center justify-end gap-1 text-[10px] leading-none opacity-75">
+                        {message.editedAt && !isDeleted && <span>{text('edited')}</span>}
+                        <time dateTime={message.createdAt}>{time}</time>
+                        {isMine && !isDeleted && <DeliveryTicks message={message} isRead={isReadByPeer(message, peerLastReadAt)} />}
+                    </div>
+
+                    {hasToolbar && (
+                        <div
+                            className={[
+                                'absolute -top-4 z-10 hidden items-center rounded-md border border-solid border-white/10 bg-[#141414] p-0.5 shadow-lg',
+                                'group-hover:flex group-focus-within:flex has-[.ant-popover-open]:flex has-[.ant-dropdown-open]:flex',
+                                isMine ? 'right-1' : 'left-1',
+                            ].join(' ')}
+                        >
+                            {capabilities.reactions && (
+                                <ChatEmojiPicker
+                                    label={text('actionReact')}
+                                    emojis={CHAT_QUICK_REACTIONS}
+                                    columns={6}
+                                    placement="top"
+                                    onSelect={emoji => onToggleReaction(message, emoji)}
+                                >
+                                    <Tooltip title={text('actionReact')}>
+                                        <button type="button" aria-label={text('actionReact')} className={TOOLBAR_BUTTON}><SmileOutlined /></button>
+                                    </Tooltip>
+                                </ChatEmojiPicker>
+                            )}
+                            {capabilities.reply && (
+                                <Tooltip title={text('actionReply')}>
+                                    <button type="button" aria-label={text('actionReply')} className={TOOLBAR_BUTTON} onClick={() => onReply(message)}>
+                                        <RollbackOutlined />
+                                    </button>
+                                </Tooltip>
+                            )}
+                            {moreItems.length > 0 && (
+                                <Dropdown trigger={['click']} menu={{ items: moreItems }}>
+                                    <button type="button" aria-label={text('actionMore')} className={TOOLBAR_BUTTON}><EllipsisOutlined /></button>
+                                </Dropdown>
+                            )}
+                        </div>
+                    )}
+                </div>
+
+                {capabilities.reactions && message.reactions.length > 0 && !isDeleted && (
+                    <div className="-mt-1 flex flex-wrap gap-1 px-1">
+                        {message.reactions.map((reaction) => {
+                            const isMineReaction = reaction.userIds.includes(meId);
+
+                            return (
+                                <button
+                                    key={reaction.emoji}
+                                    type="button"
+                                    aria-pressed={isMineReaction}
+                                    onClick={() => onToggleReaction(message, reaction.emoji)}
+                                    className={`flex cursor-pointer items-center gap-1 rounded-full border border-solid px-1.5 text-xs leading-5 text-white ${isMineReaction ? 'border-primary-light bg-primary-dark/60' : 'border-white/15 bg-[#141414]'}`}
+                                >
+                                    <span>{reaction.emoji}</span>
+                                    {reaction.userIds.length > 1 && <span>{reaction.userIds.length}</span>}
+                                </button>
+                            );
+                        })}
+                    </div>
+                )}
+
+                {message.delivery === 'failed' && message.clientId && (
+                    <div className="mt-1 flex items-center gap-1 text-xs text-red">
+                        <ExclamationCircleFilled />
+                        <span>{message.failureReason ? `${text('notSent')}: ${text(FAILURE_COPY[message.failureReason])}` : text('notSent')}</span>
+                        <Button type="link" size="small" className="h-auto! p-0! text-xs! font-semibold" onClick={() => onRetry(message.clientId!)}>
+                            {text('retry')}
+                        </Button>
+                        <span aria-hidden>·</span>
+                        <Button type="link" size="small" className="h-auto! p-0! text-xs! text-secondary-light!" onClick={() => onDiscard(message.clientId!)}>
+                            {text('discard')}
+                        </Button>
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+}
+
+export const ChatMessageBubble = memo(ChatMessageBubbleComponent);

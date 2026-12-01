@@ -1,0 +1,365 @@
+'use client';
+
+import { useCallback, useEffect, useReducer, useRef } from 'react';
+
+import type { ChatConversation, ChatLocation, ChatMessage, ChatMessageDraft, ChatReplyPreview } from './chat.type.ts';
+import type { ChatAttachmentError } from './chat.util.ts';
+
+import { useChat } from './chat-provider.tsx';
+import { getFailureReason } from './chat-transport.error.ts';
+import { createThreadState, threadReducer } from './chat.reducer.ts';
+import { findFirstUnreadId, isInlineImage, validateAttachment } from './chat.util.ts';
+
+const PAGE_SIZE = 30;
+const MAX_JUMP_PAGES = 20;
+const TYPING_EXPIRY_MS = 6000;
+
+function createClientId(): string {
+    return `local-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Paging back starts from a message the server knows, never from a local copy still being sent. */
+function oldestServerMessage(messages: ChatMessage[]): ChatMessage | undefined {
+    return messages.find(message => message.delivery === 'sent');
+}
+
+function toReplyPreview(message: ChatMessage): ChatReplyPreview {
+    return { messageId: message.id, senderName: message.senderName, kind: message.kind, text: message.text };
+}
+
+export function useChatThread(conversation: ChatConversation) {
+    const { transport, me, capabilities } = useChat();
+    const conversationId = conversation.id;
+    const meId = me?.id ?? '';
+    const [state, dispatch] = useReducer(threadReducer, conversation.peerLastReadAt, createThreadState);
+    const stateRef = useRef(state);
+    const myLastReadRef = useRef({ at: conversation.myLastReadAt, sequence: conversation.myLastReadSequence });
+    /** Re-runnable sends, keyed by client id, so a failed message can be retried. */
+    const jobs = useRef(new Map<string, () => Promise<void>>());
+    const blobUrls = useRef(new Set<string>());
+    const typingTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+    const lastMarkedRead = useRef<string | undefined>(undefined);
+    const [loadAttempt, retryLoad] = useReducer((attempt: number) => attempt + 1, 0);
+
+    useEffect(() => {
+        stateRef.current = state;
+    }, [state]);
+
+    useEffect(() => {
+        let cancelled = false;
+
+        dispatch({ type: 'load-start' });
+        transport.listMessages(conversationId, { limit: PAGE_SIZE })
+            .then(({ messages, hasMore }) => {
+                if (cancelled) {
+                    return;
+                }
+
+                const unreadAnchorId = findFirstUnreadId(messages, meId, myLastReadRef.current.at, myLastReadRef.current.sequence);
+
+                dispatch({ type: 'load-success', messages, hasMore, ...(unreadAnchorId ? { unreadAnchorId } : {}) });
+            })
+            .catch(() => {
+                if (!cancelled) {
+                    dispatch({ type: 'load-error' });
+                }
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [transport, conversationId, meId, loadAttempt]);
+
+    useEffect(() => {
+        const timers = typingTimers.current;
+        const unsubscribe = transport.subscribe((event) => {
+            switch (event.type) {
+                case 'message:new':
+                case 'message:updated':
+                    if (event.message.conversationId === conversationId) {
+                        dispatch({ type: 'upsert', message: event.message });
+                    }
+                    break;
+                case 'typing':
+                    if (event.conversationId === conversationId && event.user.id !== meId) {
+                        const timer = timers.get(event.user.id);
+
+                        if (timer) {
+                            clearTimeout(timer);
+                        }
+                        dispatch({ type: 'typing', user: event.user, isTyping: event.isTyping });
+                        // A lost "stopped typing" event must not leave the indicator on forever.
+                        if (event.isTyping) {
+                            timers.set(event.user.id, setTimeout(() => {
+                                dispatch({ type: 'typing', user: event.user, isTyping: false });
+                            }, TYPING_EXPIRY_MS));
+                        }
+                    }
+                    break;
+                case 'read':
+                    if (event.conversationId === conversationId && event.userId !== meId) {
+                        dispatch({ type: 'read', readAt: event.readAt });
+                    }
+                    break;
+                default:
+                    break;
+            }
+        });
+
+        return () => {
+            unsubscribe();
+            timers.forEach(clearTimeout);
+            timers.clear();
+        };
+    }, [transport, conversationId, meId]);
+
+    useEffect(() => {
+        const urls = blobUrls.current;
+
+        return () => {
+            urls.forEach(url => URL.revokeObjectURL(url));
+            urls.clear();
+        };
+    }, []);
+
+    const enqueue = useCallback((optimistic: ChatMessage, run: () => Promise<ChatMessage>) => {
+        const clientId = optimistic.clientId!;
+        const job = async () => {
+            dispatch({ type: 'resend', clientId });
+            try {
+                const saved = await run();
+                const { attachment: localAttachment } = optimistic;
+                // Without a server URL the local preview is the only way to show what was sent.
+                const keepPreview = !!localAttachment && !!saved.attachment && !saved.attachment.url;
+
+                dispatch({
+                    type: 'upsert',
+                    message: keepPreview
+                        ? { ...saved, clientId, attachment: { ...saved.attachment!, url: localAttachment.url, isProtected: false } }
+                        : { ...saved, clientId },
+                });
+                jobs.current.delete(clientId);
+                if (localAttachment && !keepPreview && blobUrls.current.delete(localAttachment.url)) {
+                    URL.revokeObjectURL(localAttachment.url);
+                }
+            }
+            catch (error) {
+                const failureReason = getFailureReason(error);
+
+                dispatch({ type: 'patch', clientId, patch: { delivery: 'failed', ...(failureReason ? { failureReason } : {}) } });
+            }
+        };
+
+        dispatch({ type: 'upsert', message: optimistic });
+        jobs.current.set(clientId, job);
+        void job();
+    }, []);
+
+    const buildOptimistic = useCallback((draft: Pick<ChatMessage, 'kind' | 'text'> & Partial<ChatMessage>, clientId: string): ChatMessage => ({
+        id: clientId,
+        clientId,
+        conversationId,
+        senderId: meId,
+        senderName: me?.name ?? '',
+        ...(me?.avatarUrl ? { senderAvatarUrl: me.avatarUrl } : {}),
+        reactions: [],
+        createdAt: new Date().toISOString(),
+        delivery: 'sending',
+        ...draft,
+    }), [conversationId, meId, me]);
+
+    const baseDraft = useCallback((clientId: string, replyTo?: ChatMessage): Pick<ChatMessageDraft, 'clientId' | 'conversationId' | 'replyToId'> => ({
+        clientId,
+        conversationId,
+        ...(replyTo ? { replyToId: replyTo.id } : {}),
+    }), [conversationId]);
+
+    const sendText = useCallback((text: string, replyTo?: ChatMessage) => {
+        const clientId = createClientId();
+
+        enqueue(
+            buildOptimistic({ kind: 'text', text, ...(replyTo ? { replyTo: toReplyPreview(replyTo) } : {}) }, clientId),
+            () => transport.sendMessage({ ...baseDraft(clientId, replyTo), kind: 'text', text }),
+        );
+    }, [baseDraft, buildOptimistic, enqueue, transport]);
+
+    const sendLocation = useCallback((location: ChatLocation, replyTo?: ChatMessage) => {
+        const clientId = createClientId();
+
+        enqueue(
+            buildOptimistic({ kind: 'location', text: '', location, ...(replyTo ? { replyTo: toReplyPreview(replyTo) } : {}) }, clientId),
+            () => transport.sendMessage({ ...baseDraft(clientId, replyTo), kind: 'location', text: '', location }),
+        );
+    }, [baseDraft, buildOptimistic, enqueue, transport]);
+
+    const sendAttachment = useCallback((file: File, kind: 'image' | 'file' | 'voice', replyTo?: ChatMessage, durationSec?: number) => {
+        const clientId = createClientId();
+        const localUrl = URL.createObjectURL(file);
+        let uploaded: ChatMessageDraft['attachment'];
+
+        blobUrls.current.add(localUrl);
+        enqueue(
+            buildOptimistic({
+                kind,
+                text: '',
+                uploadProgress: 0,
+                attachment: {
+                    url: localUrl,
+                    name: file.name,
+                    size: file.size,
+                    mimeType: file.type,
+                    ...(durationSec === undefined ? {} : { durationSec }),
+                },
+                ...(replyTo ? { replyTo: toReplyPreview(replyTo) } : {}),
+            }, clientId),
+            async () => {
+                // On retry, a finished upload isn't repeated. Only the failed send is.
+                if (!uploaded) {
+                    const result = await transport.uploadAttachment(conversationId, file, (percent) => {
+                        dispatch({ type: 'patch', clientId, patch: { uploadProgress: percent } });
+                    });
+
+                    uploaded = durationSec === undefined ? result : { ...result, durationSec };
+                }
+
+                try {
+                    return await transport.sendMessage({ ...baseDraft(clientId, replyTo), kind, text: '', attachment: uploaded });
+                }
+                catch (error) {
+                    // An expired upload can't be sent. Retry uploads the same file again.
+                    if (getFailureReason(error) === 'attachmentExpired') {
+                        uploaded = undefined;
+                    }
+                    throw error;
+                }
+            },
+        );
+    }, [baseDraft, buildOptimistic, conversationId, enqueue, transport]);
+
+    /** Returns why the file was refused, or `undefined` once it's on its way. */
+    const sendFile = useCallback((file: File, replyTo?: ChatMessage): ChatAttachmentError | undefined => {
+        const error = validateAttachment(file, capabilities);
+
+        if (!error) {
+            sendAttachment(file, isInlineImage(file.type) ? 'image' : 'file', replyTo);
+        }
+
+        return error;
+    }, [capabilities, sendAttachment]);
+
+    const sendVoice = useCallback((blob: Blob, durationSec: number, replyTo?: ChatMessage) => {
+        const file = new File([blob], `voice-${Date.now()}.webm`, { type: blob.type || 'audio/webm' });
+
+        sendAttachment(file, 'voice', replyTo, durationSec);
+    }, [sendAttachment]);
+
+    const retrySend = useCallback((clientId: string) => {
+        void jobs.current.get(clientId)?.();
+    }, []);
+
+    const discardFailed = useCallback((clientId: string) => {
+        const localUrl = stateRef.current.messages.find(message => message.clientId === clientId)?.attachment?.url;
+
+        jobs.current.delete(clientId);
+        dispatch({ type: 'remove', clientId });
+        if (localUrl && blobUrls.current.delete(localUrl)) {
+            URL.revokeObjectURL(localUrl);
+        }
+    }, []);
+
+    const loadOlder = useCallback(async () => {
+        const { messages, hasMore, isLoadingOlder } = stateRef.current;
+        const oldest = oldestServerMessage(messages);
+
+        if (!hasMore || isLoadingOlder || !oldest) {
+            return;
+        }
+
+        // The ref only catches up after a render, and scrolling can call this again before that.
+        stateRef.current = { ...stateRef.current, isLoadingOlder: true };
+        dispatch({ type: 'older-start' });
+        try {
+            const page = await transport.listMessages(conversationId, { beforeId: oldest.id, limit: PAGE_SIZE });
+
+            dispatch({ type: 'older-success', messages: page.messages, hasMore: page.hasMore });
+        }
+        catch {
+            dispatch({ type: 'older-error' });
+        }
+    }, [transport, conversationId]);
+
+    /** Pages back until the message is loaded, so a search hit or quote can scroll to it. */
+    const ensureLoaded = useCallback(async (messageId: string): Promise<boolean> => {
+        let { messages, hasMore } = stateRef.current;
+
+        for (let page = 0; page < MAX_JUMP_PAGES; page += 1) {
+            if (messages.some(message => message.id === messageId)) {
+                return true;
+            }
+
+            const oldest = oldestServerMessage(messages);
+
+            if (!hasMore || !oldest) {
+                return false;
+            }
+
+            const result = await transport.listMessages(conversationId, { beforeId: oldest.id, limit: PAGE_SIZE });
+
+            dispatch({ type: 'older-success', messages: result.messages, hasMore: result.hasMore });
+            messages = result.messages;
+            hasMore = result.hasMore;
+        }
+
+        return false;
+    }, [transport, conversationId]);
+
+    const editMessage = useCallback(async (messageId: string, text: string) => {
+        dispatch({ type: 'upsert', message: await transport.editMessage(conversationId, messageId, text) });
+    }, [transport, conversationId]);
+
+    const deleteMessage = useCallback(async (messageId: string) => {
+        dispatch({ type: 'upsert', message: await transport.deleteMessage(conversationId, messageId) });
+    }, [transport, conversationId]);
+
+    const toggleReaction = useCallback(async (messageId: string, emoji: string) => {
+        dispatch({ type: 'upsert', message: await transport.toggleReaction(conversationId, messageId, emoji) });
+    }, [transport, conversationId]);
+
+    const markRead = useCallback(() => {
+        const last = stateRef.current.messages.at(-1);
+
+        if (!last || last.delivery !== 'sent' || lastMarkedRead.current === last.id) {
+            return;
+        }
+
+        lastMarkedRead.current = last.id;
+        transport.markRead(conversationId, last).catch(() => {
+            // Unmark, so the next visible moment tries again.
+            lastMarkedRead.current = undefined;
+        });
+    }, [transport, conversationId]);
+
+    const setTyping = useCallback((isTyping: boolean) => {
+        transport.setTyping(conversationId, isTyping);
+    }, [transport, conversationId]);
+
+    return {
+        ...state,
+        retryLoad,
+        sendText,
+        sendFile,
+        sendVoice,
+        sendLocation,
+        retrySend,
+        discardFailed,
+        loadOlder,
+        ensureLoaded,
+        editMessage,
+        deleteMessage,
+        toggleReaction,
+        markRead,
+        setTyping,
+    };
+}
+
+export type ChatThread = ReturnType<typeof useChatThread>;

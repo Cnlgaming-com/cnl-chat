@@ -1,0 +1,193 @@
+/**
+ * Native chat domain types and the transport contract.
+ *
+ * `ChatTransport` is the only thing the UI knows about the backend. `chat-mock.transport.ts` backs
+ * previews and tests; `chat-v2.transport.ts` talks to the cnlgaming-be Chat v2 API.
+ */
+
+export type ChatConversationKind = 'order' | 'general';
+
+export type ChatMessageKind = 'text' | 'image' | 'file' | 'voice' | 'location' | 'system';
+
+export type ChatDeliveryStatus = 'sending' | 'sent' | 'failed';
+
+/** `unavailable`: the backend has native chat switched off. */
+export type ChatConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'failed' | 'unavailable';
+
+/** Why a send failed, when the backend said. Each maps to customer-facing copy. */
+export type ChatFailureReason
+    = | 'orderUnpaid'
+        | 'orderUnavailable'
+        | 'chatUnavailable'
+        | 'signedOut'
+        | 'rateLimited'
+        | 'attachmentExpired'
+        | 'invalidInput'
+        | 'temporary';
+
+/** What a backend supports. The UI hides every action whose flag is false. */
+export interface ChatCapabilities {
+    reply: boolean;
+    edit: boolean;
+    delete: boolean;
+    reactions: boolean;
+    search: boolean;
+    typing: boolean;
+    presence: boolean;
+    voice: boolean;
+    location: boolean;
+    /** Non-image attachments. */
+    files: boolean;
+    images: boolean;
+    /** `undefined` accepts any inline image type. */
+    imageMimeTypes?: string[];
+    maxAttachmentBytes: number;
+}
+
+export interface ChatUser {
+    id: string;
+    name: string;
+    avatarUrl?: string;
+}
+
+export interface ChatAttachment {
+    /** Backend attachment id, once uploaded. */
+    id?: string;
+    url: string;
+    name: string;
+    size: number;
+    mimeType: string;
+    /** Voice messages only. */
+    durationSec?: number;
+    width?: number;
+    height?: number;
+    /** The URL needs the login cookie, so it is read through `ChatTransport.loadAttachment`. */
+    isProtected?: boolean;
+}
+
+export interface ChatLocation {
+    latitude: number;
+    longitude: number;
+}
+
+export interface ChatReplyPreview {
+    messageId: string;
+    senderName: string;
+    kind: ChatMessageKind;
+    text: string;
+}
+
+export interface ChatReaction {
+    emoji: string;
+    userIds: string[];
+}
+
+export interface ChatMessage {
+    id: string;
+    /** Set by the sender and echoed by the server, so an echo replaces its optimistic copy. */
+    clientId?: string;
+    conversationId: string;
+    senderId: string;
+    senderName: string;
+    senderAvatarUrl?: string;
+    kind: ChatMessageKind;
+    text: string;
+    attachment?: ChatAttachment;
+    /** Several images in one message. Takes precedence over `attachment` for images. */
+    attachments?: ChatAttachment[];
+    location?: ChatLocation;
+    replyTo?: ChatReplyPreview;
+    reactions: ChatReaction[];
+    /** Backend order key. Compare as strings; never as numbers. */
+    sequence?: string;
+    /** ISO 8601. */
+    createdAt: string;
+    editedAt?: string;
+    deletedAt?: string;
+    delivery: ChatDeliveryStatus;
+    /** 0-100 while the attachment uploads. Client-side only. */
+    uploadProgress?: number;
+    /** Set with `delivery: 'failed'` when the backend gave a reason. Client-side only. */
+    failureReason?: ChatFailureReason;
+}
+
+export interface ChatConversation {
+    /** Same scheme as today: `ORDER-<orderId>` or `GENERAL-<userId>`. */
+    id: string;
+    kind: ChatConversationKind;
+    title: string;
+    orderCode?: string;
+    participants: ChatUser[];
+    lastMessage?: ChatMessage;
+    unreadCount: number;
+    /** `unreadCount` hit the backend's cap: show it as `99+`. */
+    unreadCountCapped?: boolean;
+    myLastReadAt?: string;
+    /** Backend read mark. Preferred over `myLastReadAt` when present. */
+    myLastReadSequence?: string;
+    peerLastReadAt?: string;
+    updatedAt: string;
+}
+
+export interface ChatOpenParams {
+    /** Opens an existing conversation by its backend id (staff, or a link from a notice). */
+    conversationId?: string;
+    orderId?: string;
+    orderCode?: string;
+    /** Mirrors `ChatSupport`: don't stamp the conversation id back onto the order or profile. */
+    skipUpdateOrder?: boolean;
+}
+
+export interface ChatMessageDraft {
+    clientId: string;
+    conversationId: string;
+    kind: Exclude<ChatMessageKind, 'system'>;
+    text: string;
+    attachment?: ChatAttachment;
+    location?: ChatLocation;
+    replyToId?: string;
+}
+
+export interface ChatMessagePage {
+    /** Oldest first. */
+    messages: ChatMessage[];
+    hasMore: boolean;
+}
+
+export type ChatEvent
+    = | { type: 'message:new'; message: ChatMessage }
+        | { type: 'message:updated'; message: ChatMessage }
+        | { type: 'conversation'; conversation: ChatConversation }
+        | { type: 'typing'; conversationId: string; user: ChatUser; isTyping: boolean }
+        | { type: 'read'; conversationId: string; userId: string; readAt: string }
+        | { type: 'presence'; userId: string; isOnline: boolean }
+        | { type: 'connection'; status: ChatConnectionStatus };
+
+export type ChatEventListener = (event: ChatEvent) => void;
+
+export interface ChatTransport {
+    capabilities: ChatCapabilities;
+    connect: (me: ChatUser) => Promise<void>;
+    disconnect: () => void;
+    /** Returns the unsubscribe function. */
+    subscribe: (listener: ChatEventListener) => () => void;
+    listConversations: () => Promise<ChatConversation[]>;
+    /** Get-or-create, like TalkJS `getOrCreateConversation`. */
+    openConversation: (params: ChatOpenParams) => Promise<ChatConversation>;
+    listMessages: (conversationId: string, options?: { beforeId?: string; limit?: number }) => Promise<ChatMessagePage>;
+    sendMessage: (draft: ChatMessageDraft) => Promise<ChatMessage>;
+    editMessage: (conversationId: string, messageId: string, text: string) => Promise<ChatMessage>;
+    /** Soft delete: returns the message with `deletedAt` set. */
+    deleteMessage: (conversationId: string, messageId: string) => Promise<ChatMessage>;
+    toggleReaction: (conversationId: string, messageId: string, emoji: string) => Promise<ChatMessage>;
+    /** Marks everything up to and including `upTo` as read. */
+    markRead: (conversationId: string, upTo: Pick<ChatMessage, 'id' | 'createdAt' | 'sequence'>) => Promise<void>;
+    setTyping: (conversationId: string, isTyping: boolean) => void;
+    /** Newest first. */
+    searchMessages: (conversationId: string, query: string) => Promise<ChatMessage[]>;
+    uploadAttachment: (conversationId: string, file: File, onProgress: (percent: number) => void) => Promise<ChatAttachment>;
+    /** Optional: keep live updates flowing for a conversation while it is on screen. Returns the release. */
+    watch?: (conversationId: string) => () => void;
+    /** Optional: read a protected attachment with the login cookie. */
+    loadAttachment?: (url: string) => Promise<Blob>;
+}

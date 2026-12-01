@@ -1,0 +1,185 @@
+import type { ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage } from './chat.type.ts';
+
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+export const CHAT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const CHAT_MAX_TEXT_LENGTH = 4000;
+
+const BLOCKED_EXTENSIONS = new Set(['exe', 'bat', 'cmd', 'com', 'msi', 'scr', 'ps1', 'vbs', 'jar', 'apk', 'sh']);
+
+export type ChatTimelineItem
+    = | { type: 'day'; key: string; date: string }
+        | { type: 'unread'; key: string }
+        | { type: 'message'; key: string; message: ChatMessage; isGroupStart: boolean; isGroupEnd: boolean };
+
+function isSameDay(a: string, b: string): boolean {
+    return new Date(a).toDateString() === new Date(b).toDateString();
+}
+
+function canGroup(previous: ChatMessage | undefined, next: ChatMessage | undefined): boolean {
+    if (!previous || !next || previous.kind === 'system' || next.kind === 'system') {
+        return false;
+    }
+
+    return previous.senderId === next.senderId
+        && isSameDay(previous.createdAt, next.createdAt)
+        && Date.parse(next.createdAt) - Date.parse(previous.createdAt) <= GROUP_WINDOW_MS;
+}
+
+/** Turns a flat message list into day separators, the unread divider and grouped bubbles. */
+export function buildTimeline(messages: ChatMessage[], unreadAnchorId?: string): ChatTimelineItem[] {
+    const items: ChatTimelineItem[] = [];
+
+    messages.forEach((message, index) => {
+        const previous = messages[index - 1];
+        const next = messages[index + 1];
+        const startsDay = !previous || !isSameDay(previous.createdAt, message.createdAt);
+        const isUnreadAnchor = message.id === unreadAnchorId;
+
+        if (startsDay) {
+            items.push({ type: 'day', key: `day-${message.id}`, date: message.createdAt });
+        }
+        if (isUnreadAnchor) {
+            items.push({ type: 'unread', key: 'unread' });
+        }
+
+        items.push({
+            type: 'message',
+            key: message.clientId ?? message.id,
+            message,
+            isGroupStart: startsDay || isUnreadAnchor || !canGroup(previous, message),
+            isGroupEnd: next?.id === unreadAnchorId || !canGroup(message, next),
+        });
+    });
+
+    return items;
+}
+
+/**
+ * First message from someone else that arrived after my last read. A backend read sequence wins
+ * over a timestamp; sequences are fixed-width strings, so string order is message order.
+ */
+export function findFirstUnreadId(messages: ChatMessage[], meId: string, lastReadAt?: string, lastReadSequence?: string): string | undefined {
+    const readAt = lastReadAt ? Date.parse(lastReadAt) : Number.NEGATIVE_INFINITY;
+    const isUnread = (message: ChatMessage) => (lastReadSequence && message.sequence
+        ? message.sequence > lastReadSequence
+        : Date.parse(message.createdAt) > readAt);
+
+    return messages.find(message => message.senderId !== meId && message.kind !== 'system' && isUnread(message))?.id;
+}
+
+export function isReadByPeer(message: ChatMessage, peerLastReadAt?: string): boolean {
+    return !!peerLastReadAt && Date.parse(peerLastReadAt) >= Date.parse(message.createdAt);
+}
+
+export type ChatTextToken = { type: 'text'; value: string } | { type: 'link'; value: string; href: string };
+
+const LINK_PATTERN = /\b(?:https?:\/\/|www\.)[^\s<>"']+/gi;
+const TRAILING_PUNCTUATION = /[.,;:!?)\]}]+$/;
+
+/** Splits message text into plain text and links. React renders the tokens, so no HTML is injected. */
+export function tokenizeText(text: string): ChatTextToken[] {
+    const tokens: ChatTextToken[] = [];
+    let cursor = 0;
+
+    for (const match of text.matchAll(LINK_PATTERN)) {
+        const start = match.index;
+        const value = match[0].replace(TRAILING_PUNCTUATION, '');
+
+        if (start > cursor) {
+            tokens.push({ type: 'text', value: text.slice(cursor, start) });
+        }
+        tokens.push({ type: 'link', value, href: value.toLowerCase().startsWith('www.') ? `https://${value}` : value });
+        cursor = start + value.length;
+    }
+
+    if (cursor < text.length) {
+        tokens.push({ type: 'text', value: text.slice(cursor) });
+    }
+
+    return tokens;
+}
+
+/** Splits text around case-insensitive matches. Odd indexes are the matches. */
+export function splitByQuery(text: string, query: string): string[] {
+    const trimmed = query.trim();
+
+    if (!trimmed) {
+        return [text];
+    }
+
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+    return text.split(new RegExp(`(${escaped})`, 'gi'));
+}
+
+/** Attachment URLs come from the API, so anything that could execute in an href is refused. */
+export function isSafeAttachmentUrl(url: string): boolean {
+    return /^(?:https?:|blob:)/i.test(url) || (url.startsWith('/') && !url.startsWith('//'));
+}
+
+export function formatFileSize(bytes: number): string {
+    if (bytes < 1024) {
+        return `${bytes} B`;
+    }
+    if (bytes < 1024 * 1024) {
+        return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatDuration(totalSeconds: number): string {
+    const seconds = Math.max(0, Math.floor(totalSeconds));
+
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+export type ChatAttachmentError = 'attachmentEmpty' | 'attachmentTooLarge' | 'attachmentBlocked' | 'attachmentUnsupported';
+
+type AttachmentLimits = Pick<ChatCapabilities, 'files' | 'images' | 'imageMimeTypes' | 'maxAttachmentBytes'>;
+
+const DEFAULT_LIMITS: AttachmentLimits = { files: true, images: true, maxAttachmentBytes: CHAT_MAX_ATTACHMENT_BYTES };
+
+/** Quick client-side feedback only. The backend validates the real bytes. */
+export function validateAttachment(file: Pick<File, 'name' | 'size' | 'type'>, limits: AttachmentLimits = DEFAULT_LIMITS): ChatAttachmentError | undefined {
+    const isImage = isInlineImage(file.type);
+
+    if (file.size === 0) {
+        return 'attachmentEmpty';
+    }
+    if (BLOCKED_EXTENSIONS.has(file.name.split('.').pop()?.toLowerCase() ?? '')) {
+        return 'attachmentBlocked';
+    }
+    if (isImage ? !limits.images || (limits.imageMimeTypes && !limits.imageMimeTypes.includes(file.type)) : !limits.files) {
+        return 'attachmentUnsupported';
+    }
+    if (file.size > limits.maxAttachmentBytes) {
+        return 'attachmentTooLarge';
+    }
+
+    return undefined;
+}
+
+/** SVG is sent as a plain file: it can carry script if a browser ever opens it directly. */
+export function isInlineImage(mimeType: string): boolean {
+    return mimeType.startsWith('image/') && mimeType !== 'image/svg+xml';
+}
+
+export function filterConversations(
+    conversations: ChatConversation[],
+    kind: ChatConversationKind | 'all',
+    query: string,
+): ChatConversation[] {
+    const needle = query.trim().toLowerCase();
+
+    return conversations.filter((conversation) => {
+        if (kind !== 'all' && conversation.kind !== kind) {
+            return false;
+        }
+
+        return !needle
+            || conversation.title.toLowerCase().includes(needle)
+            || (conversation.orderCode ?? '').toLowerCase().includes(needle);
+    });
+}

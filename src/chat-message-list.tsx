@@ -1,0 +1,295 @@
+'use client';
+
+import { DownOutlined } from '@ant-design/icons';
+import { Spin } from 'antd';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+
+import type { ChatMessageHandlers } from './chat-message-bubble.tsx';
+import type { ChatMessage } from './chat.type.ts';
+import type { ChatThread } from './use-chat-thread.ts';
+
+import { ChatMessageBubble } from './chat-message-bubble.tsx';
+import { useChatText } from './chat-text.ts';
+import { buildTimeline } from './chat.util.ts';
+
+const BOTTOM_THRESHOLD_PX = 48;
+const LOAD_OLDER_THRESHOLD_PX = 80;
+const HIGHLIGHT_MS = 1600;
+
+function isNearBottom(element: HTMLElement): boolean {
+    return element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_THRESHOLD_PX;
+}
+
+function formatDay(date: string, locale: string, labels: { today: string; yesterday: string }): string {
+    const value = new Date(date);
+    const yesterday = new Date();
+
+    yesterday.setDate(yesterday.getDate() - 1);
+
+    if (value.toDateString() === new Date().toDateString()) {
+        return labels.today;
+    }
+    if (value.toDateString() === yesterday.toDateString()) {
+        return labels.yesterday;
+    }
+
+    return new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short', year: 'numeric' }).format(value);
+}
+
+export interface ChatJumpTarget {
+    messageId: string;
+    nonce: number;
+}
+
+interface ChatMessageListProps extends ChatMessageHandlers {
+    thread: ChatThread;
+    meId: string;
+    welcomeLines: string[];
+    query?: string | undefined;
+    jumpTarget?: ChatJumpTarget | null;
+    onBottomChange: (isAtBottom: boolean) => void;
+}
+
+export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget, onBottomChange, ...handlers }: ChatMessageListProps) {
+    const { text, locale } = useChatText();
+    const { messages, hasMore, isLoadingOlder, unreadAnchorId, typingUsers, peerLastReadAt, loadOlder } = thread;
+    const scrollRef = useRef<HTMLDivElement>(null);
+    const contentRef = useRef<HTMLDivElement>(null);
+    const isStuckRef = useRef(true);
+    const hasInitialScroll = useRef(false);
+    const previousHeight = useRef(0);
+    const previousFirstId = useRef<string | undefined>(undefined);
+    const previousLastId = useRef<string | undefined>(undefined);
+    const [pendingNew, setPendingNew] = useState(0);
+    const [isAtBottom, setIsAtBottom] = useState(true);
+    const [highlightedId, setHighlightedId] = useState<string | null>(null);
+    const timeline = useMemo(() => buildTimeline(messages, unreadAnchorId), [messages, unreadAnchorId]);
+    const firstId = messages[0]?.id;
+    const last: ChatMessage | undefined = messages.at(-1);
+
+    const scrollToBottom = () => {
+        const element = scrollRef.current;
+
+        if (element) {
+            element.scrollTop = element.scrollHeight;
+        }
+    };
+
+    const updateBottom = (next: boolean) => {
+        isStuckRef.current = next;
+        setIsAtBottom(next);
+        onBottomChange(next);
+        if (next) {
+            setPendingNew(0);
+        }
+    };
+
+    // Open at the unread divider when there is one, otherwise at the latest message.
+    useLayoutEffect(() => {
+        const element = scrollRef.current;
+
+        if (!element || hasInitialScroll.current || messages.length === 0) {
+            return;
+        }
+
+        hasInitialScroll.current = true;
+
+        const divider = element.querySelector<HTMLElement>('[data-unread-divider]');
+
+        if (divider) {
+            element.scrollTop += divider.getBoundingClientRect().top - element.getBoundingClientRect().top - 8;
+        }
+        else {
+            scrollToBottom();
+        }
+        updateBottom(isNearBottom(element));
+    }, [messages.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Prepending history must not move what the reader is looking at.
+    useLayoutEffect(() => {
+        const element = scrollRef.current;
+
+        if (!element) {
+            return;
+        }
+
+        if (previousFirstId.current && firstId !== previousFirstId.current) {
+            element.scrollTop += element.scrollHeight - previousHeight.current;
+        }
+        previousFirstId.current = firstId;
+        previousHeight.current = element.scrollHeight;
+    });
+
+    // A new message follows the reader to the bottom, or waits behind the "new" pill if they scrolled up.
+    useEffect(() => {
+        const lastId = last?.id;
+        const isNewMessage = !!previousLastId.current && !!last && previousLastId.current !== lastId
+            && last.clientId !== previousLastId.current;
+
+        previousLastId.current = lastId;
+
+        if (!isNewMessage || !last) {
+            return;
+        }
+
+        if (last.senderId === meId || isStuckRef.current) {
+            isStuckRef.current = true;
+            scrollToBottom();
+        }
+        else {
+            setPendingNew(count => count + 1); // eslint-disable-line react-hooks/set-state-in-effect
+        }
+    }, [last, meId]);
+
+    // Images, the composer and the on-screen keyboard all change heights after render.
+    useEffect(() => {
+        const scroller = scrollRef.current;
+        const content = contentRef.current;
+
+        if (!scroller || !content || typeof ResizeObserver === 'undefined') {
+            return;
+        }
+
+        const observer = new ResizeObserver(() => {
+            if (isStuckRef.current) {
+                scrollToBottom();
+            }
+        });
+
+        observer.observe(scroller);
+        observer.observe(content);
+
+        return () => observer.disconnect();
+    }, []);
+
+    // A short first page can't scroll, so scrolling could never trigger the next load.
+    useEffect(() => {
+        const element = scrollRef.current;
+
+        if (element && hasMore && !isLoadingOlder && element.scrollHeight <= element.clientHeight) {
+            void loadOlder();
+        }
+    }, [hasMore, isLoadingOlder, loadOlder, messages.length]);
+
+    useEffect(() => {
+        const element = scrollRef.current;
+
+        if (!jumpTarget || !element) {
+            return;
+        }
+
+        const target = element.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(jumpTarget.messageId)}"]`);
+
+        if (!target) {
+            return;
+        }
+
+        element.scrollTop += target.getBoundingClientRect().top - element.getBoundingClientRect().top - element.clientHeight / 2;
+        setHighlightedId(jumpTarget.messageId); // eslint-disable-line react-hooks/set-state-in-effect
+
+        const timer = setTimeout(setHighlightedId, HIGHLIGHT_MS, null);
+
+        return () => clearTimeout(timer);
+    }, [jumpTarget]);
+
+    const handleScroll = () => {
+        const element = scrollRef.current;
+
+        if (!element) {
+            return;
+        }
+
+        const next = isNearBottom(element);
+
+        if (next !== isStuckRef.current) {
+            updateBottom(next);
+        }
+        if (element.scrollTop < LOAD_OLDER_THRESHOLD_PX) {
+            void loadOlder();
+        }
+    };
+
+    const showPill = !isAtBottom;
+    const typingLabel = typingUsers.length === 1
+        ? text('typingOne', { name: typingUsers[0]!.name })
+        : text('typingMany');
+
+    return (
+        <div className="relative min-h-0 flex-1">
+            <div
+                ref={scrollRef}
+                role="log"
+                aria-live="polite"
+                // Keyboard users need a focus stop to scroll the history.
+                tabIndex={0}
+                onScroll={handleScroll}
+                className="h-full overflow-y-auto overscroll-contain py-3 outline-none"
+            >
+                <div ref={contentRef}>
+                    {isLoadingOlder && (
+                        <div className="flex items-center justify-center gap-2 py-2 text-xs text-secondary-light">
+                            <Spin size="small" />
+                            {text('loadingOlder')}
+                        </div>
+                    )}
+
+                    {!hasMore && welcomeLines.map(line => (
+                        <p key={line} className="mx-auto mb-1 max-w-[85%] px-3 text-center text-xs text-secondary-light">{line}</p>
+                    ))}
+
+                    {timeline.map((item) => {
+                        if (item.type === 'day') {
+                            return (
+                                <div key={item.key} className="mt-4 flex justify-center">
+                                    <span className="rounded-full bg-white/7 px-3 py-0.5 text-xs text-secondary-light">
+                                        {formatDay(item.date, locale, { today: text('dayToday'), yesterday: text('dayYesterday') })}
+                                    </span>
+                                </div>
+                            );
+                        }
+                        if (item.type === 'unread') {
+                            return (
+                                <div key={item.key} data-unread-divider className="mt-4 flex items-center gap-2 px-3 text-xs font-semibold text-primary-extra">
+                                    <span className="h-px flex-1 bg-primary-extra/40" />
+                                    {text('unreadDivider')}
+                                    <span className="h-px flex-1 bg-primary-extra/40" />
+                                </div>
+                            );
+                        }
+
+                        return (
+                            <ChatMessageBubble
+                                key={item.key}
+                                message={item.message}
+                                isMine={item.message.senderId === meId}
+                                isGroupStart={item.isGroupStart}
+                                isGroupEnd={item.isGroupEnd}
+                                isHighlighted={highlightedId === item.message.id}
+                                peerLastReadAt={peerLastReadAt}
+                                meId={meId}
+                                query={query}
+                                {...handlers}
+                            />
+                        );
+                    })}
+
+                    {typingUsers.length > 0 && (
+                        <p className="mt-2 mb-0 px-3 text-xs text-secondary-light italic">{typingLabel}</p>
+                    )}
+                </div>
+            </div>
+
+            {showPill && (
+                <button
+                    type="button"
+                    aria-label={text('scrollToBottom')}
+                    onClick={scrollToBottom}
+                    className="absolute right-3 bottom-3 flex h-8 cursor-pointer items-center gap-1 rounded-full border border-solid border-white/15 bg-secondary px-2.5 text-xs text-white shadow-lg hover:bg-gray-dark-l2"
+                >
+                    {pendingNew > 0 && <span className="font-semibold text-primary-extra">{text('newMessages', { count: pendingNew })}</span>}
+                    <DownOutlined />
+                </button>
+            )}
+        </div>
+    );
+}

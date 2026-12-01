@@ -1,0 +1,137 @@
+import type { ChatConversation, ChatMessage, ChatUser } from './chat.type.ts';
+
+export interface ChatThreadState {
+    status: 'loading' | 'ready' | 'error';
+    messages: ChatMessage[];
+    hasMore: boolean;
+    isLoadingOlder: boolean;
+    typingUsers: ChatUser[];
+    peerLastReadAt?: string;
+    /** Frozen when the thread opens, so the divider doesn't move as messages get read. */
+    unreadAnchorId?: string;
+}
+
+export type ChatThreadAction
+    = | { type: 'load-start' }
+        | { type: 'load-success'; messages: ChatMessage[]; hasMore: boolean; unreadAnchorId?: string }
+        | { type: 'load-error' }
+        | { type: 'older-start' }
+        | { type: 'older-success'; messages: ChatMessage[]; hasMore: boolean }
+        | { type: 'older-error' }
+        | { type: 'upsert'; message: ChatMessage }
+        | { type: 'patch'; clientId: string; patch: Partial<ChatMessage> }
+        | { type: 'resend'; clientId: string }
+        | { type: 'remove'; clientId: string }
+        | { type: 'typing'; user: ChatUser; isTyping: boolean }
+        | { type: 'read'; readAt: string };
+
+export function createThreadState(peerLastReadAt?: string): ChatThreadState {
+    return {
+        status: 'loading',
+        messages: [],
+        hasMore: false,
+        isLoadingOlder: false,
+        typingUsers: [],
+        ...(peerLastReadAt ? { peerLastReadAt } : {}),
+    };
+}
+
+function sortByCreatedAt(messages: ChatMessage[]): ChatMessage[] {
+    return [...messages].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}
+
+/**
+ * Inserts or replaces a message. A live refetch can deliver the server copy of my own message
+ * before its send call returns, so every copy matching the id or the client id is collapsed into
+ * one. The client id is kept so the bubble isn't remounted.
+ */
+function upsertMessage(messages: ChatMessage[], incoming: ChatMessage): ChatMessage[] {
+    const matches = (message: ChatMessage) => message.id === incoming.id
+        || (!!incoming.clientId && message.clientId === incoming.clientId);
+    const previous = messages.find(matches);
+    const merged = !incoming.clientId && previous?.clientId ? { ...incoming, clientId: previous.clientId } : incoming;
+
+    return sortByCreatedAt([...messages.filter(message => !matches(message) && !(merged.clientId && message.clientId === merged.clientId)), merged]);
+}
+
+export function threadReducer(state: ChatThreadState, action: ChatThreadAction): ChatThreadState {
+    switch (action.type) {
+        case 'load-start':
+            return { ...state, status: 'loading' };
+        case 'load-success': {
+            // Keep what arrived while loading (live messages, sends started early by drop or paste),
+            // but let the loaded copy win for anything the page already has.
+            const loadedIds = new Set(action.messages.map(message => message.id));
+            const extra = state.messages.filter(message => !loadedIds.has(message.id));
+
+            return {
+                ...state,
+                status: 'ready',
+                messages: extra.reduce(upsertMessage, sortByCreatedAt(action.messages)),
+                hasMore: action.hasMore,
+                ...(action.unreadAnchorId ? { unreadAnchorId: action.unreadAnchorId } : {}),
+            };
+        }
+        case 'load-error':
+            return { ...state, status: 'error' };
+        case 'older-start':
+            return { ...state, isLoadingOlder: true };
+        case 'older-success': {
+            const known = new Set(state.messages.map(message => message.id));
+
+            return {
+                ...state,
+                isLoadingOlder: false,
+                hasMore: action.hasMore,
+                messages: sortByCreatedAt([...action.messages.filter(message => !known.has(message.id)), ...state.messages]),
+            };
+        }
+        case 'older-error':
+            return { ...state, isLoadingOlder: false };
+        case 'upsert':
+            return {
+                ...state,
+                messages: upsertMessage(state.messages, action.message),
+                // A message from someone means they have stopped typing it.
+                typingUsers: state.typingUsers.filter(user => user.id !== action.message.senderId),
+            };
+        case 'patch':
+            return {
+                ...state,
+                messages: state.messages.map(message => (message.clientId === action.clientId ? { ...message, ...action.patch } : message)),
+            };
+        case 'resend':
+            return {
+                ...state,
+                messages: state.messages.map((message) => {
+                    if (message.clientId !== action.clientId) {
+                        return message;
+                    }
+
+                    const { failureReason: _failureReason, ...rest } = message;
+
+                    return { ...rest, delivery: 'sending' };
+                }),
+            };
+        case 'remove':
+            return { ...state, messages: state.messages.filter(message => message.clientId !== action.clientId) };
+        case 'typing': {
+            const others = state.typingUsers.filter(user => user.id !== action.user.id);
+
+            return { ...state, typingUsers: action.isTyping ? [...others, action.user] : others };
+        }
+        case 'read':
+            if (state.peerLastReadAt && Date.parse(state.peerLastReadAt) >= Date.parse(action.readAt)) {
+                return state;
+            }
+            return { ...state, peerLastReadAt: action.readAt };
+        default:
+            return state;
+    }
+}
+
+/** Keeps the inbox newest-first and free of duplicates. */
+export function upsertConversation(conversations: ChatConversation[], incoming: ChatConversation): ChatConversation[] {
+    return [incoming, ...conversations.filter(conversation => conversation.id !== incoming.id)]
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}

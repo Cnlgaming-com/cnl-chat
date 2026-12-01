@@ -1,0 +1,330 @@
+'use client';
+
+import { BellOutlined, LeftOutlined, SearchOutlined } from '@ant-design/icons';
+import { Avatar, Button, Modal, Popover, Spin, Switch, Tooltip } from 'antd';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import type { ChatComposerHandle } from './chat-composer.tsx';
+import type { ChatJumpTarget } from './chat-message-list.tsx';
+import type { ChatConversation, ChatMessage } from './chat.type.ts';
+
+import { ChatComposer } from './chat-composer.tsx';
+import { ChatMessageList } from './chat-message-list.tsx';
+import { useChat } from './chat-provider.tsx';
+import { ChatSearch } from './chat-search.tsx';
+import { useChatText } from './chat-text.ts';
+import { formatFileSize } from './chat.util.ts';
+import { useChatThread } from './use-chat-thread.ts';
+
+const HEADER_BUTTON = 'text-white/80! hover:text-white! shrink-0';
+
+function AlertSettings() {
+    const { alertPreferences, setAlertPreferences, notify } = useChat();
+    const { text } = useChatText();
+
+    const handleDesktop = async (enabled: boolean) => {
+        if (enabled && typeof Notification !== 'undefined' && Notification.permission !== 'granted') {
+            const permission = await Notification.requestPermission();
+
+            if (permission !== 'granted') {
+                notify.error(text('alertDesktopBlocked'));
+
+                return;
+            }
+        }
+        setAlertPreferences({ ...alertPreferences, desktop: enabled });
+    };
+
+    return (
+        <Popover
+            trigger="click"
+            placement="bottomRight"
+            content={(
+                <div className="flex w-56 flex-col gap-3 text-sm">
+                    <label className="flex items-center justify-between gap-3">
+                        {text('alertSound')}
+                        <Switch
+                            size="small"
+                            checked={alertPreferences.sound}
+                            onChange={sound => setAlertPreferences({ ...alertPreferences, sound })}
+                        />
+                    </label>
+                    <label className="flex items-center justify-between gap-3">
+                        {text('alertDesktop')}
+                        <Switch size="small" checked={alertPreferences.desktop} onChange={handleDesktop} />
+                    </label>
+                </div>
+            )}
+        >
+            <Tooltip title={text('alertsTitle')}>
+                <Button type="text" size="small" aria-label={text('alertsTitle')} icon={<BellOutlined />} className={HEADER_BUTTON} />
+            </Tooltip>
+        </Popover>
+    );
+}
+
+interface ChatWindowProps {
+    conversation: ChatConversation;
+    autoFocus?: boolean;
+    onBack?: () => void;
+    headerActions?: React.ReactNode;
+    className?: string;
+}
+
+export function ChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
+    const { me, connection, isUserOnline, watchConversation, capabilities, notify } = useChat();
+    const { text } = useChatText();
+    const thread = useChatThread(conversation);
+    const { markRead, sendText, sendFile, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
+    const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+    const [editing, setEditing] = useState<ChatMessage | null>(null);
+    const [deleting, setDeleting] = useState<ChatMessage | null>(null);
+    const [isSharingLocation, setIsSharingLocation] = useState(false);
+    const [isSearching, setIsSearching] = useState(false);
+    const [query, setQuery] = useState('');
+    const [jumpTarget, setJumpTarget] = useState<ChatJumpTarget | null>(null);
+    const [isDraggingFile, setIsDraggingFile] = useState(false);
+    const isAtBottomRef = useRef(true);
+    const composerRef = useRef<ChatComposerHandle>(null);
+    const meId = me?.id ?? '';
+    const peer = conversation.participants.find(participant => participant.id !== meId);
+    const isPeerOnline = conversation.participants.some(participant => participant.id !== meId && isUserOnline(participant.id));
+    const lastMessageId = thread.messages.at(-1)?.id;
+
+    useEffect(() => watchConversation(conversation.id), [watchConversation, conversation.id]);
+
+    const markReadIfVisible = useCallback(() => {
+        if (isAtBottomRef.current && document.visibilityState === 'visible') {
+            markRead();
+        }
+    }, [markRead]);
+
+    useEffect(() => {
+        markReadIfVisible();
+        document.addEventListener('visibilitychange', markReadIfVisible);
+
+        return () => document.removeEventListener('visibilitychange', markReadIfVisible);
+    }, [markReadIfVisible, lastMessageId]);
+
+    const welcomeLines = useMemo(() => (conversation.kind === 'order'
+        ? [`${text('welcomeOrder')} ${conversation.orderCode ?? conversation.title}.`, text('welcomeOrderHelp')]
+        : [text('welcomeGeneral'), text('welcomeGeneralHelp')]), [conversation.kind, conversation.orderCode, conversation.title, text]);
+
+    const showError = useCallback(() => notify.error(text('genericError')), [notify, text]);
+
+    const handleFiles = useCallback((files: File[]) => {
+        files.forEach((file, index) => {
+            // Only the first file in a batch carries the quote.
+            const error = sendFile(file, index === 0 ? (replyTo ?? undefined) : undefined);
+
+            if (error) {
+                notify.error(`${file.name}: ${text(error, { limit: formatFileSize(capabilities.maxAttachmentBytes) })}`);
+            }
+        });
+        if (files.length > 0) {
+            setReplyTo(null);
+        }
+    }, [capabilities.maxAttachmentBytes, notify, replyTo, sendFile, text]);
+
+    const handleJump = useCallback(async (messageId: string) => {
+        if (await ensureLoaded(messageId).catch(() => false)) {
+            setJumpTarget(current => ({ messageId, nonce: (current?.nonce ?? 0) + 1 }));
+        }
+    }, [ensureLoaded]);
+
+    const handleShareLocation = () => {
+        setIsSharingLocation(false);
+
+        if (!navigator.geolocation) {
+            notify.error(text('locationDenied'));
+
+            return;
+        }
+
+        navigator.geolocation.getCurrentPosition(
+            ({ coords }) => {
+                sendLocation({ latitude: coords.latitude, longitude: coords.longitude }, replyTo ?? undefined);
+                setReplyTo(null);
+            },
+            () => notify.error(text('locationDenied')),
+            { timeout: 10_000 },
+        );
+    };
+
+    const handlers = useMemo(() => ({
+        onReply: (message: ChatMessage) => {
+            setEditing(null);
+            setReplyTo(message);
+            composerRef.current?.focus();
+        },
+        onEdit: (message: ChatMessage) => {
+            setReplyTo(null);
+            setEditing(message);
+        },
+        onDelete: setDeleting,
+        onCopy: (message: ChatMessage) => {
+            void navigator.clipboard?.writeText(message.text).then(() => notify.success(text('copied')), showError);
+        },
+        onToggleReaction: (message: ChatMessage, emoji: string) => {
+            toggleReaction(message.id, emoji).catch(showError);
+        },
+        onRetry: retrySend,
+        onDiscard: discardFailed,
+        onJump: (messageId: string) => void handleJump(messageId),
+    }), [notify, text, showError, toggleReaction, retrySend, discardFailed, handleJump]);
+
+    const handleBottomChange = useCallback((isAtBottom: boolean) => {
+        isAtBottomRef.current = isAtBottom;
+        markReadIfVisible();
+    }, [markReadIfVisible]);
+
+    const closeSearch = useCallback(() => {
+        setIsSearching(false);
+        setQuery('');
+    }, []);
+
+    return (
+        <section
+            aria-label={conversation.title}
+            className={`relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[#141414] text-white ${className}`}
+            onDragOver={(event) => {
+                if (event.dataTransfer.types.includes('Files')) {
+                    event.preventDefault();
+                    setIsDraggingFile(true);
+                }
+            }}
+            onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                    setIsDraggingFile(false);
+                }
+            }}
+            onDrop={(event) => {
+                event.preventDefault();
+                setIsDraggingFile(false);
+                handleFiles(Array.from(event.dataTransfer.files));
+            }}
+        >
+            <header className="flex shrink-0 items-center gap-2 border-0 border-b border-solid border-white/10 bg-secondary px-3 py-2">
+                {onBack && (
+                    <Button type="text" size="small" aria-label={text('back')} icon={<LeftOutlined />} onClick={onBack} className={`${HEADER_BUTTON} md:hidden!`} />
+                )}
+                <div className="relative shrink-0">
+                    <Avatar size={32} src={peer?.avatarUrl} className="bg-primary-dark!">{(peer?.name ?? conversation.title).charAt(0).toUpperCase()}</Avatar>
+                    {isPeerOnline && <span className="absolute right-0 bottom-0 size-2.5 rounded-full border-2 border-solid border-secondary bg-green-400" />}
+                </div>
+                <div className="min-w-0 flex-1 leading-tight">
+                    <div className="truncate text-sm font-semibold">{peer?.name ?? conversation.title}</div>
+                    {(capabilities.presence || conversation.orderCode) && (
+                        <div className="truncate text-xs text-secondary-light">
+                            {[capabilities.presence ? text(isPeerOnline ? 'online' : 'offline') : '', conversation.orderCode ?? ''].filter(Boolean).join(' · ')}
+                        </div>
+                    )}
+                </div>
+                {capabilities.search && (
+                    <Tooltip title={text('searchOpen')}>
+                        <Button type="text" size="small" aria-label={text('searchOpen')} aria-pressed={isSearching} icon={<SearchOutlined />} onClick={() => (isSearching ? closeSearch() : setIsSearching(true))} className={HEADER_BUTTON} />
+                    </Tooltip>
+                )}
+                <AlertSettings />
+                {headerActions}
+            </header>
+
+            {isSearching && (
+                <ChatSearch conversationId={conversation.id} onQueryChange={setQuery} onJump={handleJump} onClose={closeSearch} />
+            )}
+
+            {connection === 'reconnecting' && (
+                <div role="status" className="shrink-0 bg-yellow/15 px-3 py-1 text-center text-xs text-yellow">
+                    {text('connectionReconnecting')}
+                </div>
+            )}
+
+            {thread.status === 'loading' && (
+                <div className="flex min-h-0 flex-1 items-center justify-center"><Spin /></div>
+            )}
+
+            {thread.status === 'error' && (
+                <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+                    <div className="font-medium">{text('loadFailed')}</div>
+                    <Button type="primary" onClick={thread.retryLoad} className="bg-primary-dark!">{text('retry')}</Button>
+                </div>
+            )}
+
+            {thread.status === 'ready' && (
+                <ChatMessageList
+                    thread={thread}
+                    meId={meId}
+                    welcomeLines={welcomeLines}
+                    query={query}
+                    jumpTarget={jumpTarget}
+                    onBottomChange={handleBottomChange}
+                    {...handlers}
+                />
+            )}
+
+            <ChatComposer
+                ref={composerRef}
+                replyTo={replyTo}
+                editing={editing}
+                isDisabled={thread.status !== 'ready'}
+                {...(autoFocus ? { autoFocus } : {})}
+                onSendText={(value) => {
+                    sendText(value, replyTo ?? undefined);
+                    setReplyTo(null);
+                }}
+                onSaveEdit={(value) => {
+                    if (editing && value !== editing.text) {
+                        editMessage(editing.id, value).catch(showError);
+                    }
+                    setEditing(null);
+                }}
+                onCancelContext={() => {
+                    setReplyTo(null);
+                    setEditing(null);
+                }}
+                onFiles={handleFiles}
+                onVoice={({ blob, durationSec }) => {
+                    sendVoice(blob, durationSec, replyTo ?? undefined);
+                    setReplyTo(null);
+                }}
+                onShareLocation={() => setIsSharingLocation(true)}
+                onVoiceError={error => notify.error(text(error))}
+                onTyping={setTyping}
+            />
+
+            {isDraggingFile && (
+                <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/70 text-sm font-semibold text-primary-extra outline-2 -outline-offset-8 outline-primary-extra outline-dashed">
+                    {text('dropFiles')}
+                </div>
+            )}
+
+            <Modal
+                open={!!deleting}
+                title={text('deleteConfirmTitle')}
+                okText={text('actionDelete')}
+                cancelText={text('cancel')}
+                okButtonProps={{ danger: true }}
+                onCancel={() => setDeleting(null)}
+                onOk={() => {
+                    if (deleting) {
+                        deleteMessage(deleting.id).catch(showError);
+                    }
+                    setDeleting(null);
+                }}
+            >
+                {text('deleteConfirmBody')}
+            </Modal>
+
+            <Modal
+                open={isSharingLocation}
+                title={text('locationShareTitle')}
+                okText={text('locationShareConfirm')}
+                cancelText={text('cancel')}
+                onCancel={() => setIsSharingLocation(false)}
+                onOk={handleShareLocation}
+            >
+                {text('locationShareBody')}
+            </Modal>
+        </section>
+    );
+}

@@ -1,0 +1,1087 @@
+import type { Client, ClientOptions } from 'graphql-ws';
+
+import { createClient } from 'graphql-ws';
+
+import type {
+    ChatAttachment,
+    ChatCapabilities,
+    ChatConversation,
+    ChatEvent,
+    ChatEventListener,
+    ChatFailureReason,
+    ChatMessage,
+    ChatMessageDraft,
+    ChatMessagePage,
+    ChatOpenParams,
+    ChatTransport,
+    ChatUser,
+} from './chat.type.ts';
+import type { ChatV2Audience, ChatV2Conversation, ChatV2Message, ChatV2Operation, ChatV2ScopeInput, ChatV2Signal } from './chat-v2.operations.ts';
+
+import { ChatTransportError, getFailureReason } from './chat-transport.error.ts';
+import {
+    COMPLETE_IMAGE_UPLOAD,
+    CONVERSATION_UPDATES,
+    CREATE_IMAGE_INTENT,
+    GET_CONVERSATION,
+    GET_CONVERSATIONS,
+    GET_MEDIA_CAPABILITIES,
+    GET_MESSAGES,
+    INBOX_UPDATES,
+    MARK_READ,
+    SEND_MESSAGE,
+} from './chat-v2.operations.ts';
+
+/**
+ * Chat v2 (cnlgaming-be `livechat/v2`) behind the `ChatTransport` contract.
+ *
+ * - `CUSTOMER` (storefront): conversations are `GENERAL-<userId>` / `ORDER-<orderId>`. A backend
+ *   conversation only exists after its first message, so each scope tracks its backend id once
+ *   known.
+ * - `STAFF` (admin): conversations come from the shared inbox (`chatV2Conversations`) and are
+ *   opened by backend id. `GENERAL-<conversationId>` / `ORDER-<orderId>`. The inbox listens for
+ *   changes the whole time it is connected.
+ * - Live updates are refetch hints, never content. `chatV2Updates` is open only for conversations
+ *   on screen (`watch`), and bursts collapse into one refetch with one follow-up.
+ * - Requests use their own fetch and graphql-ws client, so the host app's GraphQL client (global
+ *   error toasts, a socket that gives up) doesn't apply: the backend asks for silent typed errors
+ *   and jittered reconnects that never give up.
+ *
+ * Integration guide: cnlgaming-be docs/specs/chat-v2/fe-integration-guide.md.
+ */
+
+const PEER_ID = 'chat-v2-peer';
+const EPOCH = new Date(0).toISOString();
+const MAX_PAGE = 50;
+const LIVE_PAGE = 30;
+const INBOX_PAGE = 50;
+/** A refetch pages back at most this far looking for the last message it has seen. */
+const CATCH_UP_PAGES = 10;
+/** The backend closes the socket with this when the page's Origin isn't allowed. */
+const ORIGIN_REFUSED = 4403;
+const INBOX_KEY = '__inbox__';
+const RETRY_BASE_MS = 1000;
+const RETRY_MAX_MS = 30_000;
+const UPLOAD_ATTEMPTS = 3;
+const MIME_BY_FORMAT: Record<string, string> = { JPEG: 'image/jpeg', PNG: 'image/png', WEBP: 'image/webp' };
+
+/** Phase 1: text and images. Everything else stays hidden until the backend adds it. */
+export const CHAT_V2_CAPABILITIES: ChatCapabilities = {
+    reply: false,
+    edit: false,
+    delete: false,
+    reactions: false,
+    search: false,
+    typing: false,
+    presence: false,
+    voice: false,
+    location: false,
+    files: false,
+    images: true,
+    imageMimeTypes: Object.values(MIME_BY_FORMAT),
+    maxAttachmentBytes: 5 * 1024 * 1024,
+};
+
+interface Scope {
+    key: string;
+    kind: 'general' | 'order';
+    orderId?: string;
+    orderCode?: string;
+    /** Backend conversation id, once the conversation exists. */
+    remoteId?: string;
+    remote?: ChatV2Conversation | null;
+    lastMessage?: ChatMessage | undefined;
+}
+
+interface LiveListener {
+    stopped: boolean;
+    attempt: number;
+    timer?: ReturnType<typeof setTimeout> | undefined;
+    dispose?: (() => void) | undefined;
+    /** The current subscription. Callbacks from an older one are ignored. */
+    run?: object | undefined;
+}
+
+type FetchedPage = ChatMessagePage & { nextCursor?: string };
+
+export interface UploadResponse {
+    status: number;
+    /** Seconds, from `Retry-After`. */
+    retryAfter?: number;
+    code?: string;
+}
+
+export type ChatV2WsClient = Pick<Client, 'subscribe' | 'dispose'>;
+
+/** What the transport knows about a conversation, for naming it in the inbox and header. */
+export interface ChatV2ConversationInfo {
+    conversationId?: string;
+    channel: 'GENERAL' | 'ORDER';
+    orderId?: string;
+    orderCode?: string;
+}
+
+export interface ChatV2TransportOptions {
+    /** `CUSTOMER` for the storefront (default), `STAFF` for the admin app. Each uses its own session cookie. */
+    audience?: ChatV2Audience;
+    /** `http(s)://<api>/graphql`. */
+    graphqlUrl: string;
+    /** `ws(s)://<api>/graphql`. */
+    graphqlWsUrl: string;
+    /** Base for the backend-relative image paths, e.g. `http://localhost:8000`. */
+    apiOrigin: string;
+    /**
+     * Shown for the other side when the backend gives no name: support for a customer, the
+     * customer for staff. Pass translated text. Defaults to `Support` / `Customer`.
+     */
+    peerName?: string;
+    /** Names a conversation. Return `undefined` for the default: the order code, or `peerName`. */
+    conversationTitle?: (info: ChatV2ConversationInfo) => string | undefined;
+    fetch?: typeof fetch;
+    createWsClient?: (options: ClientOptions) => ChatV2WsClient;
+    uploadBytes?: (url: string, file: File, onProgress: (fraction: number) => void) => Promise<UploadResponse>;
+    /** Waits between retries. Tests replace it. */
+    sleep?: (ms: number) => Promise<void>;
+}
+
+interface GraphQLErrorShape {
+    message?: string;
+    extensions?: { code?: unknown };
+}
+
+/** Backend error code to the reason the UI explains. Unknown codes are treated as temporary. */
+export function toChatV2Error(code: unknown, message = ''): ChatTransportError {
+    switch (String(code ?? '')) {
+        case 'CHAT_V2_DISABLED':
+            return new ChatTransportError('chatUnavailable', message);
+        case 'UNAUTHENTICATED':
+            return new ChatTransportError('signedOut', message);
+        case 'FORBIDDEN':
+            if (message.includes('after payment')) {
+                return new ChatTransportError('orderUnpaid', message);
+            }
+            return new ChatTransportError(message.includes('Order') ? 'orderUnavailable' : 'chatUnavailable', message);
+        case 'QUOTA_EXCEEDED':
+        case '429':
+            return new ChatTransportError('rateLimited', message);
+        case 'UPLOAD_NOT_READY':
+            return new ChatTransportError('attachmentExpired', message);
+        case 'INVALID_INPUT':
+        case 'CONFLICTING_RETRY':
+        case '400':
+            return new ChatTransportError('invalidInput', message);
+        default:
+            return new ChatTransportError('temporary', message);
+    }
+}
+
+/** Send keys allow 1-128 ASCII letters, digits, `_` and `-`. Kept per message, so a retry replays. */
+export function toSendKey(clientId: string): string {
+    return clientId.replace(/[^\w-]/g, '_').slice(0, 128) || 'send';
+}
+
+function uploadWithXhr(url: string, file: File, onProgress: (fraction: number) => void): Promise<UploadResponse> {
+    return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+
+        xhr.open('PUT', url);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.setRequestHeader('x-chat-v2-request', '1');
+        xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable) {
+                onProgress(event.loaded / event.total);
+            }
+        };
+        xhr.onload = () => {
+            const retryAfter = Number(xhr.getResponseHeader('Retry-After'));
+            let code: string | undefined;
+
+            try {
+                code = (JSON.parse(xhr.responseText || '{}') as { code?: string }).code;
+            }
+            catch {
+                code = undefined;
+            }
+            resolve({ status: xhr.status, ...(retryAfter > 0 ? { retryAfter } : {}), ...(code ? { code } : {}) });
+        };
+        xhr.onerror = () => resolve({ status: 0 });
+        xhr.send(file);
+    });
+}
+
+function uploadStatusError(response: UploadResponse): ChatTransportError {
+    if (response.code) {
+        return toChatV2Error(response.code);
+    }
+
+    const byStatus: Record<number, ChatFailureReason> = {
+        400: 'invalidInput',
+        401: 'signedOut',
+        403: 'orderUnavailable',
+        404: 'chatUnavailable',
+        409: 'attachmentExpired',
+        413: 'invalidInput',
+        415: 'invalidInput',
+        429: 'rateLimited',
+    };
+
+    return new ChatTransportError(byStatus[response.status] ?? 'temporary');
+}
+
+function isCloseCode(value: unknown, code: number): boolean {
+    return typeof value === 'object' && value !== null && 'code' in value && (value as { code: unknown }).code === code;
+}
+
+function jitteredWait(attempt: number): number {
+    return Math.random() * Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** attempt);
+}
+
+export class ChatV2Transport implements ChatTransport {
+    capabilities: ChatCapabilities = { ...CHAT_V2_CAPABILITIES };
+
+    private readonly audience: ChatV2Audience;
+    private readonly isStaff: boolean;
+    private readonly peer: ChatUser;
+    private readonly conversationTitle: ChatV2TransportOptions['conversationTitle'];
+    private readonly options: Required<Pick<ChatV2TransportOptions, 'graphqlUrl' | 'graphqlWsUrl' | 'apiOrigin'>>;
+    private readonly fetchImpl: typeof fetch;
+    private readonly createWsClient: (options: ClientOptions) => ChatV2WsClient;
+    private readonly uploadBytes: NonNullable<ChatV2TransportOptions['uploadBytes']>;
+    private readonly sleep: (ms: number) => Promise<void>;
+    private readonly listeners = new Set<ChatEventListener>();
+    private readonly scopes = new Map<string, Scope>();
+    private readonly cursors = new Map<string, string>();
+    private readonly known = new Map<string, Set<string>>();
+    private readonly baselined = new Set<string>();
+    private readonly watchers = new Map<string, number>();
+    private readonly live = new Map<string, LiveListener>();
+    private readonly refreshing = new Map<string, { running: boolean; dirty: boolean }>();
+    private me: ChatUser | null = null;
+    private ws: ChatV2WsClient | null = null;
+    private mediaLoaded = false;
+    /** Bumped on every connect and disconnect, so late results from an old session are dropped. */
+    private generation = 0;
+    private removeWindowListeners: (() => void) | null = null;
+
+    constructor(options: ChatV2TransportOptions) {
+        this.audience = options.audience === 'STAFF' ? 'STAFF' : 'CUSTOMER';
+        this.isStaff = this.audience === 'STAFF';
+        this.peer = { id: PEER_ID, name: options.peerName ?? (this.isStaff ? 'Customer' : 'Support') };
+        this.conversationTitle = options.conversationTitle;
+        this.options = {
+            graphqlUrl: options.graphqlUrl,
+            graphqlWsUrl: options.graphqlWsUrl,
+            apiOrigin: options.apiOrigin.replace(/\/+$/, ''),
+        };
+        this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
+        this.createWsClient = options.createWsClient ?? createClient;
+        this.uploadBytes = options.uploadBytes ?? uploadWithXhr;
+        this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    }
+
+    async connect(user: ChatUser): Promise<void> {
+        if (this.me?.id !== user.id) {
+            this.resetState();
+        }
+        this.me = user;
+        this.generation += 1;
+
+        // Each is also the availability probe: CHAT_V2_DISABLED rejects here with `chatUnavailable`.
+        if (this.isStaff) {
+            await this.refreshInbox(this.generation);
+            this.listen(INBOX_KEY, { query: INBOX_UPDATES.query, variables: { audience: this.audience } });
+
+            // Upload limits are asked per conversation; any one in the inbox gives the policy.
+            const first = [...this.scopes.values()].find(scope => scope.remoteId);
+
+            if (first) {
+                await this.loadMediaCapabilities(this.scopeInput(first));
+            }
+        }
+        else {
+            const general = this.scopeFor({});
+
+            await this.refreshConversation(general);
+            await this.loadMediaCapabilities(this.scopeInput(general));
+        }
+        this.listenToWindow();
+        this.emit({ type: 'connection', status: 'connected' });
+    }
+
+    disconnect(): void {
+        this.generation += 1;
+        [...this.live.keys()].forEach(key => this.stopLive(key));
+        this.ws?.dispose();
+        this.ws = null;
+        this.removeWindowListeners?.();
+        this.removeWindowListeners = null;
+    }
+
+    subscribe(listener: ChatEventListener): () => void {
+        this.listeners.add(listener);
+
+        return () => {
+            this.listeners.delete(listener);
+        };
+    }
+
+    async listConversations(): Promise<ChatConversation[]> {
+        return [...this.scopes.values()]
+            .filter(scope => !this.isStaff || scope.remoteId)
+            .map(scope => this.toConversation(scope));
+    }
+
+    async openConversation(params: ChatOpenParams): Promise<ChatConversation> {
+        const scope = this.scopeFor(params);
+
+        await this.refreshConversation(scope);
+        // Staff upload limits need a conversation to ask about.
+        if (!this.mediaLoaded && scope.remoteId) {
+            await this.loadMediaCapabilities(this.scopeInput(scope));
+        }
+
+        return this.toConversation(scope);
+    }
+
+    async listMessages(conversationId: string, { beforeId, limit = LIVE_PAGE }: { beforeId?: string; limit?: number } = {}): Promise<ChatMessagePage> {
+        const scope = this.scopes.get(conversationId);
+
+        if (!scope?.remoteId) {
+            return { messages: [], hasMore: false };
+        }
+
+        const cursor = beforeId ? this.cursors.get(`${conversationId}|${beforeId}`) : undefined;
+
+        // Cursors are kept only for the oldest message of each fetched page. Not knowing one isn't
+        // the end of history, so fail and let the caller try again from another message.
+        if (beforeId && !cursor) {
+            throw new ChatTransportError('temporary', `No page cursor for message ${beforeId}.`);
+        }
+
+        const { messages, hasMore } = await this.fetchPage(scope, Math.min(Math.max(limit, 1), MAX_PAGE), cursor);
+        const seen = this.knownIds(conversationId);
+
+        messages.forEach(message => seen.add(message.id));
+        if (!beforeId) {
+            this.baselined.add(conversationId);
+            scope.lastMessage = messages.at(-1) ?? scope.lastMessage;
+            // Anything that arrived between this read and the listener's first refetch is caught here.
+            if (this.live.has(conversationId)) {
+                void this.refresh(conversationId);
+            }
+        }
+
+        return { messages, hasMore };
+    }
+
+    async sendMessage(draft: ChatMessageDraft): Promise<ChatMessage> {
+        const scope = this.requireScope(draft.conversationId);
+
+        if (draft.kind !== 'text' && draft.kind !== 'image') {
+            throw new ChatTransportError('invalidInput', `Chat v2 can't send ${draft.kind} messages.`);
+        }
+
+        const data = await this.request(SEND_MESSAGE, {
+            input: {
+                ...this.scopeInput(scope),
+                sendKey: toSendKey(draft.clientId),
+                text: draft.text,
+                attachmentIds: draft.attachment?.id ? [draft.attachment.id] : [],
+            },
+        }, { write: true });
+        const result = this.unwrap(data.sendChatV2Message);
+        const isFirstMessage = !scope.remoteId;
+        const createdAt = new Date(result.sentAt).toISOString();
+        const me = this.requireMe();
+        const message: ChatMessage = {
+            id: result.messageId,
+            clientId: draft.clientId,
+            conversationId: scope.key,
+            senderId: me.id,
+            senderName: me.name,
+            kind: draft.kind,
+            text: draft.text,
+            ...(draft.attachment ? { attachment: draft.attachment } : {}),
+            reactions: [],
+            createdAt,
+            delivery: 'sent',
+            sequence: result.sequence,
+            ...(result.kind === 'CONTENT_REMOVED' ? { deletedAt: createdAt } : {}),
+        };
+
+        scope.remoteId = result.conversationId;
+        scope.lastMessage = message;
+        this.knownIds(scope.key).add(message.id);
+        if (isFirstMessage) {
+            // Nothing was listening before the conversation existed.
+            this.baselined.add(scope.key);
+            this.ensureLive(scope);
+        }
+        void this.refreshConversation(scope).catch(() => undefined);
+
+        return message;
+    }
+
+    async editMessage(): Promise<ChatMessage> {
+        throw new ChatTransportError('invalidInput', 'Chat v2 has no message editing.');
+    }
+
+    async deleteMessage(): Promise<ChatMessage> {
+        throw new ChatTransportError('invalidInput', 'Chat v2 has no message deletion.');
+    }
+
+    async toggleReaction(): Promise<ChatMessage> {
+        throw new ChatTransportError('invalidInput', 'Chat v2 has no reactions.');
+    }
+
+    async searchMessages(): Promise<ChatMessage[]> {
+        throw new ChatTransportError('invalidInput', 'Chat v2 has no message search.');
+    }
+
+    setTyping(): void {
+        // Chat v2 has no typing indicator.
+    }
+
+    async markRead(conversationId: string, upTo: Pick<ChatMessage, 'id' | 'createdAt' | 'sequence'>): Promise<void> {
+        const scope = this.scopes.get(conversationId);
+
+        if (!scope?.remoteId || !upTo.sequence) {
+            return;
+        }
+
+        await this.request(MARK_READ, {
+            input: { audience: this.audience, conversationId: scope.remoteId, sequence: upTo.sequence },
+        }, { write: true });
+        await this.refreshConversation(scope);
+    }
+
+    async uploadAttachment(conversationId: string, file: File, onProgress: (percent: number) => void): Promise<ChatAttachment> {
+        const scope = this.requireScope(conversationId);
+        const intent = this.unwrap((await this.request(CREATE_IMAGE_INTENT, {
+            input: this.scopeInput(scope),
+        }, { write: true })).createChatV2ImageIntent);
+        const uploadUrl = `${this.options.apiOrigin}/rest/chat-v2/images/${encodeURIComponent(intent.id)}?audience=${this.audience}`;
+
+        onProgress(5);
+        for (let attempt = 1; ; attempt += 1) {
+            const response = await this.uploadBytes(uploadUrl, file, fraction => onProgress(5 + Math.round(fraction * 85)));
+
+            if (response.status === 204) {
+                break;
+            }
+            // 503 means the server is busy: the same intent can be retried after `Retry-After`.
+            if (response.status !== 503 || attempt >= UPLOAD_ATTEMPTS) {
+                throw uploadStatusError(response);
+            }
+            await this.sleep(response.retryAfter ? response.retryAfter * 1000 : jitteredWait(attempt));
+        }
+
+        const done = this.unwrap((await this.request(COMPLETE_IMAGE_UPLOAD, {
+            input: { audience: this.audience, attachmentId: intent.id },
+        }, { write: true })).completeChatV2ImageUpload);
+        const url = this.resolveApiUrl(done.originalUrl);
+
+        onProgress(100);
+
+        return {
+            id: done.id,
+            // Empty when the server gave no readable URL: the sender keeps the local preview.
+            url: url ?? '',
+            name: file.name,
+            size: done.byteSize ?? file.size,
+            mimeType: done.mime ?? file.type,
+            ...(done.width ? { width: done.width } : {}),
+            ...(done.height ? { height: done.height } : {}),
+            isProtected: true,
+        };
+    }
+
+    async loadAttachment(url: string): Promise<Blob> {
+        const response = await this.fetchImpl(url, { credentials: 'include' });
+
+        if (!response.ok) {
+            throw uploadStatusError({ status: response.status });
+        }
+
+        return response.blob();
+    }
+
+    watch(conversationId: string): () => void {
+        this.watchers.set(conversationId, (this.watchers.get(conversationId) ?? 0) + 1);
+
+        const scope = this.scopes.get(conversationId);
+
+        if (scope) {
+            this.ensureLive(scope);
+        }
+
+        let released = false;
+
+        return () => {
+            if (released) {
+                return;
+            }
+            released = true;
+
+            const remaining = Math.max(0, (this.watchers.get(conversationId) ?? 1) - 1);
+
+            this.watchers.set(conversationId, remaining);
+            if (remaining === 0) {
+                this.stopLive(conversationId);
+            }
+        };
+    }
+
+    private emit(event: ChatEvent): void {
+        this.listeners.forEach(listener => listener(event));
+    }
+
+    private resetState(): void {
+        this.disconnect();
+        this.scopes.clear();
+        this.cursors.clear();
+        this.known.clear();
+        this.baselined.clear();
+        this.refreshing.clear();
+        this.mediaLoaded = false;
+        this.capabilities = { ...CHAT_V2_CAPABILITIES };
+    }
+
+    private requireMe(): ChatUser {
+        if (!this.me) {
+            throw new ChatTransportError('signedOut');
+        }
+
+        return this.me;
+    }
+
+    private requireScope(conversationId: string): Scope {
+        const scope = this.scopes.get(conversationId);
+
+        if (!scope) {
+            throw new ChatTransportError('invalidInput', `Unknown conversation ${conversationId}`);
+        }
+
+        return scope;
+    }
+
+    private scopeFor(params: ChatOpenParams): Scope {
+        if (params.conversationId) {
+            const existing = [...this.scopes.values()].find(scope => scope.remoteId === params.conversationId);
+
+            if (existing) {
+                return existing;
+            }
+
+            const scope: Scope = { key: `GENERAL-${params.conversationId}`, kind: 'general', remoteId: params.conversationId };
+
+            this.scopes.set(scope.key, scope);
+
+            return scope;
+        }
+        if (this.isStaff && !params.orderId) {
+            throw new ChatTransportError('invalidInput', 'Staff open a conversation by its id or Order.');
+        }
+
+        const key = params.orderId ? `ORDER-${params.orderId}` : `GENERAL-${this.requireMe().id}`;
+        let scope = this.scopes.get(key);
+
+        if (!scope) {
+            scope = params.orderId ? { key, kind: 'order', orderId: params.orderId } : { key, kind: 'general' };
+            this.scopes.set(key, scope);
+        }
+        if (params.orderCode) {
+            scope.orderCode = params.orderCode;
+        }
+
+        return scope;
+    }
+
+    /** Files a staff inbox row under its UI id: the Order for Order chats, the conversation otherwise. */
+    private scopeForRemote(remote: ChatV2Conversation): Scope {
+        const key = remote.channel === 'ORDER' && remote.orderId ? `ORDER-${remote.orderId}` : `GENERAL-${remote.id}`;
+        const existing = [...this.scopes.values()].find(scope => scope.remoteId === remote.id) ?? this.scopes.get(key);
+
+        if (existing) {
+            existing.remoteId = remote.id;
+
+            return existing;
+        }
+
+        const scope: Scope = remote.channel === 'ORDER' && remote.orderId
+            ? { key: `ORDER-${remote.orderId}`, kind: 'order', orderId: remote.orderId, remoteId: remote.id }
+            : { key: `GENERAL-${remote.id}`, kind: 'general', remoteId: remote.id };
+
+        this.scopes.set(scope.key, scope);
+
+        return scope;
+    }
+
+    private scopeInput(scope: Scope): ChatV2ScopeInput {
+        if (scope.remoteId) {
+            return { audience: this.audience, conversationId: scope.remoteId };
+        }
+
+        return scope.kind === 'order'
+            ? { audience: this.audience, channel: 'ORDER', orderId: scope.orderId! }
+            : { audience: this.audience, channel: 'GENERAL' };
+    }
+
+    private knownIds(key: string): Set<string> {
+        let ids = this.known.get(key);
+
+        if (!ids) {
+            ids = new Set();
+            this.known.set(key, ids);
+        }
+
+        return ids;
+    }
+
+    private titleFor(scope: Scope): string {
+        const custom = this.conversationTitle?.({
+            channel: scope.kind === 'order' ? 'ORDER' : 'GENERAL',
+            ...(scope.remoteId ? { conversationId: scope.remoteId } : {}),
+            ...(scope.orderId ? { orderId: scope.orderId } : {}),
+            ...(scope.orderCode ? { orderCode: scope.orderCode } : {}),
+        });
+
+        if (custom) {
+            return custom;
+        }
+
+        return scope.kind === 'order' ? (scope.orderCode ?? scope.orderId ?? '') : this.peer.name;
+    }
+
+    private toConversation(scope: Scope): ChatConversation {
+        const { remote } = scope;
+
+        return {
+            id: scope.key,
+            kind: scope.kind,
+            title: this.titleFor(scope),
+            ...(scope.orderCode ? { orderCode: scope.orderCode } : {}),
+            participants: [this.requireMe(), this.peer],
+            ...(scope.lastMessage ? { lastMessage: scope.lastMessage } : {}),
+            unreadCount: remote?.unreadCount ?? 0,
+            ...(remote?.unreadCountCapped ? { unreadCountCapped: true } : {}),
+            // An unset read mark comes back as an empty string.
+            ...(remote?.lastReadSequence ? { myLastReadSequence: remote.lastReadSequence } : {}),
+            updatedAt: remote?.lastMessageAt ? new Date(remote.lastMessageAt).toISOString() : EPOCH,
+        };
+    }
+
+    private async refreshConversation(scope: Scope): Promise<void> {
+        const generation = this.generation;
+        const data = await this.request(GET_CONVERSATION, { input: this.scopeInput(scope) });
+        const remote = this.unwrapNullable(data.chatV2Conversation);
+
+        if (generation !== this.generation) {
+            return;
+        }
+
+        scope.remote = remote;
+        // Opened by id, a conversation only says it belongs to an Order once loaded.
+        if (remote?.channel === 'ORDER' && remote.orderId && !scope.orderId) {
+            scope.kind = 'order';
+            scope.orderId = remote.orderId;
+        }
+        if (remote?.id && remote.id !== scope.remoteId) {
+            scope.remoteId = remote.id;
+            this.ensureLive(scope);
+        }
+        this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+    }
+
+    /** Staff: the newest page of the shared inbox. */
+    private async refreshInbox(generation: number): Promise<void> {
+        const data = await this.request(GET_CONVERSATIONS, { input: { audience: this.audience, filter: 'ALL', limit: INBOX_PAGE } });
+        const page = this.unwrap(data.chatV2Conversations);
+
+        if (generation !== this.generation) {
+            return;
+        }
+
+        page.items.forEach((remote) => {
+            const scope = this.scopeForRemote(remote);
+
+            scope.remote = remote;
+            this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+        });
+    }
+
+    private async loadMediaCapabilities(input: ChatV2ScopeInput): Promise<void> {
+        try {
+            const data = await this.request(GET_MEDIA_CAPABILITIES, { input });
+            const result = this.unwrapNullable(data.chatV2MediaCapabilities);
+
+            if (result) {
+                const mimeTypes = result.formats.map(format => MIME_BY_FORMAT[format]).filter((mime): mime is string => !!mime);
+
+                this.mediaLoaded = true;
+                this.capabilities = {
+                    ...this.capabilities,
+                    images: result.uploadAvailable && mimeTypes.length > 0,
+                    imageMimeTypes: mimeTypes,
+                    maxAttachmentBytes: result.maxBytes,
+                };
+            }
+        }
+        catch {
+            // Keep the Phase 1 defaults. The server validates every upload anyway.
+        }
+    }
+
+    private async fetchPage(scope: Scope, limit: number, cursor?: string): Promise<FetchedPage> {
+        const data = await this.request(GET_MESSAGES, {
+            input: { audience: this.audience, conversationId: scope.remoteId!, limit, ...(cursor ? { cursor } : {}) },
+        });
+        const page = this.unwrap(data.chatV2Messages);
+        const messages = page.items.map(item => this.toMessage(scope, item));
+        const oldest = messages[0];
+
+        if (oldest && page.nextCursor) {
+            this.cursors.set(`${scope.key}|${oldest.id}`, page.nextCursor);
+        }
+
+        return { messages, hasMore: !!page.nextCursor, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) };
+    }
+
+    private toMessage(scope: Scope, item: ChatV2Message): ChatMessage {
+        const me = this.requireMe();
+        // My side is every customer message for a customer, and every agent message for staff.
+        const isMine = item.kind === (this.isStaff ? 'AGENT' : 'CUSTOMER');
+        const attachments = item.attachments.flatMap((attachment): ChatAttachment[] => {
+            const url = this.resolveApiUrl(attachment.originalUrl);
+
+            return url
+                ? [{
+                        id: attachment.id,
+                        url,
+                        name: `image-${attachment.id.slice(0, 8)}.${String(attachment.format).toLowerCase()}`,
+                        size: attachment.byteSize ?? 0,
+                        mimeType: attachment.mime ?? MIME_BY_FORMAT[String(attachment.format)] ?? 'image/*',
+                        ...(attachment.width ? { width: attachment.width } : {}),
+                        ...(attachment.height ? { height: attachment.height } : {}),
+                        isProtected: true,
+                    }]
+                : [];
+        });
+
+        return {
+            id: item.id,
+            conversationId: scope.key,
+            senderId: isMine ? me.id : item.authorId,
+            senderName: item.authorName ?? (isMine ? me.name : this.peer.name),
+            kind: attachments.length > 0 ? 'image' : 'text',
+            text: item.body,
+            ...(attachments.length > 0 ? { attachments } : {}),
+            reactions: [],
+            createdAt: new Date(item.sentAt).toISOString(),
+            delivery: 'sent',
+            sequence: item.sequence,
+        };
+    }
+
+    private resolveApiUrl(path: string | null | undefined): string | undefined {
+        if (!path) {
+            return undefined;
+        }
+        if (/^https?:\/\//i.test(path)) {
+            return path;
+        }
+
+        return path.startsWith('/') && !path.startsWith('//') ? `${this.options.apiOrigin}${path}` : undefined;
+    }
+
+    private getWs(): ChatV2WsClient {
+        this.ws ??= this.createWsClient({
+            url: this.options.graphqlWsUrl,
+            connectionParams: { chatV2Audience: this.audience },
+            lazy: true,
+            retryAttempts: Number.POSITIVE_INFINITY,
+            // Full jitter, so a backend restart doesn't bring every client back at the same moment.
+            retryWait: retries => new Promise(resolve => setTimeout(resolve, jitteredWait(retries))),
+            // 4403 is an Origin allowlist problem: retrying can't fix it.
+            shouldRetry: event => !isCloseCode(event, ORIGIN_REFUSED),
+        });
+
+        return this.ws;
+    }
+
+    private ensureLive(scope: Scope): void {
+        if (!scope.remoteId || !this.watchers.get(scope.key)) {
+            return;
+        }
+
+        this.listen(scope.key, { query: CONVERSATION_UPDATES.query, variables: { input: { audience: this.audience, conversationId: scope.remoteId } } });
+    }
+
+    /** Keeps a hint subscription open for `key` until `stopLive`, reconnecting with backoff. */
+    private listen(key: string, payload: { query: string; variables: Record<string, unknown> }): void {
+        if (this.live.has(key)) {
+            return;
+        }
+
+        const listener: LiveListener = { stopped: false, attempt: 0 };
+
+        this.live.set(key, listener);
+        this.startLive(key, payload, listener);
+    }
+
+    private startLive(key: string, payload: { query: string; variables: Record<string, unknown> }, listener: LiveListener): void {
+        if (listener.stopped) {
+            return;
+        }
+
+        const run = {};
+        const fail = (error: unknown) => this.failLive(key, payload, listener, run, error);
+
+        listener.run = run;
+        listener.dispose = this.getWs().subscribe<Record<string, ChatV2Signal>>(payload, {
+            next: ({ data, errors }) => {
+                if (listener.run !== run) {
+                    return;
+                }
+
+                const [firstError] = (errors ?? []) as GraphQLErrorShape[];
+
+                if (firstError) {
+                    fail(toChatV2Error(firstError.extensions?.code, firstError.message));
+
+                    return;
+                }
+
+                const signal = data ? Object.values(data)[0] : undefined;
+
+                if (signal?.kind === 'LISTENER_READY') {
+                    listener.attempt = 0;
+                    this.emit({ type: 'connection', status: 'connected' });
+                }
+                // READY gates the snapshot; every later hint means "refetch".
+                void this.refresh(key);
+            },
+            error: (error) => {
+                const [first] = Array.isArray(error) ? error as GraphQLErrorShape[] : [];
+
+                if (first) {
+                    fail(toChatV2Error(first.extensions?.code, first.message));
+                }
+                else if (isCloseCode(error, ORIGIN_REFUSED)) {
+                    // graphql-ws already gave up on this socket. Reconnecting can't fix an Origin.
+                    fail(new ChatTransportError('chatUnavailable', 'This site is not allowed to open chat.'));
+                }
+                else {
+                    fail(error);
+                }
+            },
+            complete: () => fail(new ChatTransportError('temporary')),
+        });
+    }
+
+    /**
+     * One failure per subscription: graphql-ws can report an error and then complete the same one,
+     * and only the first may schedule a retry, or the conversation would end up listening twice.
+     */
+    private failLive(key: string, payload: { query: string; variables: Record<string, unknown> }, listener: LiveListener, run: object, error: unknown): void {
+        if (listener.stopped || listener.run !== run) {
+            return;
+        }
+
+        const reason = getFailureReason(error) ?? 'temporary';
+        const dispose = listener.dispose;
+
+        listener.run = undefined;
+        listener.dispose = undefined;
+        dispose?.();
+        if (listener.timer) {
+            clearTimeout(listener.timer);
+            listener.timer = undefined;
+        }
+        // Access problems won't fix themselves; anything else reconnects with backoff.
+        if (reason === 'signedOut' || reason === 'orderUnavailable' || reason === 'chatUnavailable') {
+            this.stopLive(key);
+            // Replace any "Reconnecting…" this listener showed with a state that says what happened.
+            const status = ({ chatUnavailable: 'unavailable', signedOut: 'failed', orderUnavailable: 'connected' } as const)[reason];
+
+            this.emit({ type: 'connection', status });
+
+            return;
+        }
+        this.emit({ type: 'connection', status: 'reconnecting' });
+        listener.timer = setTimeout(() => {
+            listener.timer = undefined;
+            this.startLive(key, payload, listener);
+        }, jitteredWait(listener.attempt));
+        listener.attempt += 1;
+    }
+
+    private stopLive(key: string): void {
+        const listener = this.live.get(key);
+
+        if (!listener) {
+            return;
+        }
+        listener.stopped = true;
+        if (listener.timer) {
+            clearTimeout(listener.timer);
+        }
+        listener.dispose?.();
+        this.live.delete(key);
+    }
+
+    /** One refetch at a time per conversation (or the inbox); a hint during it schedules exactly one more. */
+    private async refresh(key: string): Promise<void> {
+        let state = this.refreshing.get(key);
+
+        if (!state) {
+            state = { running: false, dirty: false };
+            this.refreshing.set(key, state);
+        }
+        if (state.running) {
+            state.dirty = true;
+
+            return;
+        }
+
+        const generation = this.generation;
+
+        state.running = true;
+        try {
+            do {
+                state.dirty = false;
+                await (key === INBOX_KEY ? this.refreshInbox(generation) : this.refreshOnce(key, generation));
+            } while (state.dirty && generation === this.generation);
+        }
+        catch {
+            // Stale until the next hint, focus or reconnect, as the backend contract accepts.
+        }
+        finally {
+            state.running = false;
+        }
+    }
+
+    private async refreshOnce(key: string, generation: number): Promise<void> {
+        const scope = this.scopes.get(key);
+
+        if (!scope?.remoteId) {
+            return;
+        }
+        // Before the thread's first page there is nothing to compare with: that page is the
+        // history, and it asks for another refetch once it has loaded.
+        if (!this.baselined.has(key)) {
+            await this.refreshConversation(scope);
+
+            return;
+        }
+
+        const seen = this.knownIds(key);
+        const fresh: ChatMessage[] = [];
+        let latest: ChatMessage | undefined;
+        let cursor: string | undefined;
+
+        // Page back until a message we already have, so a long gap (sleep, offline) has no hole.
+        for (let page = 0; page < CATCH_UP_PAGES; page += 1) {
+            const { messages, nextCursor } = await this.fetchPage(scope, LIVE_PAGE, cursor);
+
+            if (generation !== this.generation) {
+                return;
+            }
+
+            const unseen = messages.filter(message => !seen.has(message.id));
+
+            latest ??= messages.at(-1);
+            fresh.unshift(...unseen);
+            if (unseen.length < messages.length || !nextCursor) {
+                break;
+            }
+            cursor = nextCursor;
+        }
+
+        fresh.forEach((message) => {
+            seen.add(message.id);
+            this.emit({ type: 'message:new', message });
+        });
+        scope.lastMessage = latest ?? scope.lastMessage;
+        await this.refreshConversation(scope);
+    }
+
+    /** Focus and coming back online reload what's on screen, since a hint can be lost. */
+    private listenToWindow(): void {
+        if (typeof window === 'undefined' || this.removeWindowListeners) {
+            return;
+        }
+
+        const reload = () => {
+            [...this.live.keys()].forEach(key => void this.refresh(key));
+        };
+
+        window.addEventListener('focus', reload);
+        window.addEventListener('online', reload);
+        this.removeWindowListeners = () => {
+            window.removeEventListener('focus', reload);
+            window.removeEventListener('online', reload);
+        };
+    }
+
+    private unwrap<T>(response: { success: boolean; message?: string | null; result?: T | null }): T {
+        if (!response.success || response.result == null) {
+            throw new ChatTransportError('temporary', response.message ?? 'Chat request failed.');
+        }
+
+        return response.result;
+    }
+
+    private unwrapNullable<T>(response: { success: boolean; message?: string | null; result?: T | null }): T | null {
+        if (!response.success) {
+            throw new ChatTransportError('temporary', response.message ?? 'Chat request failed.');
+        }
+
+        return response.result ?? null;
+    }
+
+    private async request<TResult, TVariables>(
+        operation: ChatV2Operation<TResult, TVariables>,
+        variables: TVariables,
+        { write = false }: { write?: boolean } = {},
+    ): Promise<TResult> {
+        let payload: { data?: TResult | null; errors?: GraphQLErrorShape[] };
+
+        try {
+            const response = await this.fetchImpl(this.options.graphqlUrl, {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'apollo-require-preflight': 'true',
+                    // Authoritative primary reads. Token-based reads are an optimization to agree with BE.
+                    'X-Chat-Consistency': 'primary',
+                    // Geo mode routes chat writes to the write origin by this header.
+                    ...(write ? { 'X-Chat-Route': 'write' } : {}),
+                },
+                body: JSON.stringify({ query: operation.query, operationName: operation.name, variables }),
+            });
+
+            payload = await response.json() as typeof payload;
+        }
+        catch {
+            throw new ChatTransportError('temporary', 'Chat request did not complete.');
+        }
+
+        const [firstError] = payload.errors ?? [];
+
+        if (firstError) {
+            throw toChatV2Error(firstError.extensions?.code, firstError.message);
+        }
+        if (!payload.data) {
+            throw new ChatTransportError('temporary', 'Chat response had no data.');
+        }
+
+        return payload.data;
+    }
+}
+
+export function createChatV2Transport(options: ChatV2TransportOptions): ChatV2Transport {
+    return new ChatV2Transport(options);
+}

@@ -1,0 +1,187 @@
+/**
+ * The Chat v2 GraphQL operations this package sends, with their variable and result types.
+ *
+ * Written by hand so the package doesn't depend on either app's generated schema. Keep each type
+ * in step with its document, and run `pnpm check:schema <graphql url>` against a backend to check
+ * every document still validates. Backend reference: cnlgaming-be
+ * docs/specs/chat-v2/fe-integration-guide.md.
+ */
+
+/** A GraphQL document with its variables and result, so `request` is typed end to end. */
+export interface ChatV2Operation<TResult, TVariables> {
+    name: string;
+    query: string;
+    /** Type-only marker. Never set at runtime. */
+    readonly __types?: (variables: TVariables) => TResult;
+}
+
+function operation<TResult, TVariables>(name: string, query: string): ChatV2Operation<TResult, TVariables> {
+    return { name, query: query.trim() };
+}
+
+export const CHAT_V2_AUDIENCE = { CUSTOMER: 'CUSTOMER', STAFF: 'STAFF' } as const;
+export type ChatV2Audience = typeof CHAT_V2_AUDIENCE[keyof typeof CHAT_V2_AUDIENCE];
+
+export type ChatV2Channel = 'GENERAL' | 'ORDER';
+export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER';
+export type ChatV2SendResultKind = 'CREATED' | 'REPLAYED' | 'CONTENT_REMOVED';
+export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'READ_STATE' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
+export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
+export type ChatV2ImageFormat = 'JPEG' | 'PNG' | 'WEBP';
+
+/** Every Chat v2 query and mutation answers in this envelope. */
+export interface ChatV2Response<T> {
+    success: boolean;
+    message?: string | null;
+    result?: T | null;
+}
+
+/** `conversationId` once the conversation exists; `channel` (+ `orderId`) before that. Never both. */
+export interface ChatV2ScopeInput {
+    audience: ChatV2Audience;
+    channel?: ChatV2Channel;
+    conversationId?: string;
+    orderId?: string;
+}
+
+export interface ChatV2Conversation {
+    id: string;
+    channel: ChatV2Channel;
+    orderId?: string | null;
+    latestMessageSequence: string;
+    lastMessageAt?: string | null;
+    /** An empty string when nothing has been read yet. */
+    lastReadSequence: string;
+    unreadCount: number;
+    unreadCountCapped: boolean;
+}
+
+export interface ChatV2Attachment {
+    id: string;
+    byteSize?: number | null;
+    format?: ChatV2ImageFormat | null;
+    width?: number | null;
+    height?: number | null;
+    mime?: string | null;
+    /** Backend-relative and protected: read it with the session cookie. */
+    originalUrl?: string | null;
+}
+
+export interface ChatV2Message {
+    id: string;
+    authorId: string;
+    authorName?: string | null;
+    kind: ChatV2AuthorKind;
+    sequence: string;
+    sentAt: string;
+    contentFormat: string;
+    body: string;
+    attachments: ChatV2Attachment[];
+}
+
+export interface ChatV2Signal {
+    kind: ChatV2SignalKind;
+    conversationId?: string | null;
+    sequence?: string | null;
+}
+
+const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped';
+const ATTACHMENT_FIELDS = 'id byteSize format width height mime originalUrl';
+
+export const GET_CONVERSATION = operation<
+    { chatV2Conversation: ChatV2Response<ChatV2Conversation> },
+    { input: ChatV2ScopeInput }
+>('GetChatV2Conversation', `
+query GetChatV2Conversation($input: Input_ChatV2Scope!) {
+  chatV2Conversation(input: $input) { success message result { ${CONVERSATION_FIELDS} } }
+}`);
+
+export const GET_CONVERSATIONS = operation<
+    { chatV2Conversations: ChatV2Response<{ items: ChatV2Conversation[]; nextCursor?: string | null }> },
+    { input: { audience: ChatV2Audience; filter?: ChatV2InboxFilter; limit?: number; cursor?: string } }
+>('GetChatV2Conversations', `
+query GetChatV2Conversations($input: Input_ChatV2Page!) {
+  chatV2Conversations(input: $input) { success message result { items { ${CONVERSATION_FIELDS} } nextCursor } }
+}`);
+
+export const GET_MESSAGES = operation<
+    { chatV2Messages: ChatV2Response<{ items: ChatV2Message[]; nextCursor?: string | null }> },
+    { input: { audience: ChatV2Audience; conversationId: string; limit?: number; cursor?: string } }
+>('GetChatV2Messages', `
+query GetChatV2Messages($input: Input_ChatV2Messages!) {
+  chatV2Messages(input: $input) {
+    success message
+    result { items { id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} } } nextCursor }
+  }
+}`);
+
+export const GET_MEDIA_CAPABILITIES = operation<
+    { chatV2MediaCapabilities: ChatV2Response<{ uploadAvailable: boolean; formats: ChatV2ImageFormat[]; maxAttachments: number; maxBytes: number }> },
+    { input: ChatV2ScopeInput }
+>('GetChatV2MediaCapabilities', `
+query GetChatV2MediaCapabilities($input: Input_ChatV2Scope!) {
+  chatV2MediaCapabilities(input: $input) { success message result { uploadAvailable formats maxAttachments maxBytes } }
+}`);
+
+export const SEND_MESSAGE = operation<
+    { sendChatV2Message: ChatV2Response<{ kind: ChatV2SendResultKind; conversationId: string; messageId: string; sequence: string; sentAt: string }> },
+    { input: ChatV2ScopeInput & { sendKey: string; text: string; attachmentIds: string[] } }
+>('SendChatV2Message', `
+mutation SendChatV2Message($input: Input_SendChatV2Message!) {
+  sendChatV2Message(input: $input) { success message result { kind conversationId messageId sequence sentAt } }
+}`);
+
+export const MARK_READ = operation<
+    { markChatV2Read: ChatV2Response<{ lastReadSequence: string }> },
+    { input: { audience: ChatV2Audience; conversationId: string; sequence: string } }
+>('MarkChatV2Read', `
+mutation MarkChatV2Read($input: Input_MarkChatV2Read!) {
+  markChatV2Read(input: $input) { success message result { lastReadSequence } }
+}`);
+
+export const CREATE_IMAGE_INTENT = operation<
+    { createChatV2ImageIntent: ChatV2Response<{ id: string; state: string }> },
+    { input: ChatV2ScopeInput }
+>('CreateChatV2ImageIntent', `
+mutation CreateChatV2ImageIntent($input: Input_ChatV2ImageIntent!) {
+  createChatV2ImageIntent(input: $input) { success message result { id state } }
+}`);
+
+export const COMPLETE_IMAGE_UPLOAD = operation<
+    { completeChatV2ImageUpload: ChatV2Response<ChatV2Attachment & { state: string }> },
+    { input: { audience: ChatV2Audience; attachmentId: string } }
+>('CompleteChatV2ImageUpload', `
+mutation CompleteChatV2ImageUpload($input: Input_ChatV2ImageId!) {
+  completeChatV2ImageUpload(input: $input) { success message result { state ${ATTACHMENT_FIELDS} } }
+}`);
+
+/** Refetch hints for one open conversation. */
+export const CONVERSATION_UPDATES = operation<
+    { chatV2Updates: ChatV2Signal },
+    { input: { audience: ChatV2Audience; conversationId: string } }
+>('ChatV2Updates', `
+subscription ChatV2Updates($input: Input_ChatV2Messages!) {
+  chatV2Updates(input: $input) { kind conversationId sequence }
+}`);
+
+/** Staff only: refetch hints for the shared inbox. */
+export const INBOX_UPDATES = operation<
+    { chatV2Inbox: ChatV2Signal },
+    { audience: ChatV2Audience }
+>('ChatV2InboxUpdates', `
+subscription ChatV2InboxUpdates($audience: E_ChatV2Audience!) {
+  chatV2Inbox(audience: $audience) { kind conversationId sequence }
+}`);
+
+export const CHAT_V2_OPERATIONS = [
+    GET_CONVERSATION,
+    GET_CONVERSATIONS,
+    GET_MESSAGES,
+    GET_MEDIA_CAPABILITIES,
+    SEND_MESSAGE,
+    MARK_READ,
+    CREATE_IMAGE_INTENT,
+    COMPLETE_IMAGE_UPLOAD,
+    CONVERSATION_UPDATES,
+    INBOX_UPDATES,
+] as const;

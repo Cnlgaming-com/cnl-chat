@@ -1,0 +1,294 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { MockChatTransport } from './chat-mock.transport.ts';
+
+import { ChatBox } from './chat-box.tsx';
+import { createMockChatTransport } from './chat-mock.transport.ts';
+import { ChatProvider, shouldAlert } from './chat-provider.tsx';
+import { ChatTransportError } from './chat-transport.error.ts';
+import { CHAT_V2_CAPABILITIES } from './chat-v2.transport.ts';
+
+const ME = { id: 'me', name: 'Me' };
+
+describe('ChatBox', () => {
+    let transport: MockChatTransport;
+
+    beforeEach(() => {
+        window.matchMedia ??= vi.fn().mockImplementation(() => ({
+            matches: false,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+        }));
+        globalThis.ResizeObserver ??= class {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+        transport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false });
+    });
+
+    afterEach(() => {
+        cleanup();
+        transport.disconnect();
+    });
+
+    function renderBox(me: typeof ME | null = ME, props: React.ComponentProps<typeof ChatBox> = { orderId: '48213', orderCode: 'CNL-48213' }) {
+        return render(
+            <ChatProvider transport={transport} me={me}>
+                <ChatBox {...props} />
+            </ChatProvider>,
+        );
+    }
+
+    async function waitForComposer() {
+        return screen.findByRole('textbox', { name: 'Type a message…' });
+    }
+
+    it('asks a logged-out visitor to log in', () => {
+        renderBox(null);
+
+        expect(screen.getByText('Log in to chat with our support team.')).toBeTruthy();
+    });
+
+    it('shows the host app\'s login prompt when it gives one', () => {
+        render(
+            <ChatProvider transport={transport} me={null} loginPrompt={<div>host login</div>}>
+                <ChatBox />
+            </ChatProvider>,
+        );
+
+        expect(screen.getByText('host login')).toBeTruthy();
+    });
+
+    it('uses the host app\'s translation, and English where it has none', async () => {
+        render(
+            <ChatProvider transport={transport} me={ME} translate={key => (key === 'messageInput' ? 'Nhập tin nhắn' : undefined)}>
+                <ChatBox />
+            </ChatProvider>,
+        );
+
+        // The file's first full chat render, so it pays the cold import cost when the suite runs in parallel.
+        expect(await screen.findByRole('textbox', { name: 'Nhập tin nhắn' }, { timeout: 10_000 })).toBeTruthy();
+        expect(screen.getByRole('button', { name: 'Add emoji' })).toBeTruthy();
+    }, 15_000);
+
+    it('shows retry when the connection fails, and recovers', async () => {
+        transport.setFailConnect(true);
+        renderBox();
+
+        const retry = await screen.findByRole('button', { name: 'Retry' });
+
+        transport.setFailConnect(false);
+        fireEvent.click(retry);
+
+        expect(await waitForComposer()).toBeTruthy();
+    });
+
+    it('shows retry when the conversation can\'t open', async () => {
+        const open = vi.spyOn(transport, 'openConversation').mockRejectedValueOnce(new Error('boom'));
+
+        renderBox();
+        fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+
+        expect(await waitForComposer()).toBeTruthy();
+        expect(open).toHaveBeenCalledTimes(2);
+    });
+
+    it('passes the order through when opening the conversation', async () => {
+        const open = vi.spyOn(transport, 'openConversation');
+
+        renderBox(ME, { orderId: '48213', orderCode: 'CNL-48213', skipUpdateOrder: true });
+        await waitForComposer();
+
+        expect(open).toHaveBeenCalledWith({ orderId: '48213', orderCode: 'CNL-48213', skipUpdateOrder: true });
+    });
+
+    it('renders history with the welcome copy and an order header', async () => {
+        renderBox();
+
+        expect(await screen.findByText('Hi, how long will delivery take?')).toBeTruthy();
+        expect(screen.getByText('Your order was created: CNL-48213.')).toBeTruthy();
+        expect(screen.getByText('Unread messages')).toBeTruthy();
+    });
+
+    it('sends on Enter and clears the box', async () => {
+        renderBox();
+
+        const input = await waitForComposer();
+
+        await screen.findByText('Hi, how long will delivery take?');
+        fireEvent.change(input, { target: { value: 'hello there' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+
+        expect(await screen.findByText('hello there')).toBeTruthy();
+        expect((input as HTMLTextAreaElement).value).toBe('');
+    });
+
+    it('keeps a new line on Shift+Enter', async () => {
+        const send = vi.spyOn(transport, 'sendMessage');
+
+        renderBox();
+
+        const input = await waitForComposer();
+
+        await screen.findByText('Hi, how long will delivery take?');
+        fireEvent.change(input, { target: { value: 'line one' } });
+        fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it('doesn\'t send a blank message', async () => {
+        const send = vi.spyOn(transport, 'sendMessage');
+
+        renderBox();
+
+        const input = await waitForComposer();
+
+        await screen.findByText('Hi, how long will delivery take?');
+        fireEvent.change(input, { target: { value: '   ' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it('shows Not sent with retry and discard when a send fails', async () => {
+        renderBox();
+
+        const input = await waitForComposer();
+
+        await screen.findByText('Hi, how long will delivery take?');
+        transport.setFailSends(true);
+        fireEvent.change(input, { target: { value: 'will fail' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+
+        expect(await screen.findByText('Not sent')).toBeTruthy();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+        await waitFor(() => expect(screen.queryByText('will fail')).toBeNull());
+    });
+
+    it('announces when support is typing, then shows the reply', async () => {
+        renderBox();
+        await screen.findByText('Hi, how long will delivery take?');
+
+        act(() => transport.simulateIncoming('ORDER-48213', 'on it'));
+
+        expect(screen.getByText('Cnlgaming Support is typing…')).toBeTruthy();
+        expect(await screen.findByText('on it')).toBeTruthy();
+        expect(screen.queryByText('Cnlgaming Support is typing…')).toBeNull();
+    });
+
+    it('shows the reconnecting banner on a lost connection', async () => {
+        renderBox();
+        await screen.findByText('Hi, how long will delivery take?');
+
+        act(() => transport.setConnection('reconnecting'));
+
+        expect(screen.getByText('Connection lost. Reconnecting…')).toBeTruthy();
+    });
+});
+
+describe('ChatBox with a Phase 1 backend', () => {
+    let transport: MockChatTransport;
+
+    beforeEach(() => {
+        globalThis.ResizeObserver ??= class {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+        transport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false });
+        transport.capabilities = CHAT_V2_CAPABILITIES;
+    });
+
+    afterEach(() => {
+        cleanup();
+        transport.disconnect();
+    });
+
+    async function renderPhaseOne() {
+        render(
+            <ChatProvider transport={transport} me={ME}>
+                <ChatBox orderId="48213" orderCode="CNL-48213" />
+            </ChatProvider>,
+        );
+        await screen.findByText('Hi, how long will delivery take?');
+    }
+
+    it('hides search, voice, reactions, reply and presence', async () => {
+        await renderPhaseOne();
+
+        expect(screen.queryByRole('button', { name: 'Search in conversation' })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Record a voice message' })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Add reaction' })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Reply' })).toBeNull();
+        expect(screen.queryByText('Online')).toBeNull();
+        expect(screen.queryByText('👍')).toBeNull();
+    });
+
+    it('offers photos only, accepting the backend image types', async () => {
+        await renderPhaseOne();
+
+        expect(screen.getByRole('button', { name: 'Photo' })).toBeTruthy();
+        expect(screen.queryByRole('button', { name: 'Attach' })).toBeNull();
+        expect(screen.getByTestId('chat-file-input').getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
+    });
+
+    it('keeps copy but drops edit and delete from the message menu', async () => {
+        await renderPhaseOne();
+
+        fireEvent.click(screen.getAllByRole('button', { name: 'More actions' })[0]!);
+
+        expect(await screen.findByText('Copy text')).toBeTruthy();
+        expect(screen.queryByText('Edit')).toBeNull();
+        expect(screen.queryByText('Delete')).toBeNull();
+    });
+
+    it('says why a send failed', async () => {
+        vi.spyOn(transport, 'sendMessage').mockRejectedValueOnce(new ChatTransportError('orderUnpaid'));
+        await renderPhaseOne();
+
+        const input = screen.getByRole('textbox', { name: 'Type a message…' });
+
+        fireEvent.change(input, { target: { value: 'hello' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+
+        expect(await screen.findByText('Not sent: Order chat starts after payment.')).toBeTruthy();
+    });
+
+    it('shows chat as unavailable when the backend has it off', async () => {
+        vi.spyOn(transport, 'connect').mockRejectedValueOnce(new ChatTransportError('chatUnavailable'));
+        render(
+            <ChatProvider transport={transport} me={ME}>
+                <ChatBox />
+            </ChatProvider>,
+        );
+
+        expect(await screen.findByText('Chat is unavailable right now.')).toBeTruthy();
+    });
+});
+
+describe('shouldAlert', () => {
+    const message = { senderId: 'them', kind: 'text' } as Parameters<typeof shouldAlert>[0];
+
+    it('alerts for a conversation that isn\'t on screen', () => {
+        expect(shouldAlert(message, 'me', false, false)).toBe(true);
+    });
+
+    it('stays quiet when the conversation is on screen in a visible tab', () => {
+        expect(shouldAlert(message, 'me', true, false)).toBe(false);
+    });
+
+    it('alerts when the conversation is open but the tab is hidden', () => {
+        expect(shouldAlert(message, 'me', true, true)).toBe(true);
+    });
+
+    it('never alerts for my own or system messages', () => {
+        expect(shouldAlert({ ...message, senderId: 'me' }, 'me', false, true)).toBe(false);
+        expect(shouldAlert({ ...message, kind: 'system' }, 'me', false, true)).toBe(false);
+    });
+});
