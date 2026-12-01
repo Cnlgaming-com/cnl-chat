@@ -1,5 +1,5 @@
 /**
- * @cnlgaming-com/ssl-chat: native chat UI and transports shared by the cnlgaming storefront and
+ * @cnlgaming-com/cnl-chat: native chat UI and transports shared by the cnlgaming storefront and
  * admin. Every component reads from `ChatProvider`; the transport decides which backend it talks to.
  */
 

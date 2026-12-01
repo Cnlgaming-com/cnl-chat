@@ -1,4 +1,4 @@
-# @cnlgaming-com/ssl-chat
+# @cnlgaming-com/cnl-chat
 
 The native chat that replaces TalkJS: the chat UI (React 19 + AntD 6 + Tailwind 4) and the
 transport for the cnlgaming-be Chat v2 API. The storefront (`cnlgaming-fe`) uses it as a customer
@@ -17,7 +17,7 @@ access token (classic) with `read:packages`, then add this `.npmrc` next to the 
 
 ```sh
 export GITHUB_PACKAGES_TOKEN=<token>   # also set it as a CI secret
-pnpm add @cnlgaming-com/ssl-chat
+pnpm add @cnlgaming-com/cnl-chat
 ```
 
 Peer dependencies the app already has: `react` and `react-dom` 19, `antd` 6, `@ant-design/icons` 6
@@ -31,7 +31,7 @@ global CSS file:
 
 ```css
 /* src/shared/style/global.css */
-@source "../../../node_modules/@cnlgaming-com/ssl-chat/dist";
+@source "../../../node_modules/@cnlgaming-com/cnl-chat/dist";
 ```
 
 ## Use
@@ -42,7 +42,7 @@ components (`'use client'` is kept in the build), so they can be rendered from s
 ### Storefront (customer)
 
 ```tsx
-import { ChatBox, ChatProvider, createChatV2Transport } from '@cnlgaming-com/ssl-chat';
+import { ChatBox, ChatProvider, createChatV2Transport } from '@cnlgaming-com/cnl-chat';
 
 const transport = createChatV2Transport({
     graphqlUrl: `${API}/graphql`,

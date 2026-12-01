@@ -1,11 +1,11 @@
 {
-    "name": "@cnlgaming-com/ssl-chat",
+    "name": "@cnlgaming-com/cnl-chat",
     "version": "0.1.0",
     "description": "Native chat UI and Chat v2 transport shared by the cnlgaming storefront and admin apps.",
     "license": "UNLICENSED",
     "repository": {
         "type": "git",
-        "url": "git+https://github.com/Cnlgaming-com/ssl-chat.git"
+        "url": "git+https://github.com/Cnlgaming-com/cnl-chat.git"
     },
     "type": "module",
     "sideEffects": false,
