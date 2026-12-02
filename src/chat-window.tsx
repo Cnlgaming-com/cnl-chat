@@ -72,7 +72,7 @@ interface ChatWindowProps {
 }
 
 export function ChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
-    const { me, connection, isUserOnline, watchConversation, capabilities, notify } = useChat();
+    const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled } = useChat();
     const { text } = useChatText();
     const thread = useChatThread(conversation);
     const { markRead, sendText, sendFile, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
@@ -225,7 +225,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                         <Button type="text" size="small" aria-label={text('searchOpen')} aria-pressed={isSearching} icon={<SearchOutlined />} onClick={() => (isSearching ? closeSearch() : setIsSearching(true))} className={HEADER_BUTTON} />
                     </Tooltip>
                 )}
-                <AlertSettings />
+                {alertsEnabled && <AlertSettings />}
                 {headerActions}
             </header>
 

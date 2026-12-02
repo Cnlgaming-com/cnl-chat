@@ -3,10 +3,11 @@
 import { Button, Spin } from 'antd';
 import { useEffect, useState } from 'react';
 
-import type { ChatConversation } from './chat.type.ts';
+import type { ChatConversation, ChatFailureReason } from './chat.type.ts';
 
 import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
+import { getFailureReason } from './chat-transport.error.ts';
 import { ChatWindow } from './chat-window.tsx';
 
 export interface ChatBoxProps {
@@ -35,7 +36,8 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
     const { transport, me, connection, retryConnection, loginPrompt } = useChat();
     const { text } = useChatText();
     const [conversation, setConversation] = useState<ChatConversation | null>(null);
-    const [openFailed, setOpenFailed] = useState(false);
+    /** Why opening failed; `null` while it hasn't. */
+    const [openFailure, setOpenFailure] = useState<ChatFailureReason | 'unknown' | null>(null);
     const [openAttempt, setOpenAttempt] = useState(0);
     const meId = me?.id;
     const isFilled = className?.includes('h-full');
@@ -49,7 +51,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
         let cancelled = false;
 
         // eslint-disable-next-line react-hooks/set-state-in-effect
-        setOpenFailed(false);
+        setOpenFailure(null);
         transport.openConversation({
             ...(orderId ? { orderId } : {}),
             ...(orderCode ? { orderCode } : {}),
@@ -60,9 +62,9 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
                     setConversation(opened);
                 }
             })
-            .catch(() => {
+            .catch((error: unknown) => {
                 if (!cancelled) {
-                    setOpenFailed(true);
+                    setOpenFailure(getFailureReason(error) ?? 'unknown');
                 }
             });
 
@@ -75,13 +77,22 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
         return <div className={`${frameClass} w-full ${className ?? ''}`}>{loginPrompt ?? <DefaultLoginPrompt />}</div>;
     }
 
-    if (connection === 'failed' || connection === 'unavailable' || openFailed) {
+    if (connection === 'failed' || connection === 'unavailable' || openFailure) {
+        let message = text('loadFailed');
+
+        if (connection === 'unavailable') {
+            message = text('chatUnavailable');
+        }
+        else if (openFailure === 'notStarted') {
+            message = text('failureNotStarted');
+        }
+
         return (
             <div className={`flex ${frameClass} w-full flex-col items-center justify-center gap-3 bg-[#141414] px-4 text-center text-white ${className ?? ''}`}>
-                <div className="font-medium">{text(connection === 'unavailable' ? 'chatUnavailable' : 'loadFailed')}</div>
+                <div className="font-medium">{message}</div>
                 <Button
                     type="primary"
-                    onClick={() => (openFailed ? setOpenAttempt(attempt => attempt + 1) : retryConnection())}
+                    onClick={() => (openFailure ? setOpenAttempt(attempt => attempt + 1) : retryConnection())}
                     className="h-auto! rounded-lg! bg-primary-dark! px-6! py-2!"
                 >
                     {text('retry')}

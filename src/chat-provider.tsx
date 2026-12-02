@@ -31,6 +31,10 @@ interface ChatContextValue {
     notify: ChatNotify;
     /** What a logged-out visitor sees in place of the chat. */
     loginPrompt: ReactNode;
+    /** Whether the chat plays its own sound and notifications, and shows their settings. */
+    alertsEnabled: boolean;
+    /** Called after a message is saved. */
+    onMessageSent?: ((conversation: ChatConversation, message: ChatMessage) => void) | undefined;
 }
 
 /** Short confirmations and errors, shown the host app's way. */
@@ -76,9 +80,16 @@ export interface ChatProviderProps {
     notify?: ChatNotify;
     /** Replaces the default "log in to chat" text, e.g. with the app's login form. */
     loginPrompt?: ReactNode;
+    /**
+     * The chat's own message sound and browser notifications. Turn off when the app alerts on its
+     * own, as the admin app's ringer does. Defaults to on.
+     */
+    alerts?: boolean;
+    /** Called after each message is saved, e.g. to stop an alert for that conversation. */
+    onMessageSent?: (conversation: ChatConversation, message: ChatMessage) => void;
 }
 
-export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt }: ChatProviderProps) {
+export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, onMessageSent }: ChatProviderProps) {
     const [connection, setConnection] = useState<ChatConnectionStatus>('connecting');
     const [conversations, setConversations] = useState<ChatConversation[]>([]);
     const [onlineUsers, setOnlineUsers] = useState<ReadonlySet<string>>(() => new Set());
@@ -90,11 +101,13 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     const meRef = useRef(me);
     const chatText = useMemo(() => createChatText(translate, locale), [translate, locale]);
     const chatTextRef = useRef(chatText);
+    const alertsRef = useRef(alerts);
 
     useEffect(() => {
         meRef.current = me;
         chatTextRef.current = chatText;
-    }, [me, chatText]);
+        alertsRef.current = alerts;
+    }, [me, chatText, alerts]);
 
     useEffect(() => {
         const stored = loadAlertPreferences();
@@ -135,7 +148,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
                     const isWatched = (watched.current.get(event.message.conversationId) ?? 0) > 0;
                     const { sound, desktop } = preferencesRef.current;
 
-                    if (shouldAlert(event.message, meRef.current?.id, isWatched, document.hidden)) {
+                    if (alertsRef.current && shouldAlert(event.message, meRef.current?.id, isWatched, document.hidden)) {
                         if (sound) {
                             playMessageSound();
                         }
@@ -207,7 +220,9 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         watchConversation,
         notify,
         loginPrompt,
-    }), [transport, me, connection, conversations, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt]);
+        alertsEnabled: alerts,
+        onMessageSent,
+    }), [transport, me, connection, conversations, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, onMessageSent]);
 
     return (
         <ChatContext value={value}>

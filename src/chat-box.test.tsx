@@ -97,6 +97,36 @@ describe('ChatBox', () => {
         expect(open).toHaveBeenCalledTimes(2);
     });
 
+    it('says when the customer hasn\'t started the chat yet', async () => {
+        vi.spyOn(transport, 'openConversation').mockRejectedValue(new ChatTransportError('notStarted'));
+
+        renderBox();
+
+        expect(await screen.findByText('The customer hasn\'t started this chat yet.')).toBeTruthy();
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    });
+
+    it('hides its own alert settings when the app alerts by itself, and reports sent messages', async () => {
+        const sent = vi.fn();
+
+        render(
+            <ChatProvider transport={transport} me={ME} alerts={false} onMessageSent={sent}>
+                <ChatBox orderId="48213" orderCode="CNL-48213" />
+            </ChatProvider>,
+        );
+
+        const input = await waitForComposer();
+
+        expect(screen.queryByRole('button', { name: 'Notification settings' })).toBeNull();
+        fireEvent.change(input, { target: { value: 'On it' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+
+        await waitFor(() => expect(sent).toHaveBeenCalledWith(
+            expect.objectContaining({ id: 'ORDER-48213' }),
+            expect.objectContaining({ text: 'On it', delivery: 'sent' }),
+        ));
+    });
+
     it('passes the order through when opening the conversation', async () => {
         const open = vi.spyOn(transport, 'openConversation');
 

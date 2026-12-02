@@ -27,6 +27,7 @@ export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER';
 export type ChatV2SendResultKind = 'CREATED' | 'REPLAYED' | 'CONTENT_REMOVED';
 export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'READ_STATE' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
 export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
+export type ChatV2DoneResultKind = 'COMPLETED' | 'REPLAYED' | 'UNCHANGED';
 export type ChatV2ImageFormat = 'JPEG' | 'PNG' | 'WEBP';
 
 /** Every Chat v2 query and mutation answers in this envelope. */
@@ -54,6 +55,10 @@ export interface ChatV2Conversation {
     lastReadSequence: string;
     unreadCount: number;
     unreadCountCapped: boolean;
+    /** Marked done, and no customer message since. A customer message clears it. */
+    done: boolean;
+    doneRevision: number;
+    markDoneAvailable: boolean;
 }
 
 export interface ChatV2Attachment {
@@ -85,7 +90,7 @@ export interface ChatV2Signal {
     sequence?: string | null;
 }
 
-const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped';
+const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision markDoneAvailable';
 const ATTACHMENT_FIELDS = 'id byteSize format width height mime originalUrl';
 
 export const GET_CONVERSATION = operation<
@@ -139,6 +144,15 @@ mutation MarkChatV2Read($input: Input_MarkChatV2Read!) {
   markChatV2Read(input: $input) { success message result { lastReadSequence } }
 }`);
 
+/** Staff only. `expectedLatestMessageSequence` comes from a fresh conversation read. */
+export const MARK_DONE = operation<
+    { markChatV2Done: ChatV2Response<{ kind: ChatV2DoneResultKind; changed: boolean; done: boolean; doneRevision: number }> },
+    { input: { audience: ChatV2Audience; conversationId: string; expectedLatestMessageSequence: string; doneKey: string } }
+>('MarkChatV2Done', `
+mutation MarkChatV2Done($input: Input_MarkChatV2Done!) {
+  markChatV2Done(input: $input) { success message result { kind changed done doneRevision } }
+}`);
+
 export const CREATE_IMAGE_INTENT = operation<
     { createChatV2ImageIntent: ChatV2Response<{ id: string; state: string }> },
     { input: ChatV2ScopeInput }
@@ -180,6 +194,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_MEDIA_CAPABILITIES,
     SEND_MESSAGE,
     MARK_READ,
+    MARK_DONE,
     CREATE_IMAGE_INTENT,
     COMPLETE_IMAGE_UPLOAD,
     CONVERSATION_UPDATES,

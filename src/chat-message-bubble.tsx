@@ -17,10 +17,12 @@ const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
     attachmentExpired: 'failureAttachmentExpired',
     chatUnavailable: 'failureChatUnavailable',
     invalidInput: 'failureInvalidInput',
+    notStarted: 'failureNotStarted',
     orderUnavailable: 'failureOrderUnavailable',
     orderUnpaid: 'failureOrderUnpaid',
     rateLimited: 'failureRateLimited',
     signedOut: 'failureSignedOut',
+    staleState: 'failureStaleState',
     temporary: 'failureTemporary',
 };
 

@@ -20,6 +20,6 @@ export { ChatTransportError, getFailureReason } from './chat-transport.error.ts'
 export { CHAT_V2_AUDIENCE, CHAT_V2_OPERATIONS } from './chat-v2.operations.ts';
 export type { ChatV2Audience } from './chat-v2.operations.ts';
 export { CHAT_V2_CAPABILITIES, ChatV2Transport, createChatV2Transport, toChatV2Error } from './chat-v2.transport.ts';
-export type { ChatV2ConversationInfo, ChatV2TransportOptions } from './chat-v2.transport.ts';
+export type { ChatV2ConversationInfo, ChatV2ConversationState, ChatV2MarkDoneResult, ChatV2MessageSummary, ChatV2TransportOptions } from './chat-v2.transport.ts';
 export { ChatWindow } from './chat-window.tsx';
 export type * from './chat.type.ts';

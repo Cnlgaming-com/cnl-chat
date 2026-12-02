@@ -16,7 +16,7 @@ import type {
     ChatTransport,
     ChatUser,
 } from './chat.type.ts';
-import type { ChatV2Audience, ChatV2Conversation, ChatV2Message, ChatV2Operation, ChatV2ScopeInput, ChatV2Signal } from './chat-v2.operations.ts';
+import type { ChatV2Audience, ChatV2AuthorKind, ChatV2Conversation, ChatV2DoneResultKind, ChatV2Message, ChatV2Operation, ChatV2ScopeInput, ChatV2Signal } from './chat-v2.operations.ts';
 
 import { ChatTransportError, getFailureReason } from './chat-transport.error.ts';
 import {
@@ -28,6 +28,7 @@ import {
     GET_MEDIA_CAPABILITIES,
     GET_MESSAGES,
     INBOX_UPDATES,
+    MARK_DONE,
     MARK_READ,
     SEND_MESSAGE,
 } from './chat-v2.operations.ts';
@@ -55,6 +56,8 @@ const EPOCH = new Date(0).toISOString();
 const MAX_PAGE = 50;
 const LIVE_PAGE = 30;
 const INBOX_PAGE = 50;
+/** Staff look for an Order's conversation this many inbox pages deep (newest first). */
+const ORDER_SEARCH_PAGES = 10;
 /** A refetch pages back at most this far looking for the last message it has seen. */
 const CATCH_UP_PAGES = 10;
 /** The backend closes the socket with this when the page's Origin isn't allowed. */
@@ -121,6 +124,26 @@ export interface ChatV2ConversationInfo {
     orderCode?: string;
 }
 
+/** Staff: a conversation as the backend sees it now, for app rules such as alerts and Mark done. */
+export type ChatV2ConversationState = ChatV2Conversation;
+
+/** Staff: one saved message, as plain data. */
+export interface ChatV2MessageSummary {
+    id: string;
+    kind: ChatV2AuthorKind;
+    authorName?: string;
+    sentAt: string;
+    sequence: string;
+    text: string;
+    imageCount: number;
+}
+
+export interface ChatV2MarkDoneResult {
+    kind: ChatV2DoneResultKind;
+    done: boolean;
+    changed: boolean;
+}
+
 export interface ChatV2TransportOptions {
     /** `CUSTOMER` for the storefront (default), `STAFF` for the admin app. Each uses its own session cookie. */
     audience?: ChatV2Audience;
@@ -166,6 +189,8 @@ export function toChatV2Error(code: unknown, message = ''): ChatTransportError {
             return new ChatTransportError('rateLimited', message);
         case 'UPLOAD_NOT_READY':
             return new ChatTransportError('attachmentExpired', message);
+        case 'STALE_STATE':
+            return new ChatTransportError('staleState', message);
         case 'INVALID_INPUT':
         case 'CONFLICTING_RETRY':
         case '400':
@@ -333,6 +358,17 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     async openConversation(params: ChatOpenParams): Promise<ChatConversation> {
+        // Staff can't look a conversation up by Order, only find it in the inbox.
+        if (this.isStaff && params.orderId && !params.conversationId) {
+            const remoteId = await this.findOrderConversation(params.orderId);
+
+            if (!remoteId) {
+                throw new ChatTransportError('notStarted', `No conversation yet for Order ${params.orderId}.`);
+            }
+
+            return this.openConversation({ ...params, conversationId: remoteId });
+        }
+
         const scope = this.scopeFor(params);
 
         await this.refreshConversation(scope);
@@ -533,6 +569,103 @@ export class ChatV2Transport implements ChatTransport {
         };
     }
 
+    /**
+     * Staff: marks the conversation's current work done for the whole team. Reads the conversation
+     * first, so a message that arrived since the agent looked fails with `staleState` instead of
+     * being marked done unseen. Accepts the UI id or the backend id.
+     */
+    async markDone(conversationId: string): Promise<ChatV2MarkDoneResult> {
+        const scope = this.scopes.get(conversationId) ?? [...this.scopes.values()].find(item => item.remoteId === conversationId);
+        const remoteId = scope?.remoteId ?? (scope ? undefined : conversationId);
+
+        if (!this.isStaff || !remoteId) {
+            throw new ChatTransportError('invalidInput', 'Only staff can mark an existing conversation done.');
+        }
+
+        const current = await this.fetchConversationState(remoteId);
+
+        if (!current) {
+            throw new ChatTransportError('notStarted');
+        }
+
+        const result = this.unwrap((await this.request(MARK_DONE, {
+            input: {
+                audience: this.audience,
+                conversationId: remoteId,
+                expectedLatestMessageSequence: current.latestMessageSequence,
+                doneKey: toSendKey(`done-${remoteId}-${current.latestMessageSequence}`),
+            },
+        }, { write: true })).markChatV2Done);
+
+        const target = scope ?? this.scopeForRemote(current);
+
+        await this.refreshConversation(target).catch(() => undefined);
+
+        return { kind: result.kind, done: result.done, changed: result.changed };
+    }
+
+    /** Staff: the conversation as the backend sees it now, or `null` when it doesn't exist. */
+    async fetchConversationState(remoteId: string): Promise<ChatV2ConversationState | null> {
+        const data = await this.request(GET_CONVERSATION, { input: { audience: this.audience, conversationId: remoteId } });
+
+        return this.unwrapNullable(data.chatV2Conversation);
+    }
+
+    /** Staff: one page of saved messages, oldest first. Pass `nextCursor` back for the page before it. */
+    async fetchMessagePage(remoteId: string, { cursor, limit = MAX_PAGE }: { cursor?: string; limit?: number } = {}): Promise<{ messages: ChatV2MessageSummary[]; nextCursor?: string }> {
+        const data = await this.request(GET_MESSAGES, {
+            input: { audience: this.audience, conversationId: remoteId, limit: Math.min(Math.max(limit, 1), MAX_PAGE), ...(cursor ? { cursor } : {}) },
+        });
+        const page = this.unwrap(data.chatV2Messages);
+
+        return {
+            messages: page.items.map(item => ({
+                id: item.id,
+                kind: item.kind,
+                ...(item.authorName ? { authorName: item.authorName } : {}),
+                sentAt: new Date(item.sentAt).toISOString(),
+                sequence: item.sequence,
+                text: item.body,
+                imageCount: item.attachments.length,
+            })),
+            ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        };
+    }
+
+    /** Staff: the backend id of an Order's conversation, looked up in the inbox (newest first). */
+    private async findOrderConversation(orderId: string): Promise<string | undefined> {
+        const known = [...this.scopes.values()].find(scope => scope.orderId === orderId && scope.remoteId);
+
+        if (known) {
+            return known.remoteId;
+        }
+
+        const generation = this.generation;
+        let cursor: string | undefined;
+
+        for (let page = 0; page < ORDER_SEARCH_PAGES; page += 1) {
+            const data = await this.request(GET_CONVERSATIONS, {
+                input: { audience: this.audience, filter: 'ALL', limit: INBOX_PAGE, ...(cursor ? { cursor } : {}) },
+            });
+            const result = this.unwrap(data.chatV2Conversations);
+            const match = result.items.find(item => item.channel === 'ORDER' && item.orderId === orderId);
+
+            if (match) {
+                if (generation === this.generation) {
+                    this.scopeForRemote(match).remote = match;
+                }
+
+                return match.id;
+            }
+            if (!result.nextCursor) {
+                return undefined;
+            }
+            cursor = result.nextCursor;
+        }
+
+        return undefined;
+    }
+
     private emit(event: ChatEvent): void {
         this.listeners.forEach(listener => listener(event));
     }
@@ -571,6 +704,10 @@ export class ChatV2Transport implements ChatTransport {
             const existing = [...this.scopes.values()].find(scope => scope.remoteId === params.conversationId);
 
             if (existing) {
+                if (params.orderCode) {
+                    existing.orderCode = params.orderCode;
+                }
+
                 return existing;
             }
 
@@ -669,6 +806,9 @@ export class ChatV2Transport implements ChatTransport {
             // An unset read mark comes back as an empty string.
             ...(remote?.lastReadSequence ? { myLastReadSequence: remote.lastReadSequence } : {}),
             updatedAt: remote?.lastMessageAt ? new Date(remote.lastMessageAt).toISOString() : EPOCH,
+            ...(scope.remoteId ? { remoteId: scope.remoteId } : {}),
+            ...(scope.orderId ? { orderId: scope.orderId } : {}),
+            ...(remote ? { done: remote.done, markDoneAvailable: remote.markDoneAvailable } : {}),
         };
     }
 

@@ -28,8 +28,14 @@ function toReplyPreview(message: ChatMessage): ChatReplyPreview {
 }
 
 export function useChatThread(conversation: ChatConversation) {
-    const { transport, me, capabilities } = useChat();
+    const { transport, me, capabilities, onMessageSent } = useChat();
     const conversationId = conversation.id;
+    // Read when a send finishes, so a slow send reports to the latest callback and conversation.
+    const sentRef = useRef({ onMessageSent, conversation });
+
+    useEffect(() => {
+        sentRef.current = { onMessageSent, conversation };
+    }, [onMessageSent, conversation]);
     const meId = me?.id ?? '';
     const [state, dispatch] = useReducer(threadReducer, conversation.peerLastReadAt, createThreadState);
     const stateRef = useRef(state);
@@ -142,6 +148,7 @@ export function useChatThread(conversation: ChatConversation) {
                 if (localAttachment && !keepPreview && blobUrls.current.delete(localAttachment.url)) {
                     URL.revokeObjectURL(localAttachment.url);
                 }
+                sentRef.current.onMessageSent?.(sentRef.current.conversation, saved);
             }
             catch (error) {
                 const failureReason = getFailureReason(error);

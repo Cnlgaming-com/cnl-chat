@@ -1,7 +1,7 @@
 'use client';
 
 import { Avatar, Badge, Empty, Input, Segmented, Spin } from 'antd';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatConversation, ChatConversationKind } from './chat.type.ts';
 
@@ -46,17 +46,79 @@ export interface ChatInboxProps {
     className?: string;
     /** Open the customer's general chat first, as the storefront Messages page does. Staff turn this off. */
     openGeneral?: boolean;
+    /** Show only Order or only general chats, without the filter control. */
+    kind?: ChatConversationKind;
+    /** Backend id of a conversation to open, e.g. from a link. Opens again whenever it changes. */
+    focusConversationId?: string;
+    /** Open the newest conversation when nothing is open yet. */
+    selectFirst?: boolean;
+    /** Every change of the open conversation, including automatic ones. `null` when none is open. */
+    onConversationSelected?: (conversation: ChatConversation | null) => void;
+    /** Only when the user picks a conversation from the list. */
+    onSelectConversation?: (conversation: ChatConversation) => void;
 }
 
-export function ChatInbox({ className = '', openGeneral = true }: ChatInboxProps) {
+export function ChatInbox({
+    className = '',
+    openGeneral = true,
+    kind,
+    focusConversationId,
+    selectFirst = false,
+    onConversationSelected,
+    onSelectConversation,
+}: ChatInboxProps) {
     const { transport, me, connection, conversations, retryConnection } = useChat();
     const { text } = useChatText();
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [filter, setFilter] = useState<InboxFilter>('all');
     const [query, setQuery] = useState('');
-    const visible = useMemo(() => filterConversations(conversations, filter, query), [conversations, filter, query]);
+    const visible = useMemo(() => filterConversations(conversations, kind ?? filter, query), [conversations, kind, filter, query]);
     const selected = conversations.find(conversation => conversation.id === selectedId);
     const meId = me?.id;
+    const firstVisibleId = visible[0]?.id;
+    const shownRef = useRef<{ id: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ id: null, callback: onConversationSelected });
+
+    useEffect(() => {
+        shownRef.current.callback = onConversationSelected;
+    }, [onConversationSelected]);
+
+    // Reports the open conversation once it is known, and again whenever it changes.
+    useEffect(() => {
+        const id = selected?.id ?? null;
+
+        if (shownRef.current.id === id) {
+            return;
+        }
+        shownRef.current.id = id;
+        shownRef.current.callback?.(selected ?? null);
+    }, [selected]);
+
+    useEffect(() => {
+        if (selectFirst && !selectedId && !focusConversationId && firstVisibleId) {
+            // eslint-disable-next-line react-hooks/set-state-in-effect
+            setSelectedId(firstVisibleId);
+        }
+    }, [selectFirst, selectedId, focusConversationId, firstVisibleId]);
+
+    useEffect(() => {
+        if (!focusConversationId || !meId || connection !== 'connected') {
+            return;
+        }
+
+        let cancelled = false;
+
+        transport.openConversation({ conversationId: focusConversationId })
+            .then((opened) => {
+                if (!cancelled && (!kind || opened.kind === kind)) {
+                    setSelectedId(opened.id);
+                }
+            })
+            .catch(() => undefined);
+
+        return () => {
+            cancelled = true;
+        };
+    }, [transport, meId, connection, focusConversationId, kind]);
 
     // Opens on the general chat, which is what the Messages page shows customers today.
     useEffect(() => {
@@ -110,17 +172,19 @@ export function ChatInbox({ className = '', openGeneral = true }: ChatInboxProps
                         value={query}
                         onChange={event => setQuery(event.target.value)}
                     />
-                    <Segmented<InboxFilter>
-                        block
-                        size="small"
-                        value={filter}
-                        onChange={setFilter}
-                        options={[
-                            { value: 'all', label: text('conversationsAll') },
-                            { value: 'order', label: text('conversationsOrders') },
-                            { value: 'general', label: text('conversationsGeneral') },
-                        ]}
-                    />
+                    {!kind && (
+                        <Segmented<InboxFilter>
+                            block
+                            size="small"
+                            value={filter}
+                            onChange={setFilter}
+                            options={[
+                                { value: 'all', label: text('conversationsAll') },
+                                { value: 'order', label: text('conversationsOrders') },
+                                { value: 'general', label: text('conversationsGeneral') },
+                            ]}
+                        />
+                    )}
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto">
                     {visible.length === 0
@@ -130,7 +194,10 @@ export function ChatInbox({ className = '', openGeneral = true }: ChatInboxProps
                                     key={conversation.id}
                                     conversation={conversation}
                                     isSelected={conversation.id === selectedId}
-                                    onSelect={() => setSelectedId(conversation.id)}
+                                    onSelect={() => {
+                                        setSelectedId(conversation.id);
+                                        onSelectConversation?.(conversation);
+                                    }}
                                 />
                             ))}
                 </div>

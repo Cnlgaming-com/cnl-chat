@@ -54,6 +54,9 @@ function conversation(extra: Record<string, unknown> = {}) {
         lastReadSequence: '01M6J7ZHW00000000000000001',
         unreadCount: 1,
         unreadCountCapped: false,
+        done: false,
+        doneRevision: 0,
+        markDoneAvailable: true,
         ...extra,
     };
 }
@@ -813,6 +816,89 @@ describe('ChatV2Transport for staff', () => {
         expect(uploads).toEqual([`${API}/rest/chat-v2/images/att-1?audience=STAFF`]);
     });
 
+    it('opens an Order chat by finding its conversation in the inbox, paging back when needed', async () => {
+        const older = conversation({ id: 'conv-old-order', channel: 'ORDER', orderId: 'o-1' });
+
+        backend.on('GetChatV2Conversations', ({ variables }) => (variables.input?.['cursor']
+            ? ok('chatV2Conversations', { items: [older], nextCursor: null })
+            : ok('chatV2Conversations', { items: inbox, nextCursor: 'page-2' })));
+        backend.on('GetChatV2Conversation', ({ variables }) => ok('chatV2Conversation', [...inbox, older].find(item => item.id === variables.input?.['conversationId']) ?? null));
+        await transport.connect(ME);
+
+        const opened = await transport.openConversation({ orderId: 'o-1', orderCode: 'ORD-1' });
+
+        expect(opened).toMatchObject({ id: 'ORDER-o-1', kind: 'order', remoteId: 'conv-old-order', orderId: 'o-1', orderCode: 'ORD-1' });
+        expect(backend.last('GetChatV2Conversation').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-old-order' });
+        // Staff never ask the backend for an Order scope: it answers "Choose a conversation".
+        expect(backend.calls.some(call => call.operationName === 'GetChatV2Conversation' && call.variables.input?.['orderId'])).toBe(false);
+    });
+
+    it('says an Order chat has not started when no conversation exists for it', async () => {
+        await transport.connect(ME);
+
+        const error = await transport.openConversation({ orderId: 'o-none' }).catch((caught: unknown) => caught);
+
+        expect(getFailureReason(error)).toBe('notStarted');
+    });
+
+    it('marks done against the latest saved message and refreshes the conversation', async () => {
+        inbox[0] = conversation({ id: 'conv-general', latestMessageSequence: 'seq-9', done: false, doneRevision: 0, markDoneAvailable: true });
+        backend.on('MarkChatV2Done', () => {
+            inbox[0] = { ...inbox[0]!, done: true, doneRevision: 1, markDoneAvailable: false };
+
+            return ok('markChatV2Done', { kind: 'COMPLETED', changed: true, done: true, doneRevision: 1 });
+        });
+        await transport.connect(ME);
+
+        const result = await transport.markDone('GENERAL-conv-general');
+
+        expect(result).toEqual({ kind: 'COMPLETED', changed: true, done: true });
+        const call = backend.last('MarkChatV2Done');
+        expect(call.variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general', expectedLatestMessageSequence: 'seq-9' });
+        expect(call.variables.input?.['doneKey']).toMatch(/^[\w-]{1,128}$/);
+        expect(call.headers['X-Chat-Route']).toBe('write');
+        expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: 'GENERAL-conv-general', done: true, markDoneAvailable: false }) });
+    });
+
+    it('reports a newer message during Mark done as stale state', async () => {
+        backend.on('MarkChatV2Done', () => graphqlError('STALE_STATE', 'A newer message arrived. Refresh before marking done.'));
+        await transport.connect(ME);
+
+        const error = await transport.markDone('conv-general').catch((caught: unknown) => caught);
+
+        expect(getFailureReason(error)).toBe('staleState');
+    });
+
+    it('reads conversation state and plain message pages for app rules', async () => {
+        backend.on('GetChatV2Messages', ({ variables }) => ok('chatV2Messages', {
+            items: [remoteMessage('m1', 's1', { kind: 'CUSTOMER', authorName: null, attachments: [{ id: 'a1' }] }), remoteMessage('m2', 's2')],
+            nextCursor: variables.input?.['cursor'] ? null : 'older',
+        }));
+        await transport.connect(ME);
+
+        const state = await transport.fetchConversationState('conv-general');
+        const page = await transport.fetchMessagePage('conv-general', { limit: 500 });
+
+        expect(state).toMatchObject({ id: 'conv-general', unreadCount: 2 });
+        expect(page).toEqual({
+            messages: [
+                { id: 'm1', kind: 'CUSTOMER', sentAt: '2026-11-27T03:00:00.000Z', sequence: 's1', text: 'body m1', imageCount: 1 },
+                { id: 'm2', kind: 'AGENT', authorName: 'An', sentAt: '2026-11-27T03:00:00.000Z', sequence: 's2', text: 'body m2', imageCount: 0 },
+            ],
+            nextCursor: 'older',
+        });
+        expect(backend.last('GetChatV2Messages').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-general', limit: 50 });
+    });
+
+    it('gives inbox conversations their backend id, Order and Done state', async () => {
+        inbox[1] = conversation({ id: 'conv-order', channel: 'ORDER', orderId: 'o-7', done: true, markDoneAvailable: false });
+        await transport.connect(ME);
+
+        const list = await transport.listConversations();
+
+        expect(list[1]).toMatchObject({ id: 'ORDER-o-7', remoteId: 'conv-order', orderId: 'o-7', done: true, markDoneAvailable: false });
+    });
+
     it('names conversations with the host app\'s titles', async () => {
         createStaffTransport({ conversationTitle: info => (info.channel === 'GENERAL' ? `Chat ${info.conversationId}` : undefined) });
         await transport.connect(ME);
@@ -831,6 +917,7 @@ describe('toChatV2Error', () => {
         ['FORBIDDEN', 'That Order is not available in this chat.', 'orderUnavailable'],
         ['QUOTA_EXCEEDED', '', 'rateLimited'],
         ['UPLOAD_NOT_READY', '', 'attachmentExpired'],
+        ['STALE_STATE', '', 'staleState'],
         ['INVALID_INPUT', '', 'invalidInput'],
         [400, 'GraphQL document exceeds the limit', 'invalidInput'],
         ['RETRYABLE_DEPENDENCY', '', 'temporary'],

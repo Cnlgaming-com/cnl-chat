@@ -20,8 +20,8 @@ export GITHUB_PACKAGES_TOKEN=<token>   # also set it as a CI secret
 pnpm add @cnlgaming-com/cnl-chat
 ```
 
-Peer dependencies the app already has: `react` and `react-dom` 19, `antd` 6, `@ant-design/icons` 6
-and `graphql` 16.
+Peer dependencies the app already has: `react` and `react-dom` 19, `antd` 5.27+ or 6,
+`@ant-design/icons` 6 and `graphql` 16.
 
 ### Tailwind
 
@@ -68,13 +68,36 @@ const transport = createChatV2Transport({
     conversationTitle: info => (info.orderId ? `Order ${info.orderId}` : undefined),
 });
 
-<ChatProvider transport={transport} me={{ id: admin.id, name: admin.name }}>
-    <ChatInbox openGeneral={false} />
+<ChatProvider transport={transport} me={{ id: admin.id, name: admin.name }} alerts={false}>
+    <ChatInbox openGeneral={false} kind="order" selectFirst focusConversationId={fromLink} />
+    <ChatBox orderId={order.id} />
 </ChatProvider>
 ```
 
 Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps it live with
-`chatV2Inbox`. Open a conversation from a link with `transport.openConversation({ conversationId })`.
+`chatV2Inbox`. Staff can't look a conversation up by Order, so `ChatBox orderId` searches the
+inbox (up to 500 conversations deep); with none yet it says the customer hasn't started the chat.
+
+Staff-only transport methods:
+
+| Method | |
+| :-- | :-- |
+| `markDone(id)` | Marks the conversation's current work done for the team. Fails with `staleState` if a message arrived since the agent looked |
+| `fetchConversationState(id)` | The conversation as the backend sees it now (`done`, `latestMessageSequence`, the agent's own read mark and unread count) |
+| `fetchMessagePage(id, { cursor })` | Saved messages as plain data, oldest first, with `nextCursor` for the page before |
+
+Each conversation carries its backend id (`remoteId`), `orderId`, `done` and `markDoneAvailable`.
+
+### `ChatInbox` props
+
+| Prop | |
+| :-- | :-- |
+| `openGeneral` | Opens the customer's general chat first (default `true`). Staff turn it off |
+| `kind` | `'order'` or `'general'`: show only that kind, without the filter |
+| `focusConversationId` | Backend id to open, e.g. from a link |
+| `selectFirst` | Open the newest conversation when none is open |
+| `onConversationSelected` | Every change of the open conversation, including automatic ones |
+| `onSelectConversation` | Only when the user picks one |
 
 ### `ChatProvider` props
 
@@ -86,6 +109,8 @@ Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps i
 | `locale` | `en-US` | Dates and numbers |
 | `notify` | AntD `message` | `{ error, success }` for short confirmations and errors |
 | `loginPrompt` | Plain "log in" text | What a logged-out visitor sees |
+| `alerts` | `true` | The chat's own message sound and browser notifications. Turn off when the app alerts on its own |
+| `onMessageSent` | none | Called after each message is saved |
 
 ### What Chat v2 supports today
 
@@ -93,8 +118,9 @@ Text, private images (JPEG, PNG, WebP), read marks, unread counts and live updat
 delete, reactions, search, typing, presence, voice, location and files are hidden through
 `transport.capabilities` until the backend adds them. The mock transport turns everything on.
 
-Not built yet for staff: Follow, Mark done and personal notices. The inbox has no customer names
-(the API doesn't return them), so pass `conversationTitle` if the app can name a conversation.
+Not built yet for staff: Follow and personal notices. The inbox has no customer names (the API
+doesn't return them), so pass `conversationTitle` if the app can name a conversation. Chat v2 doesn't
+say how far the customer has read, or whether another agent has read a chat.
 
 ## Develop
 

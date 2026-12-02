@@ -1,6 +1,6 @@
 {
     "name": "@cnlgaming-com/cnl-chat",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Native chat UI and Chat v2 transport shared by the cnlgaming storefront and admin apps.",
     "license": "UNLICENSED",
     "repository": {
@@ -35,7 +35,7 @@
     },
     "peerDependencies": {
         "@ant-design/icons": "^6.0.0",
-        "antd": "^6.0.0",
+        "antd": "^5.27.0 || ^6.0.0",
         "graphql": "^16.0.0",
         "react": "^19.0.0",
         "react-dom": "^19.0.0"

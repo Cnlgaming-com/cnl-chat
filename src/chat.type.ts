@@ -23,6 +23,10 @@ export type ChatFailureReason
         | 'rateLimited'
         | 'attachmentExpired'
         | 'invalidInput'
+        /** Staff: the customer hasn't started this conversation, so there is nothing to open yet. */
+        | 'notStarted'
+        /** A newer message arrived before the action was saved: refresh and decide again. */
+        | 'staleState'
         | 'temporary';
 
 /** What a backend supports. The UI hides every action whose flag is false. */
@@ -127,6 +131,13 @@ export interface ChatConversation {
     myLastReadSequence?: string;
     peerLastReadAt?: string;
     updatedAt: string;
+    /** Backend conversation id, once the conversation exists. Staff links and notices use it. */
+    remoteId?: string;
+    orderId?: string;
+    /** Staff: the work in this conversation was marked done, and no customer message came after. */
+    done?: boolean;
+    /** Staff: Mark done is available now. */
+    markDoneAvailable?: boolean;
 }
 
 export interface ChatOpenParams {
