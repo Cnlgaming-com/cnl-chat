@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 - 2026-12-05
+
+- Quoted reply and emoji reactions on the Chat v2 API (backend release 1C), for customers and
+  staff. Turned on by `chatV2Capabilities`, with the server's emoji list; a backend without release
+  1C keeps them hidden and is read as before.
+- Reactions show at once and roll back if the server refuses (`QUOTA_EXCEEDED`, `FORBIDDEN`); a busy
+  backend (`RETRYABLE_DEPENDENCY`, `INDETERMINATE_COMMIT`) is asked again with the same value.
+  Reactor names show in a tooltip.
+- `MESSAGE_UPDATED` hints reload only the named message (`chatV2MessagesByIds`); a refetch after a
+  lost hint also updates changed reactions.
+- Quotes of removed messages show "Original message unavailable"; image-only quotes show "Photo" or
+  "Photo × n". In my own bubble the quote uses the bubble's name colour, so it stays readable in the
+  classic look.
+- Types: `ChatReaction` gains optional `count`, `mine` and `names`; `ChatReplyPreview` gains
+  `available` and `attachmentCount`; `ChatCapabilities` gains `reactionEmojis`. New copy keys
+  `replyUnavailable` and `previewImages`.
+
 ## 0.3.0 - 2026-12-05
 
 - `appearance="classic"` on `ChatProvider`: the light TalkJS-style look (teal header and own

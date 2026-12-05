@@ -8,7 +8,7 @@ import type { ChatAttachmentError } from './chat.util.ts';
 import { useChat } from './chat-provider.tsx';
 import { getFailureReason } from './chat-transport.error.ts';
 import { createThreadState, threadReducer } from './chat.reducer.ts';
-import { findFirstUnreadId, isInlineImage, validateAttachment } from './chat.util.ts';
+import { findFirstUnreadId, isInlineImage, isMyReaction, validateAttachment, withMyReaction } from './chat.util.ts';
 
 const PAGE_SIZE = 30;
 const MAX_JUMP_PAGES = 20;
@@ -328,9 +328,25 @@ export function useChatThread(conversation: ChatConversation) {
         dispatch({ type: 'upsert', message: await transport.deleteMessage(conversationId, messageId) });
     }, [transport, conversationId]);
 
+    /** Shown at once and rolled back if the server refuses; the server's answer then wins. */
     const toggleReaction = useCallback(async (messageId: string, emoji: string) => {
-        dispatch({ type: 'upsert', message: await transport.toggleReaction(conversationId, messageId, emoji) });
-    }, [transport, conversationId]);
+        const before = stateRef.current.messages.find(message => message.id === messageId);
+
+        if (before && me) {
+            const reacted = before.reactions.some(reaction => reaction.emoji === emoji && isMyReaction(reaction, me.id));
+
+            dispatch({ type: 'upsert', message: withMyReaction(before, emoji, me.id, me.name, !reacted) });
+        }
+        try {
+            dispatch({ type: 'upsert', message: await transport.toggleReaction(conversationId, messageId, emoji) });
+        }
+        catch (error) {
+            if (before) {
+                dispatch({ type: 'upsert', message: before });
+            }
+            throw error;
+        }
+    }, [transport, conversationId, me]);
 
     const markRead = useCallback(() => {
         const last = stateRef.current.messages.at(-1);

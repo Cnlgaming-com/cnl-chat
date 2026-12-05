@@ -114,8 +114,20 @@ Each conversation carries its backend id (`remoteId`), `orderId`, `done` and `ma
 
 ### What Chat v2 supports today
 
-Text, private images (JPEG, PNG, WebP), read marks, unread counts and live updates. Reply, edit,
-delete, reactions, search, typing, presence, voice, location and files are hidden through
+Text, private images (JPEG, PNG, WebP), read marks, unread counts and live updates, plus quoted
+replies and emoji reactions on a backend with release 1C. On connect the transport asks
+`chatV2Capabilities`: it turns reply and reactions on and takes the emoji list from the server
+(currently 👍 ❤️ 😂 😮 😢 🙏). A backend without release 1C rejects that query, and the transport then
+reads messages without those fields and keeps both hidden, so the package works with either.
+
+- **Reply** sends `replyToMessageId`. A removed original shows "Original message unavailable"; an
+  image-only one shows "Photo" (or "Photo × n").
+- **Reactions** are set-style (`active: !mine`), shown at once and rolled back if refused; a busy
+  backend is asked again with the same value. Reactors are shown by name (tooltip), never by id.
+- **`MESSAGE_UPDATED`** reloads only the message it names (`chatV2MessagesByIds`), without paging or
+  scrolling; a refetch after a lost hint also picks up changed reactions.
+
+Edit, delete, search, typing, presence, voice, location and files stay hidden through
 `transport.capabilities` until the backend adds them. The mock transport turns everything on.
 
 Not built yet for staff: Follow and personal notices. The inbox has no customer names (the API

@@ -1,4 +1,4 @@
-import type { ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage } from './chat.type.ts';
+import type { ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage, ChatReaction } from './chat.type.ts';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -182,4 +182,51 @@ export function filterConversations(
             || conversation.title.toLowerCase().includes(needle)
             || (conversation.orderCode ?? '').toLowerCase().includes(needle);
     });
+}
+
+/** How many people reacted with this emoji. */
+export function reactionCount(reaction: ChatReaction): number {
+    return reaction.count ?? reaction.userIds.length;
+}
+
+/** Whether I reacted with this emoji. */
+export function isMyReaction(reaction: ChatReaction, meId: string): boolean {
+    return reaction.mine ?? reaction.userIds.includes(meId);
+}
+
+/**
+ * `message` with my `emoji` reaction switched on or off, as the server will answer. Used to show a
+ * reaction at once and roll it back if the server refuses.
+ */
+export function withMyReaction(message: ChatMessage, emoji: string, meId: string, meName: string, active: boolean): ChatMessage {
+    const existing = message.reactions.find(reaction => reaction.emoji === emoji);
+    const wasMine = existing ? isMyReaction(existing, meId) : false;
+
+    if (wasMine === active) {
+        return message;
+    }
+
+    const count = (existing ? reactionCount(existing) : 0) + (active ? 1 : -1);
+    const userIds = active ? [...(existing?.userIds ?? []), meId] : (existing?.userIds ?? []).filter(id => id !== meId);
+    const names = [...(existing?.names ?? [])];
+
+    if (active) {
+        names.push(meName);
+    }
+    else if (names.includes(meName)) {
+        // Someone else may share my name: drop one copy only.
+        names.splice(names.indexOf(meName), 1);
+    }
+    const next: ChatReaction = { emoji, userIds, count, mine: active, names };
+
+    if (count <= 0) {
+        return { ...message, reactions: message.reactions.filter(reaction => reaction.emoji !== emoji) };
+    }
+
+    return {
+        ...message,
+        reactions: existing
+            ? message.reactions.map(reaction => (reaction.emoji === emoji ? next : reaction))
+            : [...message.reactions, next],
+    };
 }

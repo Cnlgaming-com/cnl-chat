@@ -73,6 +73,33 @@ describe('useChatThread', () => {
         expect(result.current.messages).toHaveLength(before + 1);
     });
 
+    it('shows my reaction at once and takes it back when the server refuses it', async () => {
+        const { result } = await renderThread();
+        const target = result.current.messages.find(message => message.delivery === 'sent')!;
+        let refuse: (error: Error) => void = () => undefined;
+
+        vi.spyOn(transport, 'toggleReaction').mockImplementation(() => new Promise((_resolve, reject) => {
+            refuse = reject;
+        }));
+
+        let pending: Promise<void> = Promise.resolve();
+
+        act(() => {
+            pending = result.current.toggleReaction(target.id, '👍').catch(() => undefined);
+        });
+
+        const shown = result.current.messages.find(message => message.id === target.id)!;
+
+        expect(shown.reactions).toContainEqual(expect.objectContaining({ emoji: '👍', mine: true, count: 1, names: [ME.name] }));
+
+        await act(async () => {
+            refuse(new ChatTransportError('rateLimited'));
+            await pending;
+        });
+
+        expect(result.current.messages.find(message => message.id === target.id)?.reactions).toEqual(target.reactions);
+    });
+
     it('removes a failed message when discarded', async () => {
         const { result } = await renderThread();
         const before = result.current.messages.length;

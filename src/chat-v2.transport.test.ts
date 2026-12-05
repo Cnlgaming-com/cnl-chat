@@ -549,6 +549,8 @@ describe('ChatV2Transport', () => {
         it('collapses a burst of hints into one refetch plus one follow-up', async () => {
             let release: () => void = () => undefined;
 
+            // A backend before release 1C: no capabilities query, messages without reply and reactions.
+            backend.on('GetChatV2Capabilities', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "chatV2Capabilities" on type "Query".'));
             backend.on('GetChatV2Messages', () => {
                 return new Promise<unknown>((resolve) => {
                     release = () => resolve(ok('chatV2Messages', { items: page, nextCursor: null }));
@@ -725,6 +727,152 @@ describe('ChatV2Transport', () => {
             subscription!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: REMOTE_ID, sequence: 's9' } } });
             await flush();
             expect(events.filter(event => event.type === 'message:new')).toEqual([]);
+        });
+    });
+
+    describe('reply and reactions (release 1C)', () => {
+        const GENERAL = `GENERAL-${ME.id}`;
+        let page: Array<ReturnType<typeof remoteMessage>>;
+        let reactions: Array<{ emoji: string; count: number; mine: boolean; names: string[] }>;
+
+        beforeEach(() => {
+            backend.on('GetChatV2Capabilities', () => ok('chatV2Capabilities', { reply: true, reactions: true, reactionEmojis: ['👍', '❤️'] }));
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation()));
+            page = [remoteMessage('m1', 's1', { replyTo: null, reactions: [] })];
+            backend.on('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: page, nextCursor: null }));
+            reactions = [];
+            backend.on('SetChatV2Reaction', (call) => {
+                const { emoji, active } = call.variables.input as { emoji: string; active: boolean };
+
+                reactions = active ? [{ emoji, count: 1, mine: true, names: [ME.name] }] : [];
+
+                return ok('setChatV2Reaction', { messageId: 'm1', reactions, consistencyToken: null });
+            });
+        });
+
+        it('turns reply and reactions on with the server\'s emoji, and reads messages with them', async () => {
+            await transport.connect(ME);
+            await transport.listMessages(GENERAL);
+
+            expect(transport.capabilities).toMatchObject({ reply: true, reactions: true, reactionEmojis: ['👍', '❤️'] });
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(1);
+            expect(backend.count('GetChatV2Messages')).toBe(0);
+        });
+
+        it('keeps them off and reads messages as before on a backend without release 1C', async () => {
+            backend.on('GetChatV2Capabilities', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "chatV2Capabilities" on type "Query".'));
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', { items: [remoteMessage('m1', 's1')], nextCursor: null }));
+
+            await transport.connect(ME);
+            const { messages } = await transport.listMessages(GENERAL);
+
+            expect(transport.capabilities).toMatchObject({ reply: false, reactions: false });
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(0);
+            expect(messages[0]).toMatchObject({ id: 'm1', reactions: [] });
+            expect(messages[0]?.replyTo).toBeUndefined();
+        });
+
+        it('reads quotes, removed quotes and reactions', async () => {
+            page = [
+                remoteMessage('m2', 's2', {
+                    replyTo: { messageId: 'm1', available: true, sequence: 's1', authorName: 'Linh', kind: 'CUSTOMER', body: '', attachmentCount: 2 },
+                    reactions: [{ emoji: '👍', count: 2, mine: true, names: ['Linh', 'An'] }],
+                }),
+                remoteMessage('m3', 's3', {
+                    replyTo: { messageId: 'gone', available: false, sequence: null, authorName: null, kind: null, body: null, attachmentCount: 0 },
+                    reactions: [],
+                }),
+            ];
+            await transport.connect(ME);
+
+            const { messages } = await transport.listMessages(GENERAL);
+
+            expect(messages[0]?.replyTo).toEqual({ messageId: 'm1', senderName: 'Linh', kind: 'image', text: '', available: true, attachmentCount: 2 });
+            expect(messages[0]?.reactions).toEqual([{ emoji: '👍', userIds: [], count: 2, mine: true, names: ['Linh', 'An'] }]);
+            expect(messages[1]?.replyTo).toMatchObject({ messageId: 'gone', available: false });
+        });
+
+        it('sends a reply with the quoted message\'s id and shows the quote', async () => {
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', {
+                kind: 'CREATED', conversationId: REMOTE_ID, messageId: 'm9', sequence: 's9', sentAt: '2026-12-06T03:00:00.000Z',
+            }));
+            await transport.connect(ME);
+            await transport.listMessages(GENERAL);
+
+            const sent = await transport.sendMessage({ clientId: 'c1', conversationId: GENERAL, kind: 'text', text: 'Yes, that one.', replyToId: 'm1' });
+
+            expect(backend.last('SendChatV2Message').variables.input).toMatchObject({ replyToMessageId: 'm1', text: 'Yes, that one.' });
+            expect(sent.replyTo).toMatchObject({ messageId: 'm1', senderName: 'An', text: 'body m1', available: true });
+        });
+
+        it('turns my reaction on, then off, as a routed write', async () => {
+            await transport.connect(ME);
+            await transport.listMessages(GENERAL);
+
+            const on = await transport.toggleReaction(GENERAL, 'm1', '👍');
+            const off = await transport.toggleReaction(GENERAL, 'm1', '👍');
+
+            expect(on.reactions).toEqual([{ emoji: '👍', userIds: [], count: 1, mine: true, names: [ME.name] }]);
+            expect(off.reactions).toEqual([]);
+            expect(backend.calls.filter(call => call.operationName === 'SetChatV2Reaction').map(call => call.variables.input?.['active'])).toEqual([true, false]);
+            expect(backend.last('SetChatV2Reaction').headers['X-Chat-Route']).toBe('write');
+            expect(backend.last('SetChatV2Reaction').variables.input).toMatchObject({ audience: 'CUSTOMER', conversationId: REMOTE_ID, messageId: 'm1', emoji: '👍' });
+        });
+
+        it('asks a busy backend again with the same value, and forgets a refused reaction', async () => {
+            const answer = backend.handlers.get('SetChatV2Reaction')!;
+            let busy = 1;
+
+            backend.on('SetChatV2Reaction', call => (busy-- > 0 ? graphqlError('RETRYABLE_DEPENDENCY', 'Busy.') : answer(call)));
+            await transport.connect(ME);
+            await transport.listMessages(GENERAL);
+            await transport.toggleReaction(GENERAL, 'm1', '👍');
+
+            expect(backend.calls.filter(call => call.operationName === 'SetChatV2Reaction').map(call => call.variables.input?.['active'])).toEqual([true, true]);
+
+            backend.on('SetChatV2Reaction', () => graphqlError('QUOTA_EXCEEDED', 'Too many reactions.'));
+            const error = await transport.toggleReaction(GENERAL, 'm1', '❤️').catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('rateLimited');
+            backend.on('SetChatV2Reaction', answer);
+            await transport.toggleReaction(GENERAL, 'm1', '❤️');
+            // Not taken as done: the next click asks to turn it on again.
+            expect(backend.last('SetChatV2Reaction').variables.input?.['active']).toBe(true);
+        });
+
+        it('reloads only the message a MESSAGE_UPDATED hint names', async () => {
+            await transport.connect(ME);
+            await transport.listMessages(GENERAL);
+            transport.watch(GENERAL);
+            ws.signal('LISTENER_READY');
+            await flush();
+            backend.on('GetChatV2MessagesByIds', () => ok('chatV2MessagesByIds', [
+                remoteMessage('m1', 's1', { replyTo: null, reactions: [{ emoji: '❤️', count: 1, mine: false, names: ['An'] }] }),
+            ]));
+            const pageReads = backend.count('GetChatV2MessagesWithReactions');
+
+            expect(ws.active.at(-1)!.payload.query).toContain('messageId');
+            ws.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE_UPDATED', conversationId: REMOTE_ID, sequence: null, messageId: 'm1' } } });
+            await flush();
+
+            expect(backend.last('GetChatV2MessagesByIds').variables.input).toMatchObject({ conversationId: REMOTE_ID, ids: ['m1'] });
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(pageReads);
+            expect(events).toContainEqual({ type: 'message:updated', message: expect.objectContaining({ id: 'm1', reactions: [expect.objectContaining({ emoji: '❤️', names: ['An'] })] }) });
+        });
+
+        it('picks up a reaction whose hint was lost on the next refetch', async () => {
+            await transport.connect(ME);
+            await transport.listMessages(GENERAL);
+            transport.watch(GENERAL);
+            ws.signal('LISTENER_READY');
+            await flush();
+            page = [remoteMessage('m1', 's1', { replyTo: null, reactions: [{ emoji: '👍', count: 1, mine: false, names: ['An'] }] })];
+
+            ws.signal('MESSAGE');
+            await flush();
+
+            expect(events).toContainEqual({ type: 'message:updated', message: expect.objectContaining({ id: 'm1', reactions: [expect.objectContaining({ emoji: '👍' })] }) });
+            expect(events.some(event => event.type === 'message:new')).toBe(false);
         });
     });
 });

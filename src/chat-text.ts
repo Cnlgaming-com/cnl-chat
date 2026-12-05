@@ -80,10 +80,14 @@ export const CHAT_COPY = {
     offline: 'Offline',
     previewFile: 'File',
     previewImage: 'Photo',
+    /** An image-only quote with several images. */
+    previewImages: 'Photo × {count}',
     previewLocation: 'Location',
     previewVoice: 'Voice message',
     readTick: 'Read',
     replyingTo: 'Replying to {name}',
+    /** The quoted message was removed. */
+    replyUnavailable: 'Original message unavailable',
     retry: 'Retry',
     save: 'Save',
     scrollToBottom: 'Go to latest messages',

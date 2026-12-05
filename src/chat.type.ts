@@ -35,6 +35,8 @@ export interface ChatCapabilities {
     edit: boolean;
     delete: boolean;
     reactions: boolean;
+    /** The emoji a reaction may use, in picker order. `undefined` offers the default six. */
+    reactionEmojis?: string[];
     search: boolean;
     typing: boolean;
     presence: boolean;
@@ -79,11 +81,22 @@ export interface ChatReplyPreview {
     senderName: string;
     kind: ChatMessageKind;
     text: string;
+    /** `false` when the quoted message was removed: show a placeholder and don't jump to it. */
+    available?: boolean;
+    /** Images in the quoted message, for an image-only quote ("Photo × 2"). */
+    attachmentCount?: number;
 }
 
 export interface ChatReaction {
     emoji: string;
+    /** Who reacted. A backend that names reactors without ids leaves it empty and sets `count`/`mine`. */
     userIds: string[];
+    /** How many reacted. Defaults to `userIds.length`. */
+    count?: number;
+    /** I reacted with this emoji. Defaults to `userIds` containing my id. */
+    mine?: boolean;
+    /** Reactors' display names, for the tooltip. */
+    names?: string[];
 }
 
 export interface ChatMessage {

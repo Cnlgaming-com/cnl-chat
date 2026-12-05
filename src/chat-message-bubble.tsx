@@ -12,7 +12,7 @@ import { ChatMessageContent } from './chat-message-content.tsx';
 import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
 import { initials, personColor } from './chat-theme.ts';
-import { isReadByPeer } from './chat.util.ts';
+import { isMyReaction, isReadByPeer, reactionCount } from './chat.util.ts';
 
 const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
     attachmentExpired: 'failureAttachmentExpired',
@@ -26,6 +26,9 @@ const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
     staleState: 'failureStaleState',
     temporary: 'failureTemporary',
 };
+
+/** A quote inside my own bubble: the accent can be that bubble's colour (classic), so use its name colour. */
+const QUOTE_IN_MINE = { borderColor: 'var(--cnl-chat-mine-name)', background: 'rgb(255 255 255 / 0.14)' } as const;
 
 const TOOLBAR_BUTTON = 'flex size-7 cursor-pointer items-center justify-center rounded border-none bg-transparent text-sm text-(--cnl-chat-text) hover:bg-(--cnl-chat-row-hover) focus-visible:outline-2 focus-visible:outline-(--cnl-chat-accent)';
 
@@ -172,16 +175,29 @@ function ChatMessageBubbleComponent({
                         </div>
                     )}
 
-                    {message.replyTo && !isDeleted && (
-                        <button
-                            type="button"
-                            onClick={() => onJump(message.replyTo!.messageId)}
-                            className="mb-1.5 block w-full cursor-pointer rounded border-0 border-l-2 border-solid border-(--cnl-chat-accent) bg-(--cnl-chat-quote-bg) px-2 py-1 text-left text-xs text-inherit"
-                        >
-                            <span className="block font-semibold text-(--cnl-chat-accent)">{message.replyTo.senderName}</span>
-                            <span className="line-clamp-2 opacity-85">{getMessagePreview(message.replyTo, chatText)}</span>
-                        </button>
-                    )}
+                    {message.replyTo && !isDeleted && (message.replyTo.available === false
+                        ? (
+                                <div className="mb-1.5 rounded border-0 border-l-2 border-solid border-(--cnl-chat-border) bg-(--cnl-chat-quote-bg) px-2 py-1 text-xs italic opacity-75">
+                                    {text('replyUnavailable')}
+                                </div>
+                            )
+                        : (
+                                <button
+                                    type="button"
+                                    onClick={() => onJump(message.replyTo!.messageId)}
+                                    className="mb-1.5 block w-full cursor-pointer rounded border-0 border-l-2 border-solid border-(--cnl-chat-accent) bg-(--cnl-chat-quote-bg) px-2 py-1 text-left text-xs text-inherit"
+                                    style={isMine ? QUOTE_IN_MINE : undefined}
+                                >
+                                    <span className="block font-semibold text-(--cnl-chat-accent)" style={isMine ? { color: 'var(--cnl-chat-mine-name)' } : undefined}>
+                                        {message.replyTo.senderName}
+                                    </span>
+                                    <span className="line-clamp-2 opacity-85">
+                                        {!message.replyTo.text && (message.replyTo.attachmentCount ?? 0) > 1
+                                            ? text('previewImages', { count: message.replyTo.attachmentCount! })
+                                            : getMessagePreview(message.replyTo, chatText)}
+                                    </span>
+                                </button>
+                            ))}
 
                     {isDeleted
                         ? <span className="italic opacity-70">{text('messageDeleted')}</span>
@@ -204,7 +220,7 @@ function ChatMessageBubbleComponent({
                             {capabilities.reactions && (
                                 <ChatEmojiPicker
                                     label={text('actionReact')}
-                                    emojis={CHAT_QUICK_REACTIONS}
+                                    emojis={capabilities.reactionEmojis ?? CHAT_QUICK_REACTIONS}
                                     columns={6}
                                     placement="top"
                                     onSelect={emoji => onToggleReaction(message, emoji)}
@@ -233,20 +249,25 @@ function ChatMessageBubbleComponent({
                 {capabilities.reactions && message.reactions.length > 0 && !isDeleted && (
                     <div className="-mt-1 flex flex-wrap gap-1 px-1">
                         {message.reactions.map((reaction) => {
-                            const isMineReaction = reaction.userIds.includes(meId);
-
-                            return (
+                            const isMineReaction = isMyReaction(reaction, meId);
+                            const count = reactionCount(reaction);
+                            const chip = (
                                 <button
                                     key={reaction.emoji}
                                     type="button"
                                     aria-pressed={isMineReaction}
+                                    aria-label={reaction.names?.length ? `${reaction.emoji} ${reaction.names.join(', ')}` : reaction.emoji}
                                     onClick={() => onToggleReaction(message, reaction.emoji)}
                                     className={`flex cursor-pointer items-center gap-1 rounded-full border border-solid px-1.5 text-xs leading-5 text-(--cnl-chat-text) ${isMineReaction ? 'border-(--cnl-chat-accent) bg-(--cnl-chat-accent)/30' : 'border-(--cnl-chat-border) bg-(--cnl-chat-surface)'}`}
                                 >
                                     <span>{reaction.emoji}</span>
-                                    {reaction.userIds.length > 1 && <span>{reaction.userIds.length}</span>}
+                                    {count > 1 && <span>{count}</span>}
                                 </button>
                             );
+
+                            return reaction.names?.length
+                                ? <Tooltip key={reaction.emoji} title={reaction.names.join(', ')}>{chip}</Tooltip>
+                                : chip;
                         })}
                     </div>
                 )}

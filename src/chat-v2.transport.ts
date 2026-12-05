@@ -13,24 +13,43 @@ import type {
     ChatMessageDraft,
     ChatMessagePage,
     ChatOpenParams,
+    ChatReaction,
+    ChatReplyPreview,
     ChatTransport,
     ChatUser,
 } from './chat.type.ts';
-import type { ChatV2Audience, ChatV2AuthorKind, ChatV2Conversation, ChatV2DoneResultKind, ChatV2Message, ChatV2Operation, ChatV2ScopeInput, ChatV2Signal } from './chat-v2.operations.ts';
+import type {
+    ChatV2Audience,
+    ChatV2AuthorKind,
+    ChatV2Conversation,
+    ChatV2DoneResultKind,
+    ChatV2Message,
+    ChatV2Operation,
+    ChatV2Reaction,
+    ChatV2ReplyPreview,
+    ChatV2ScopeInput,
+    ChatV2Signal,
+} from './chat-v2.operations.ts';
 
+import { withMyReaction } from './chat.util.ts';
 import { ChatTransportError, getFailureReason } from './chat-transport.error.ts';
 import {
     COMPLETE_IMAGE_UPLOAD,
     CONVERSATION_UPDATES,
+    CONVERSATION_UPDATES_1C,
     CREATE_IMAGE_INTENT,
+    GET_CAPABILITIES,
     GET_CONVERSATION,
     GET_CONVERSATIONS,
     GET_MEDIA_CAPABILITIES,
     GET_MESSAGES,
+    GET_MESSAGES_1C,
+    GET_MESSAGES_BY_IDS,
     INBOX_UPDATES,
     MARK_DONE,
     MARK_READ,
     SEND_MESSAGE,
+    SET_REACTION,
 } from './chat-v2.operations.ts';
 
 /**
@@ -70,8 +89,29 @@ const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30_000;
 const UPLOAD_ATTEMPTS = 3;
 const MIME_BY_FORMAT: Record<string, string> = { JPEG: 'image/jpeg', PNG: 'image/png', WEBP: 'image/webp' };
+/** `chatV2MessagesByIds` takes at most this many ids. */
+const BY_IDS_MAX = 50;
 
-/** Phase 1: text and images. Everything else stays hidden until the backend adds it. */
+/** What changes when a message is updated in place (a reaction), to tell a refetch it changed. */
+function updateKey(message: ChatMessage): string {
+    return JSON.stringify(message.reactions.map(reaction => [reaction.emoji, reaction.count, reaction.mine, reaction.names]));
+}
+
+function toReactions(reactions: ChatV2Reaction[] | undefined): ChatReaction[] {
+    return (reactions ?? []).map(reaction => ({
+        emoji: reaction.emoji,
+        // Chat v2 names reactors but never gives their ids.
+        userIds: [],
+        count: reaction.count,
+        mine: reaction.mine,
+        names: reaction.names,
+    }));
+}
+
+/**
+ * Phase 1: text and images. Reply and reactions turn on when `chatV2Capabilities` (release 1C)
+ * says so. Everything else stays hidden until the backend adds it.
+ */
 export const CHAT_V2_CAPABILITIES: ChatCapabilities = {
     reply: false,
     edit: false,
@@ -323,6 +363,10 @@ export class ChatV2Transport implements ChatTransport {
     private me: ChatUser | null = null;
     private ws: ChatV2WsClient | null = null;
     private mediaLoaded = false;
+    /** The backend has release 1C (reply and reactions), so messages are read with those fields. */
+    private has1C = false;
+    /** The latest copy of each message handed to the UI, by id: reactions start from it. */
+    private readonly messages = new Map<string, ChatMessage>();
     /** Bumped on every connect and disconnect, so late results from an old session are dropped. */
     private generation = 0;
     private removeWindowListeners: (() => void) | null = null;
@@ -349,6 +393,7 @@ export class ChatV2Transport implements ChatTransport {
         }
         this.me = user;
         this.generation += 1;
+        await this.loadChatCapabilities();
 
         // Each is also the availability probe: CHAT_V2_DISABLED rejects here with `chatUnavailable`.
         if (this.isStaff) {
@@ -436,7 +481,10 @@ export class ChatV2Transport implements ChatTransport {
         const { messages, hasMore } = await this.fetchPage(scope, Math.min(Math.max(limit, 1), MAX_PAGE), cursor);
         const seen = this.knownIds(conversationId);
 
-        messages.forEach(message => seen.add(message.id));
+        messages.forEach((message) => {
+            seen.add(message.id);
+            this.remember(message);
+        });
         if (!beforeId) {
             this.baselined.add(conversationId);
             scope.lastMessage = messages.at(-1) ?? scope.lastMessage;
@@ -456,12 +504,15 @@ export class ChatV2Transport implements ChatTransport {
             throw new ChatTransportError('invalidInput', `Chat v2 can't send ${draft.kind} messages.`);
         }
 
+        // A reply needs an existing conversation; the UI only offers it on a message in one.
+        const replyToId = this.has1C && scope.remoteId ? draft.replyToId : undefined;
         const data = await this.request(SEND_MESSAGE, {
             input: {
                 ...this.scopeInput(scope),
                 sendKey: toSendKey(draft.clientId),
                 text: draft.text,
                 attachmentIds: draft.attachment?.id ? [draft.attachment.id] : [],
+                ...(replyToId ? { replyToMessageId: replyToId } : {}),
             },
         }, { write: true });
         const result = this.unwrap(data.sendChatV2Message);
@@ -477,12 +528,15 @@ export class ChatV2Transport implements ChatTransport {
             kind: draft.kind,
             text: draft.text,
             ...(draft.attachment ? { attachment: draft.attachment } : {}),
+            ...(replyToId ? { replyTo: this.quotePreview(replyToId) } : {}),
             reactions: [],
             createdAt,
             delivery: 'sent',
             sequence: result.sequence,
             ...(result.kind === 'CONTENT_REMOVED' ? { deletedAt: createdAt } : {}),
         };
+
+        this.remember(message);
 
         scope.remoteId = result.conversationId;
         scope.lastMessage = message;
@@ -505,8 +559,44 @@ export class ChatV2Transport implements ChatTransport {
         throw new ChatTransportError('invalidInput', 'Chat v2 has no message deletion.');
     }
 
-    async toggleReaction(): Promise<ChatMessage> {
-        throw new ChatTransportError('invalidInput', 'Chat v2 has no reactions.');
+    /**
+     * Turns my `emoji` on `messageId` on, or off when I already reacted with it. Set-style, so a
+     * busy backend is asked again with the same value. Returns the message with the server's
+     * reactions.
+     */
+    async toggleReaction(conversationId: string, messageId: string, emoji: string): Promise<ChatMessage> {
+        const scope = this.requireScope(conversationId);
+
+        if (!this.has1C || !scope.remoteId) {
+            throw new ChatTransportError('invalidInput', 'Chat v2 reactions need release 1C.');
+        }
+
+        const me = this.requireMe();
+        const current = this.messages.get(messageId) ?? (await this.fetchByIds(scope, [messageId]))[0];
+
+        if (!current) {
+            throw new ChatTransportError('invalidInput', `Message ${messageId} is not in this conversation.`);
+        }
+
+        const active = !current.reactions.some(reaction => reaction.emoji === emoji && reaction.mine);
+        // Taken as done at once, so a quick second click undoes it instead of repeating it.
+        this.remember(withMyReaction(current, emoji, me.id, me.name, active));
+
+        try {
+            const result = this.unwrap((await this.request(SET_REACTION, {
+                input: { audience: this.audience, conversationId: scope.remoteId, messageId, emoji, active },
+            }, { idempotent: true })).setChatV2Reaction);
+            const latest = this.messages.get(messageId) ?? current;
+            const message: ChatMessage = { ...latest, reactions: toReactions(result.reactions) };
+
+            this.remember(message);
+
+            return message;
+        }
+        catch (error) {
+            this.remember(current);
+            throw error;
+        }
     }
 
     async searchMessages(): Promise<ChatMessage[]> {
@@ -716,6 +806,8 @@ export class ChatV2Transport implements ChatTransport {
         this.baselined.clear();
         this.refreshing.clear();
         this.mediaLoaded = false;
+        this.has1C = false;
+        this.messages.clear();
         this.capabilities = { ...CHAT_V2_CAPABILITIES };
     }
 
@@ -958,7 +1050,7 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     private async fetchPage(scope: Scope, limit: number, cursor?: string): Promise<FetchedPage> {
-        const data = await this.request(GET_MESSAGES, {
+        const data = await this.request(this.has1C ? GET_MESSAGES_1C : GET_MESSAGES, {
             input: { audience: this.audience, conversationId: scope.remoteId!, limit, ...(cursor ? { cursor } : {}) },
         });
         const page = this.unwrap(data.chatV2Messages);
@@ -1006,11 +1098,112 @@ export class ChatV2Transport implements ChatTransport {
             kind: attachments.length > 0 ? 'image' : 'text',
             text: item.body,
             ...(attachments.length > 0 ? { attachments } : {}),
-            reactions: [],
+            ...(item.replyTo ? { replyTo: this.toReplyPreview(item.replyTo) } : {}),
+            reactions: toReactions(item.reactions),
             createdAt: new Date(item.sentAt).toISOString(),
             delivery: 'sent',
             sequence: item.sequence,
         };
+    }
+
+    private toReplyPreview(reply: ChatV2ReplyPreview): ChatReplyPreview {
+        if (!reply.available) {
+            return { messageId: reply.messageId, senderName: '', kind: 'text', text: '', available: false, attachmentCount: 0 };
+        }
+
+        const isMine = reply.kind === (this.isStaff ? 'AGENT' : 'CUSTOMER');
+        const text = reply.body ?? '';
+
+        return {
+            messageId: reply.messageId,
+            senderName: reply.authorName ?? (isMine ? this.requireMe().name : this.peer.name),
+            kind: !text && reply.attachmentCount > 0 ? 'image' : 'text',
+            text,
+            available: true,
+            attachmentCount: reply.attachmentCount,
+        };
+    }
+
+    /** The quote for a reply I just sent, from the message as the UI has it. */
+    private quotePreview(messageId: string): ChatReplyPreview {
+        const quoted = this.messages.get(messageId);
+
+        if (!quoted) {
+            return { messageId, senderName: '', kind: 'text', text: '', available: true };
+        }
+
+        const images = quoted.attachments?.length ?? (quoted.attachment ? 1 : 0);
+
+        return {
+            messageId,
+            senderName: quoted.senderName,
+            kind: quoted.kind,
+            text: quoted.text,
+            available: !quoted.deletedAt,
+            attachmentCount: images,
+        };
+    }
+
+    private remember(message: ChatMessage): void {
+        this.messages.set(message.id, message);
+    }
+
+    /** Up to 50 messages of one conversation by id. Ids that aren't in it are left out. */
+    private async fetchByIds(scope: Scope, ids: string[]): Promise<ChatMessage[]> {
+        if (!scope.remoteId || ids.length === 0) {
+            return [];
+        }
+
+        const data = await this.request(GET_MESSAGES_BY_IDS, {
+            input: { audience: this.audience, conversationId: scope.remoteId, ids: ids.slice(0, BY_IDS_MAX) },
+        });
+
+        return this.unwrap(data.chatV2MessagesByIds).map(item => this.toMessage(scope, item));
+    }
+
+    /** A message changed in place (`MESSAGE_UPDATED`: its reactions): reload just it, if it's on screen. */
+    private async refreshMessage(key: string, messageId: string): Promise<void> {
+        const scope = this.scopes.get(key);
+        const generation = this.generation;
+
+        if (!scope?.remoteId || !this.knownIds(key).has(messageId)) {
+            return;
+        }
+
+        try {
+            const [message] = await this.fetchByIds(scope, [messageId]);
+
+            if (message && generation === this.generation) {
+                this.remember(message);
+                this.emit({ type: 'message:updated', message });
+            }
+        }
+        catch {
+            // The next refetch (focus, reconnect, another hint) brings it.
+        }
+    }
+
+    /**
+     * Reply and reactions, when the backend has them (release 1C). A backend without the query
+     * rejects it, and its messages are then read without those fields.
+     */
+    private async loadChatCapabilities(): Promise<void> {
+        try {
+            const data = await this.request(GET_CAPABILITIES, { input: { audience: this.audience } });
+            const result = this.unwrapNullable(data.chatV2Capabilities);
+
+            this.has1C = true;
+            this.capabilities = {
+                ...this.capabilities,
+                reply: !!result?.reply,
+                reactions: !!result?.reactions && result.reactionEmojis.length > 0,
+                ...(result?.reactionEmojis.length ? { reactionEmojis: result.reactionEmojis } : {}),
+            };
+        }
+        catch {
+            this.has1C = false;
+            this.capabilities = { ...this.capabilities, reply: false, reactions: false };
+        }
     }
 
     private resolveApiUrl(path: string | null | undefined): string | undefined {
@@ -1044,7 +1237,9 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
 
-        this.listen(scope.key, { query: CONVERSATION_UPDATES.query, variables: { input: { audience: this.audience, conversationId: scope.remoteId } } });
+        const updates = this.has1C ? CONVERSATION_UPDATES_1C : CONVERSATION_UPDATES;
+
+        this.listen(scope.key, { query: updates.query, variables: { input: { audience: this.audience, conversationId: scope.remoteId } } });
     }
 
     /** Keeps a hint subscription open for `key` until `stopLive`, reconnecting with backoff. */
@@ -1087,6 +1282,12 @@ export class ChatV2Transport implements ChatTransport {
                 if (signal?.kind === 'LISTENER_READY') {
                     listener.attempt = 0;
                     this.emit({ type: 'connection', status: 'connected' });
+                }
+                // A reaction changed: reload that message only, without paging or scrolling.
+                if (signal?.kind === 'MESSAGE_UPDATED' && signal.messageId) {
+                    void this.refreshMessage(key, signal.messageId);
+
+                    return;
                 }
                 // READY gates the snapshot; every later hint means "refetch".
                 void this.refresh(key);
@@ -1207,6 +1408,7 @@ export class ChatV2Transport implements ChatTransport {
 
         const seen = this.knownIds(key);
         const fresh: ChatMessage[] = [];
+        const updated: ChatMessage[] = [];
         let latest: ChatMessage | undefined;
         let cursor: string | undefined;
 
@@ -1220,6 +1422,14 @@ export class ChatV2Transport implements ChatTransport {
 
             const unseen = messages.filter(message => !seen.has(message.id));
 
+            // A lost MESSAGE_UPDATED hint: a message we have whose reactions changed meanwhile.
+            messages.forEach((message) => {
+                const previous = this.messages.get(message.id);
+
+                if (seen.has(message.id) && previous && updateKey(previous) !== updateKey(message)) {
+                    updated.push(message);
+                }
+            });
             latest ??= messages.at(-1);
             fresh.unshift(...unseen);
             if (unseen.length < messages.length || !nextCursor) {
@@ -1228,8 +1438,13 @@ export class ChatV2Transport implements ChatTransport {
             cursor = nextCursor;
         }
 
+        updated.forEach((message) => {
+            this.remember(message);
+            this.emit({ type: 'message:updated', message });
+        });
         fresh.forEach((message) => {
             seen.add(message.id);
+            this.remember(message);
             this.emit({ type: 'message:new', message });
         });
         scope.lastMessage = latest ?? scope.lastMessage;
@@ -1273,19 +1488,22 @@ export class ChatV2Transport implements ChatTransport {
     /**
      * Sends one operation. A read that fails for a passing reason (`RETRYABLE_DEPENDENCY`, a network
      * error) is tried again with backoff, as the backend guide asks; writes are not, so the UI's
-     * Retry stays the user's choice.
+     * Retry stays the user's choice. An `idempotent` write (set-style, like a reaction) is a write
+     * that may be repeated, so it is retried like a read.
      */
     private async request<TResult, TVariables>(
         operation: ChatV2Operation<TResult, TVariables>,
         variables: TVariables,
-        { write = false }: { write?: boolean } = {},
+        { write = false, idempotent = false }: { write?: boolean; idempotent?: boolean } = {},
     ): Promise<TResult> {
+        const isWrite = write || idempotent;
+
         for (let attempt = 0; ; attempt++) {
             try {
-                return await this.requestOnce(operation, variables, write);
+                return await this.requestOnce(operation, variables, isWrite);
             }
             catch (error) {
-                if (write || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
+                if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
                     throw error;
                 }
                 await this.sleep(jitteredWait(attempt + 1));
@@ -1326,7 +1544,8 @@ export class ChatV2Transport implements ChatTransport {
         if (firstError) {
             const code = String(firstError.extensions?.code ?? '');
 
-            if (code === 'RETRYABLE_DEPENDENCY' || code === '503') {
+            // INDETERMINATE_COMMIT: a write whose outcome is unknown. Only idempotent writes repeat it.
+            if (code === 'RETRYABLE_DEPENDENCY' || code === 'INDETERMINATE_COMMIT' || code === '503') {
                 throw new PassingFailure(firstError.message ?? 'Chat is busy.');
             }
             throw toChatV2Error(code, firstError.message);

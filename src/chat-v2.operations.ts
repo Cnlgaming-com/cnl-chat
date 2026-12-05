@@ -25,7 +25,7 @@ export type ChatV2Audience = typeof CHAT_V2_AUDIENCE[keyof typeof CHAT_V2_AUDIEN
 export type ChatV2Channel = 'GENERAL' | 'ORDER';
 export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER';
 export type ChatV2SendResultKind = 'CREATED' | 'REPLAYED' | 'CONTENT_REMOVED';
-export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'READ_STATE' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
+export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' | 'READ_STATE' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
 export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
 export type ChatV2DoneResultKind = 'COMPLETED' | 'REPLAYED' | 'UNCHANGED';
 export type ChatV2ImageFormat = 'JPEG' | 'PNG' | 'WEBP';
@@ -82,16 +82,55 @@ export interface ChatV2Message {
     contentFormat: string;
     body: string;
     attachments: ChatV2Attachment[];
+    /** Release 1C. Missing when read with the pre-1C fields. */
+    replyTo?: ChatV2ReplyPreview | null;
+    /** Release 1C. Missing when read with the pre-1C fields. */
+    reactions?: ChatV2Reaction[];
+}
+
+/** The quoted message, resolved when read. Only `messageId` is set once the original is gone. */
+export interface ChatV2ReplyPreview {
+    messageId: string;
+    available: boolean;
+    sequence?: string | null;
+    authorName?: string | null;
+    kind?: ChatV2AuthorKind | null;
+    /** At most 200 code points, no ellipsis. Empty for an image-only original. */
+    body?: string | null;
+    attachmentCount: number;
+}
+
+/** One emoji on one message: reactors by display name, never by id. */
+export interface ChatV2Reaction {
+    emoji: string;
+    count: number;
+    mine: boolean;
+    names: string[];
+}
+
+export interface ChatV2Capabilities {
+    reply: boolean;
+    reactions: boolean;
+    reactionEmojis: string[];
 }
 
 export interface ChatV2Signal {
     kind: ChatV2SignalKind;
     conversationId?: string | null;
     sequence?: string | null;
+    /** `MESSAGE` and `MESSAGE_UPDATED`: the message concerned. */
+    messageId?: string | null;
 }
 
 const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision markDoneAvailable';
 const ATTACHMENT_FIELDS = 'id byteSize format width height mime originalUrl';
+const MESSAGE_FIELDS = `id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} }`;
+const REACTION_FIELDS = 'emoji count mine names';
+/** Release 1C (reply and reactions). A backend without it rejects these fields. */
+const MESSAGE_FIELDS_1C = `${MESSAGE_FIELDS} replyTo { messageId available sequence authorName kind body attachmentCount } reactions { ${REACTION_FIELDS} }`;
+
+type GetMessagesResult = { chatV2Messages: ChatV2Response<{ items: ChatV2Message[]; nextCursor?: string | null }> };
+type GetMessagesVariables = { input: { audience: ChatV2Audience; conversationId: string; limit?: number; cursor?: string } };
 
 export const GET_CONVERSATION = operation<
     { chatV2Conversation: ChatV2Response<ChatV2Conversation> },
@@ -109,15 +148,49 @@ query GetChatV2Conversations($input: Input_ChatV2Page!) {
   chatV2Conversations(input: $input) { success message result { items { ${CONVERSATION_FIELDS} } nextCursor } }
 }`);
 
-export const GET_MESSAGES = operation<
-    { chatV2Messages: ChatV2Response<{ items: ChatV2Message[]; nextCursor?: string | null }> },
-    { input: { audience: ChatV2Audience; conversationId: string; limit?: number; cursor?: string } }
->('GetChatV2Messages', `
+/** Messages without reply and reactions, for a backend before release 1C. */
+export const GET_MESSAGES = operation<GetMessagesResult, GetMessagesVariables>('GetChatV2Messages', `
 query GetChatV2Messages($input: Input_ChatV2Messages!) {
   chatV2Messages(input: $input) {
     success message
-    result { items { id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} } } nextCursor }
+    result { items { ${MESSAGE_FIELDS} } nextCursor }
   }
+}`);
+
+/** Messages with their quoted message and reactions (release 1C). */
+export const GET_MESSAGES_1C = operation<GetMessagesResult, GetMessagesVariables>('GetChatV2MessagesWithReactions', `
+query GetChatV2MessagesWithReactions($input: Input_ChatV2Messages!) {
+  chatV2Messages(input: $input) {
+    success message
+    result { items { ${MESSAGE_FIELDS_1C} } nextCursor }
+  }
+}`);
+
+/** Up to 50 messages of one conversation by id, oldest first; unknown ids are left out. */
+export const GET_MESSAGES_BY_IDS = operation<
+    { chatV2MessagesByIds: ChatV2Response<ChatV2Message[]> },
+    { input: { audience: ChatV2Audience; conversationId: string; ids: string[] } }
+>('GetChatV2MessagesByIds', `
+query GetChatV2MessagesByIds($input: Input_ChatV2MessagesByIds!) {
+  chatV2MessagesByIds(input: $input) { success message result { ${MESSAGE_FIELDS_1C} } }
+}`);
+
+/** What the server supports now (release 1C). A backend without it rejects the query. */
+export const GET_CAPABILITIES = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2Capabilities', `
+query GetChatV2Capabilities($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) { success message result { reply reactions reactionEmojis } }
+}`);
+
+/** Set-style: `active` turns my emoji on or off, so repeating it is safe. */
+export const SET_REACTION = operation<
+    { setChatV2Reaction: ChatV2Response<{ messageId: string; reactions: ChatV2Reaction[]; consistencyToken?: string | null }> },
+    { input: { audience: ChatV2Audience; conversationId: string; messageId: string; emoji: string; active: boolean } }
+>('SetChatV2Reaction', `
+mutation SetChatV2Reaction($input: Input_SetChatV2Reaction!) {
+  setChatV2Reaction(input: $input) { success message result { messageId reactions { ${REACTION_FIELDS} } consistencyToken } }
 }`);
 
 export const GET_MEDIA_CAPABILITIES = operation<
@@ -130,7 +203,7 @@ query GetChatV2MediaCapabilities($input: Input_ChatV2Scope!) {
 
 export const SEND_MESSAGE = operation<
     { sendChatV2Message: ChatV2Response<{ kind: ChatV2SendResultKind; conversationId: string; messageId: string; sequence: string; sentAt: string }> },
-    { input: ChatV2ScopeInput & { sendKey: string; text: string; attachmentIds: string[] } }
+    { input: ChatV2ScopeInput & { sendKey: string; text: string; attachmentIds: string[]; replyToMessageId?: string } }
 >('SendChatV2Message', `
 mutation SendChatV2Message($input: Input_SendChatV2Message!) {
   sendChatV2Message(input: $input) { success message result { kind conversationId messageId sequence sentAt } }
@@ -178,6 +251,15 @@ subscription ChatV2Updates($input: Input_ChatV2Messages!) {
   chatV2Updates(input: $input) { kind conversationId sequence }
 }`);
 
+/** The same hints naming their message, so `MESSAGE_UPDATED` (a reaction) refreshes just it (release 1C). */
+export const CONVERSATION_UPDATES_1C = operation<
+    { chatV2Updates: ChatV2Signal },
+    { input: { audience: ChatV2Audience; conversationId: string } }
+>('ChatV2UpdatesWithMessage', `
+subscription ChatV2UpdatesWithMessage($input: Input_ChatV2Messages!) {
+  chatV2Updates(input: $input) { kind conversationId sequence messageId }
+}`);
+
 /** Staff only: refetch hints for the shared inbox. */
 export const INBOX_UPDATES = operation<
     { chatV2Inbox: ChatV2Signal },
@@ -191,6 +273,10 @@ export const CHAT_V2_OPERATIONS = [
     GET_CONVERSATION,
     GET_CONVERSATIONS,
     GET_MESSAGES,
+    GET_MESSAGES_1C,
+    GET_MESSAGES_BY_IDS,
+    GET_CAPABILITIES,
+    SET_REACTION,
     GET_MEDIA_CAPABILITIES,
     SEND_MESSAGE,
     MARK_READ,
@@ -198,5 +284,6 @@ export const CHAT_V2_OPERATIONS = [
     CREATE_IMAGE_INTENT,
     COMPLETE_IMAGE_UPLOAD,
     CONVERSATION_UPDATES,
+    CONVERSATION_UPDATES_1C,
     INBOX_UPDATES,
 ] as const;
