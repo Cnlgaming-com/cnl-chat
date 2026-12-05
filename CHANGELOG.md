@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 - 2026-12-05
+
+- `appearance="classic"` on `ChatProvider`: the light TalkJS-style look (teal header and own
+  bubbles, initials avatars, bordered welcome lines, "Say something..." composer). `dark` stays the
+  default.
+- `ChatInbox` in the classic look: a "Browser notifications" switch on top, rows with the customer's
+  name, date and last message.
+- Staff inbox rows show each chat's newest message and the customer's name, read again only when the
+  conversation changes. Staff see a general chat titled by the customer's name.
+- Reads that fail with `RETRYABLE_DEPENDENCY` or a lost request are tried again (3 tries, with
+  backoff), as the backend guide asks, instead of showing "Chat failed to load". Sends aren't.
+- Desktop notifications follow the user's choice even when the host plays its own sounds
+  (`alerts={false}`).
+
 ## 0.2.0 - 2026-12-02
 
 - Staff (admin) support:

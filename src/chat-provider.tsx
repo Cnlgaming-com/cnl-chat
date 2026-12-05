@@ -12,6 +12,8 @@ import type { ChatCapabilities, ChatConnectionStatus, ChatConversation, ChatMess
 import { DEFAULT_ALERT_PREFERENCES, loadAlertPreferences, playMessageSound, saveAlertPreferences, showDesktopNotification } from './chat-alert.util.ts';
 import { ChatTextContext, createChatText, getMessagePreview } from './chat-text.ts';
 import { getFailureReason } from './chat-transport.error.ts';
+import type { ChatAppearance } from './chat-theme.ts';
+
 import { upsertConversation } from './chat.reducer.ts';
 
 interface ChatContextValue {
@@ -31,8 +33,9 @@ interface ChatContextValue {
     notify: ChatNotify;
     /** What a logged-out visitor sees in place of the chat. */
     loginPrompt: ReactNode;
-    /** Whether the chat plays its own sound and notifications, and shows their settings. */
+    /** Whether the chat plays its own sound and shows the alert settings button. */
     alertsEnabled: boolean;
+    appearance: ChatAppearance;
     /** Called after a message is saved. */
     onMessageSent?: ((conversation: ChatConversation, message: ChatMessage) => void) | undefined;
 }
@@ -81,15 +84,18 @@ export interface ChatProviderProps {
     /** Replaces the default "log in to chat" text, e.g. with the app's login form. */
     loginPrompt?: ReactNode;
     /**
-     * The chat's own message sound and browser notifications. Turn off when the app alerts on its
-     * own, as the admin app's ringer does. Defaults to on.
+     * The chat's own message sound and its settings button. Turn off when the app rings on its own,
+     * as the admin app's ringer does. Defaults to on. Browser notifications follow the user's own
+     * switch (`alertPreferences.desktop`, off until they turn it on) either way.
      */
     alerts?: boolean;
+    /** `dark` (default) or `classic`, the light look of the TalkJS chat it replaces. */
+    appearance?: ChatAppearance;
     /** Called after each message is saved, e.g. to stop an alert for that conversation. */
     onMessageSent?: (conversation: ChatConversation, message: ChatMessage) => void;
 }
 
-export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, onMessageSent }: ChatProviderProps) {
+export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, appearance = 'dark', onMessageSent }: ChatProviderProps) {
     const [connection, setConnection] = useState<ChatConnectionStatus>('connecting');
     const [conversations, setConversations] = useState<ChatConversation[]>([]);
     const [onlineUsers, setOnlineUsers] = useState<ReadonlySet<string>>(() => new Set());
@@ -148,8 +154,8 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
                     const isWatched = (watched.current.get(event.message.conversationId) ?? 0) > 0;
                     const { sound, desktop } = preferencesRef.current;
 
-                    if (alertsRef.current && shouldAlert(event.message, meRef.current?.id, isWatched, document.hidden)) {
-                        if (sound) {
+                    if (shouldAlert(event.message, meRef.current?.id, isWatched, document.hidden)) {
+                        if (sound && alertsRef.current) {
                             playMessageSound();
                         }
                         if (desktop && document.hidden) {
@@ -221,8 +227,9 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         notify,
         loginPrompt,
         alertsEnabled: alerts,
+        appearance,
         onMessageSent,
-    }), [transport, me, connection, conversations, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, onMessageSent]);
+    }), [transport, me, connection, conversations, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, onMessageSent]);
 
     return (
         <ChatContext value={value}>

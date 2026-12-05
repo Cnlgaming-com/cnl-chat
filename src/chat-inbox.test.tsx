@@ -34,9 +34,9 @@ describe('ChatInbox', () => {
         transport.disconnect();
     });
 
-    function renderInbox(props: React.ComponentProps<typeof ChatInbox>) {
+    function renderInbox(props: React.ComponentProps<typeof ChatInbox>, appearance: 'dark' | 'classic' = 'dark') {
         return render(
-            <ChatProvider transport={transport} me={ME}>
+            <ChatProvider transport={transport} me={ME} appearance={appearance}>
                 <ChatInbox openGeneral={false} {...props} />
             </ChatProvider>,
         );
@@ -83,5 +83,26 @@ describe('ChatInbox', () => {
         fireEvent.click((await screen.findAllByText('CNL-47120'))[0]!.closest('button')!);
 
         expect(picked).toHaveBeenCalledWith(expect.objectContaining({ id: 'ORDER-47120' }));
+    });
+
+    it('keeps the classic look: browser notifications switch on top, no title or search', async () => {
+        renderInbox({ kind: 'order' }, 'classic');
+
+        await screen.findAllByText('CNL-48213', undefined, { timeout: 10_000 });
+        expect(screen.getByRole('switch')).toBeTruthy();
+        expect(screen.getByText('Browser notifications')).toBeTruthy();
+        expect(screen.queryByPlaceholderText('Search conversations')).toBeNull();
+    }, 15_000);
+
+    it('remembers the browser notifications choice once the browser allows it', async () => {
+        vi.stubGlobal('Notification', Object.assign(vi.fn(), { permission: 'granted', requestPermission: vi.fn() }));
+        renderInbox({ kind: 'order' }, 'classic');
+
+        fireEvent.click(await screen.findByRole('switch'));
+
+        await waitFor(() => expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true'));
+        expect(JSON.parse(window.localStorage.getItem('cnl-chat-alerts') ?? '{}')).toMatchObject({ desktop: true });
+        vi.unstubAllGlobals();
+        window.localStorage.clear();
     });
 });

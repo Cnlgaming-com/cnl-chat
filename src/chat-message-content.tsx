@@ -42,7 +42,7 @@ export function ChatMessageText({ text, query }: { text: string; query?: string 
                                 href={token.href}
                                 target="_blank"
                                 rel="noopener noreferrer nofollow"
-                                className="text-primary-extra! underline"
+                                className="text-inherit! underline"
                             >
                                 <Highlighted text={token.value} query={query} />
                             </a>
@@ -207,7 +207,7 @@ function ChatVoice({ attachment }: { attachment: ChatAttachment }) {
             <div className="min-w-0 flex-1">
                 <div className="h-1 overflow-hidden rounded-full bg-black/30">
                     <div
-                        className="h-full bg-primary-extra"
+                        className="h-full bg-(--cnl-chat-accent)"
                         style={{ width: duration > 0 ? `${Math.min(100, (position / duration) * 100)}%` : 0 }}
                     />
                 </div>
@@ -238,7 +238,7 @@ function ChatLocationCard({ latitude, longitude }: { latitude: number; longitude
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-black/25 text-lg"><EnvironmentOutlined /></span>
             <span className="min-w-0">
                 <span className="block font-medium">{text('locationTitle')}</span>
-                <a href={href} target="_blank" rel="noopener noreferrer" className="text-xs text-primary-extra! underline">
+                <a href={href} target="_blank" rel="noopener noreferrer" className="text-xs text-inherit! underline">
                     {text('locationOpen')}
                 </a>
             </span>

@@ -13,10 +13,11 @@ import { ChatMessageList } from './chat-message-list.tsx';
 import { useChat } from './chat-provider.tsx';
 import { ChatSearch } from './chat-search.tsx';
 import { useChatText } from './chat-text.ts';
+import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
 import { formatFileSize } from './chat.util.ts';
 import { useChatThread } from './use-chat-thread.ts';
 
-const HEADER_BUTTON = 'text-white/80! hover:text-white! shrink-0';
+const HEADER_BUTTON = 'text-(--cnl-chat-header-text)/80! hover:text-(--cnl-chat-header-text)! shrink-0';
 
 function AlertSettings() {
     const { alertPreferences, setAlertPreferences, notify } = useChat();
@@ -72,7 +73,7 @@ interface ChatWindowProps {
 }
 
 export function ChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
-    const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled } = useChat();
+    const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance } = useChat();
     const { text } = useChatText();
     const thread = useChatThread(conversation);
     const { markRead, sendText, sendFile, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
@@ -90,6 +91,8 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const peer = conversation.participants.find(participant => participant.id !== meId);
     const isPeerOnline = conversation.participants.some(participant => participant.id !== meId && isUserOnline(participant.id));
     const lastMessageId = thread.messages.at(-1)?.id;
+    const isClassic = appearance === 'classic';
+    const peerName = peer?.name ?? conversation.title;
 
     useEffect(() => watchConversation(conversation.id), [watchConversation, conversation.id]);
 
@@ -186,7 +189,8 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     return (
         <section
             aria-label={conversation.title}
-            className={`relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[#141414] text-white ${className}`}
+            style={chatThemeStyle(appearance)}
+            className={`relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-(--cnl-chat-surface) text-(--cnl-chat-text) ${className}`}
             onDragOver={(event) => {
                 if (event.dataTransfer.types.includes('Files')) {
                     event.preventDefault();
@@ -204,30 +208,54 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                 handleFiles(Array.from(event.dataTransfer.files));
             }}
         >
-            <header className="flex shrink-0 items-center gap-2 border-0 border-b border-solid border-white/10 bg-secondary px-3 py-2">
-                {onBack && (
-                    <Button type="text" size="small" aria-label={text('back')} icon={<LeftOutlined />} onClick={onBack} className={`${HEADER_BUTTON} md:hidden!`} />
-                )}
-                <div className="relative shrink-0">
-                    <Avatar size={32} src={peer?.avatarUrl} className="bg-primary-dark!">{(peer?.name ?? conversation.title).charAt(0).toUpperCase()}</Avatar>
-                    {isPeerOnline && <span className="absolute right-0 bottom-0 size-2.5 rounded-full border-2 border-solid border-secondary bg-green-400" />}
-                </div>
-                <div className="min-w-0 flex-1 leading-tight">
-                    <div className="truncate text-sm font-semibold">{peer?.name ?? conversation.title}</div>
-                    {(capabilities.presence || conversation.orderCode) && (
-                        <div className="truncate text-xs text-secondary-light">
-                            {[capabilities.presence ? text(isPeerOnline ? 'online' : 'offline') : '', conversation.orderCode ?? ''].filter(Boolean).join(' · ')}
-                        </div>
+            {isClassic
+                ? (
+                        <header className="flex shrink-0 items-center gap-3 bg-(--cnl-chat-header-bg) px-4 py-2.5 text-(--cnl-chat-header-text)">
+                            {onBack && (
+                                <Button type="text" size="small" aria-label={text('back')} icon={<LeftOutlined />} onClick={onBack} className={`${HEADER_BUTTON} md:hidden!`} />
+                            )}
+                            <Avatar size={36} src={peer?.avatarUrl} style={{ backgroundColor: personColor(peerName) }} className="shrink-0 border-2! border-solid! border-white! text-sm!">
+                                {initials(peerName)}
+                            </Avatar>
+                            <div className="min-w-0 flex-1 leading-tight">
+                                <div className="truncate text-[15px] font-semibold">{conversation.title}</div>
+                                {peerName !== conversation.title && (
+                                    <div className="flex items-center gap-1 truncate text-xs">
+                                        {peerName}
+                                        <span className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
+                                    </div>
+                                )}
+                            </div>
+                            {alertsEnabled && <AlertSettings />}
+                            {headerActions}
+                        </header>
+                    )
+                : (
+                        <header className="flex shrink-0 items-center gap-2 border-0 border-b border-solid border-(--cnl-chat-border) bg-(--cnl-chat-header-bg) px-3 py-2 text-(--cnl-chat-header-text)">
+                            {onBack && (
+                                <Button type="text" size="small" aria-label={text('back')} icon={<LeftOutlined />} onClick={onBack} className={`${HEADER_BUTTON} md:hidden!`} />
+                            )}
+                            <div className="relative shrink-0">
+                                <Avatar size={32} src={peer?.avatarUrl} className="bg-(--cnl-chat-avatar-bg)!">{(peer?.name ?? conversation.title).charAt(0).toUpperCase()}</Avatar>
+                                {isPeerOnline && <span className="absolute right-0 bottom-0 size-2.5 rounded-full border-2 border-solid border-(--cnl-chat-header-bg) bg-green-400" />}
+                            </div>
+                            <div className="min-w-0 flex-1 leading-tight">
+                                <div className="truncate text-sm font-semibold">{peer?.name ?? conversation.title}</div>
+                                {(capabilities.presence || conversation.orderCode) && (
+                                    <div className="truncate text-xs text-(--cnl-chat-muted)">
+                                        {[capabilities.presence ? text(isPeerOnline ? 'online' : 'offline') : '', conversation.orderCode ?? ''].filter(Boolean).join(' · ')}
+                                    </div>
+                                )}
+                            </div>
+                            {capabilities.search && (
+                                <Tooltip title={text('searchOpen')}>
+                                    <Button type="text" size="small" aria-label={text('searchOpen')} aria-pressed={isSearching} icon={<SearchOutlined />} onClick={() => (isSearching ? closeSearch() : setIsSearching(true))} className={HEADER_BUTTON} />
+                                </Tooltip>
+                            )}
+                            {alertsEnabled && <AlertSettings />}
+                            {headerActions}
+                        </header>
                     )}
-                </div>
-                {capabilities.search && (
-                    <Tooltip title={text('searchOpen')}>
-                        <Button type="text" size="small" aria-label={text('searchOpen')} aria-pressed={isSearching} icon={<SearchOutlined />} onClick={() => (isSearching ? closeSearch() : setIsSearching(true))} className={HEADER_BUTTON} />
-                    </Tooltip>
-                )}
-                {alertsEnabled && <AlertSettings />}
-                {headerActions}
-            </header>
 
             {isSearching && (
                 <ChatSearch conversationId={conversation.id} onQueryChange={setQuery} onJump={handleJump} onClose={closeSearch} />
@@ -246,7 +274,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
             {thread.status === 'error' && (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
                     <div className="font-medium">{text('loadFailed')}</div>
-                    <Button type="primary" onClick={thread.retryLoad} className="bg-primary-dark!">{text('retry')}</Button>
+                    <Button type="primary" onClick={thread.retryLoad} className="bg-(--cnl-chat-accent)!">{text('retry')}</Button>
                 </div>
             )}
 

@@ -9,6 +9,7 @@ import type { ChatMessage } from './chat.type.ts';
 import type { ChatThread } from './use-chat-thread.ts';
 
 import { ChatMessageBubble } from './chat-message-bubble.tsx';
+import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
 import { buildTimeline } from './chat.util.ts';
 
@@ -18,6 +19,14 @@ const HIGHLIGHT_MS = 1600;
 
 function isNearBottom(element: HTMLElement): boolean {
     return element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_THRESHOLD_PX;
+}
+
+/** Classic look: "Friday, November 27", with the year only when it isn't this year. */
+function formatDayLong(date: string, locale: string): string {
+    const value = new Date(date);
+    const sameYear = value.getFullYear() === new Date().getFullYear();
+
+    return new Intl.DateTimeFormat(locale, { weekday: 'long', month: 'long', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) }).format(value);
 }
 
 function formatDay(date: string, locale: string, labels: { today: string; yesterday: string }): string {
@@ -52,6 +61,7 @@ interface ChatMessageListProps extends ChatMessageHandlers {
 
 export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget, onBottomChange, ...handlers }: ChatMessageListProps) {
     const { text, locale } = useChatText();
+    const isClassic = useChat().appearance === 'classic';
     const { messages, hasMore, isLoadingOlder, unreadAnchorId, typingUsers, peerLastReadAt, loadOlder } = thread;
     const scrollRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
@@ -227,21 +237,30 @@ export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget,
             >
                 <div ref={contentRef}>
                     {isLoadingOlder && (
-                        <div className="flex items-center justify-center gap-2 py-2 text-xs text-secondary-light">
+                        <div className="flex items-center justify-center gap-2 py-2 text-xs text-(--cnl-chat-muted)">
                             <Spin size="small" />
                             {text('loadingOlder')}
                         </div>
                     )}
 
-                    {!hasMore && welcomeLines.map(line => (
-                        <p key={line} className="mx-auto mb-1 max-w-[85%] px-3 text-center text-xs text-secondary-light">{line}</p>
-                    ))}
+                    {!hasMore && welcomeLines.map(line => (isClassic
+                        ? <p key={line} className="mx-4 mt-0 mb-3 rounded-lg border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-surface) px-3.5 py-2.5 text-sm text-(--cnl-chat-text)">{line}</p>
+                        : <p key={line} className="mx-auto mb-1 max-w-[85%] px-3 text-center text-xs text-(--cnl-chat-muted)">{line}</p>))}
 
                     {timeline.map((item) => {
+                        if (item.type === 'day' && isClassic) {
+                            return (
+                                <div key={item.key} className="mt-5 mb-1 flex items-center gap-4 px-6 text-sm text-(--cnl-chat-muted)">
+                                    <span className="h-px flex-1 bg-(--cnl-chat-border)" />
+                                    {formatDayLong(item.date, locale)}
+                                    <span className="h-px flex-1 bg-(--cnl-chat-border)" />
+                                </div>
+                            );
+                        }
                         if (item.type === 'day') {
                             return (
                                 <div key={item.key} className="mt-4 flex justify-center">
-                                    <span className="rounded-full bg-white/7 px-3 py-0.5 text-xs text-secondary-light">
+                                    <span className="rounded-full bg-(--cnl-chat-day-bg) px-3 py-0.5 text-xs text-(--cnl-chat-muted)">
                                         {formatDay(item.date, locale, { today: text('dayToday'), yesterday: text('dayYesterday') })}
                                     </span>
                                 </div>
@@ -249,10 +268,10 @@ export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget,
                         }
                         if (item.type === 'unread') {
                             return (
-                                <div key={item.key} data-unread-divider className="mt-4 flex items-center gap-2 px-3 text-xs font-semibold text-primary-extra">
-                                    <span className="h-px flex-1 bg-primary-extra/40" />
+                                <div key={item.key} data-unread-divider className="mt-4 flex items-center gap-2 px-3 text-xs font-semibold text-(--cnl-chat-accent)">
+                                    <span className="h-px flex-1 bg-(--cnl-chat-accent)/40" />
                                     {text('unreadDivider')}
-                                    <span className="h-px flex-1 bg-primary-extra/40" />
+                                    <span className="h-px flex-1 bg-(--cnl-chat-accent)/40" />
                                 </div>
                             );
                         }
@@ -274,7 +293,7 @@ export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget,
                     })}
 
                     {typingUsers.length > 0 && (
-                        <p className="mt-2 mb-0 px-3 text-xs text-secondary-light italic">{typingLabel}</p>
+                        <p className="mt-2 mb-0 px-3 text-xs text-(--cnl-chat-muted) italic">{typingLabel}</p>
                     )}
                 </div>
             </div>
@@ -284,9 +303,9 @@ export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget,
                     type="button"
                     aria-label={text('scrollToBottom')}
                     onClick={scrollToBottom}
-                    className="absolute right-3 bottom-3 flex h-8 cursor-pointer items-center gap-1 rounded-full border border-solid border-white/15 bg-secondary px-2.5 text-xs text-white shadow-lg hover:bg-gray-dark-l2"
+                    className="absolute right-3 bottom-3 flex h-8 cursor-pointer items-center gap-1 rounded-full border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-header-bg) px-2.5 text-xs text-(--cnl-chat-header-text) shadow-lg"
                 >
-                    {pendingNew > 0 && <span className="font-semibold text-primary-extra">{text('newMessages', { count: pendingNew })}</span>}
+                    {pendingNew > 0 && <span className="font-semibold text-(--cnl-chat-accent)">{text('newMessages', { count: pendingNew })}</span>}
                     <DownOutlined />
                 </button>
             )}

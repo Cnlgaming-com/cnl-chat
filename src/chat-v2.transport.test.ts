@@ -202,6 +202,34 @@ describe('ChatV2Transport', () => {
             expect(getFailureReason(error)).toBe('chatUnavailable');
         });
 
+        it('reads again when the backend is briefly busy, and gives up after three tries', async () => {
+            let busy = 1;
+            const conversationHandler = backend.handlers.get('GetChatV2Conversation')!;
+            backend.on('GetChatV2Conversation', call => (busy-- > 0
+                ? graphqlError('RETRYABLE_DEPENDENCY', 'Chat could not be read within its consistency deadline.')
+                : conversationHandler(call)));
+
+            await transport.connect(ME);
+            expect(backend.count('GetChatV2Conversation')).toBe(2);
+
+            transport.disconnect();
+            backend.on('GetChatV2Conversation', () => graphqlError('RETRYABLE_DEPENDENCY', 'busy'));
+            const error = await transport.connect(ME).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('temporary');
+            expect(backend.count('GetChatV2Conversation')).toBe(5);
+        });
+
+        it('does not repeat a send on its own when the backend is busy', async () => {
+            await transport.connect(ME);
+            backend.on('SendChatV2Message', () => graphqlError('RETRYABLE_DEPENDENCY', 'busy'));
+
+            const error = await transport.sendMessage({ clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, kind: 'text', text: 'hi' }).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('temporary');
+            expect(backend.count('SendChatV2Message')).toBe(1);
+        });
+
         it('takes image limits from the backend media policy', async () => {
             await transport.connect(ME);
 
@@ -776,6 +804,49 @@ describe('ChatV2Transport for staff', () => {
 
         expect(messages.map(message => [message.senderId, message.senderName])).toEqual([[ME.id, 'An'], ['cust-1', 'Customer']]);
         expect(backend.last('GetChatV2Messages').variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general' });
+    });
+
+    it('shows each inbox row\'s newest message and the customer\'s name, read again only after a change', async () => {
+        backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+            items: [remoteMessage('m1', 's1'), remoteMessage('m2', 's2', { kind: 'CUSTOMER', authorId: 'cust-1', authorName: 'Vinh Hi' })],
+            nextCursor: null,
+        }));
+        await transport.connect(ME);
+        await flush();
+
+        const general = (await transport.listConversations()).find(item => item.id === 'GENERAL-conv-general');
+
+        expect(general?.lastMessage?.id).toBe('m2');
+        expect(general?.title).toBe('Vinh Hi');
+        expect(general?.participants.map(participant => participant.name)).toEqual([ME.name, 'Vinh Hi']);
+        expect(backend.count('GetChatV2Messages')).toBe(2);
+        expect(backend.last('GetChatV2Messages').variables.input).toMatchObject({ audience: 'STAFF', limit: 5 });
+
+        // A hint with nothing new in either conversation reads no messages.
+        ws.active[0]!.sink.next({ data: { chatV2Inbox: { kind: 'INBOX', conversationId: 'conv-general', sequence: 's2' } } });
+        await flush();
+        expect(backend.count('GetChatV2Messages')).toBe(2);
+
+        inbox = [conversation({ id: 'conv-general', unreadCount: 3, latestMessageSequence: 's3' }), inbox[1]!];
+        ws.active[0]!.sink.next({ data: { chatV2Inbox: { kind: 'INBOX', conversationId: 'conv-general', sequence: 's3' } } });
+        await flush();
+        expect(backend.count('GetChatV2Messages')).toBe(3);
+    });
+
+    it('keeps the newest name when an older page is read later', async () => {
+        backend.on('GetChatV2Messages', ({ variables }) => ok('chatV2Messages', {
+            items: variables.input?.['cursor']
+                ? [remoteMessage('m0', 's0', { kind: 'CUSTOMER', authorId: 'cust-1', authorName: 'Old Name' })]
+                : [remoteMessage('m2', 's2', { kind: 'CUSTOMER', authorId: 'cust-1', authorName: 'New Name' })],
+            nextCursor: variables.input?.['cursor'] ? null : 'older',
+        }));
+        await transport.connect(ME);
+        await flush();
+        await transport.listMessages('GENERAL-conv-general', { beforeId: 'm2' });
+
+        const general = (await transport.listConversations()).find(item => item.id === 'GENERAL-conv-general');
+
+        expect(general?.participants[1]?.name).toBe('New Name');
     });
 
     it('opens a conversation by its backend id, and files an Order chat under its Order', async () => {

@@ -72,6 +72,8 @@ export const CHAT_COPY = {
     locationTitle: 'Shared location',
     messageDeleted: 'This message was deleted.',
     messageInput: 'Type a message…',
+    /** Placeholder in the classic look. */
+    messageInputClassic: 'Say something...',
     newMessages: '{count} new',
     notSent: 'Not sent',
     online: 'Online',

@@ -11,6 +11,7 @@ import { CHAT_QUICK_REACTIONS, ChatEmojiPicker } from './chat-emoji-picker.tsx';
 import { ChatMessageContent } from './chat-message-content.tsx';
 import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
+import { initials, personColor } from './chat-theme.ts';
 import { isReadByPeer } from './chat.util.ts';
 
 const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
@@ -26,7 +27,23 @@ const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
     temporary: 'failureTemporary',
 };
 
-const TOOLBAR_BUTTON = 'flex size-7 cursor-pointer items-center justify-center rounded border-none bg-transparent text-sm text-white hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-primary-light';
+const TOOLBAR_BUTTON = 'flex size-7 cursor-pointer items-center justify-center rounded border-none bg-transparent text-sm text-(--cnl-chat-text) hover:bg-(--cnl-chat-row-hover) focus-visible:outline-2 focus-visible:outline-(--cnl-chat-accent)';
+
+/** Classic look: the time for today's messages, the date ("Oct 8") for older ones. */
+function formatStamp(createdAt: string, locale: string, isClassic: boolean): string {
+    const value = new Date(createdAt);
+    const isToday = value.toDateString() === new Date().toDateString();
+
+    return new Intl.DateTimeFormat(locale, isClassic && !isToday ? { month: 'short', day: 'numeric' } : { hour: '2-digit', minute: '2-digit' }).format(value);
+}
+
+function ClassicAvatar({ message }: { message: ChatMessage }) {
+    return (
+        <Avatar size={36} src={message.senderAvatarUrl} style={{ backgroundColor: personColor(message.senderName) }} className="text-sm!">
+            {initials(message.senderName)}
+        </Avatar>
+    );
+}
 
 export interface ChatMessageHandlers {
     onReply: (message: ChatMessage) => void;
@@ -54,7 +71,7 @@ function DeliveryTicks({ message, isRead }: { message: ChatMessage; isRead: bool
             role="img"
             aria-label={text(isRead ? 'readTick' : 'sentTick')}
             data-testid={isRead ? 'tick-read' : 'tick-sent'}
-            className={`inline-flex text-[10px] ${isRead ? 'text-primary-extra' : ''}`}
+            className={`inline-flex text-[10px] ${isRead ? 'text-(--cnl-chat-accent)' : ''}`}
         >
             <CheckOutlined />
             {isRead && <CheckOutlined className="-ml-1.5" />}
@@ -93,11 +110,13 @@ function ChatMessageBubbleComponent({
 }: ChatMessageBubbleProps) {
     const chatText = useChatText();
     const { text, locale } = chatText;
-    const { capabilities } = useChat();
+    const { capabilities, appearance } = useChat();
+    const isClassic = appearance === 'classic';
     const isDeleted = !!message.deletedAt;
     const isSent = message.delivery === 'sent';
     const canAct = isSent && !isDeleted;
-    const time = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }).format(new Date(message.createdAt));
+    const time = formatStamp(message.createdAt, locale, isClassic);
+    const showName = isGroupStart && (isClassic || !isMine);
 
     const moreItems = [
         ...(message.text ? [{ key: 'copy', label: text('actionCopy'), onClick: () => onCopy(message) }] : []),
@@ -113,12 +132,15 @@ function ChatMessageBubbleComponent({
     return (
         <div
             data-message-id={message.id}
-            className={`flex gap-2 px-3 ${isMine ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : 'mt-0.5'}`}
+            className={`flex gap-2 ${isClassic ? 'px-4' : 'px-3'} ${isMine ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : (isClassic ? 'mt-1.5' : 'mt-0.5')}`}
         >
-            {!isMine && (
+            {isClassic && !isMine && (
+                <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar message={message} />}</div>
+            )}
+            {!isClassic && !isMine && (
                 <div className="w-7 shrink-0">
                     {isGroupEnd && (
-                        <Avatar size={28} src={message.senderAvatarUrl} className="bg-primary-dark! text-xs!">
+                        <Avatar size={28} src={message.senderAvatarUrl} className="bg-(--cnl-chat-avatar-bg)! text-xs!">
                             {message.senderName.charAt(0).toUpperCase()}
                         </Avatar>
                     )}
@@ -130,25 +152,33 @@ function ChatMessageBubbleComponent({
                 <div
                     tabIndex={canAct ? 0 : undefined}
                     className={[
-                        'group relative max-w-full rounded-2xl px-3 py-2 text-sm leading-snug text-white outline-none transition-shadow',
-                        isMine ? 'bg-primary-dark' : 'bg-secondary',
-                        isMine && isGroupEnd ? 'rounded-br-sm' : '',
-                        !isMine && isGroupEnd ? 'rounded-bl-sm' : '',
-                        isHighlighted ? 'ring-2 ring-primary-extra' : '',
+                        'group relative max-w-full text-sm leading-snug outline-none transition-shadow',
+                        isClassic ? 'rounded-xl border border-solid px-3.5 py-2' : 'rounded-2xl px-3 py-2',
+                        isMine
+                            ? 'border-transparent bg-(--cnl-chat-mine-bg) text-(--cnl-chat-mine-text)'
+                            : 'border-(--cnl-chat-theirs-border) bg-(--cnl-chat-theirs-bg) text-(--cnl-chat-theirs-text)',
+                        !isClassic && isMine && isGroupEnd ? 'rounded-br-sm' : '',
+                        !isClassic && !isMine && isGroupEnd ? 'rounded-bl-sm' : '',
+                        isHighlighted ? 'ring-2 ring-(--cnl-chat-accent)' : '',
                         message.delivery === 'failed' ? 'ring-1 ring-red' : '',
                     ].join(' ')}
                 >
-                    {!isMine && isGroupStart && (
-                        <div className="mb-0.5 text-xs font-semibold text-primary-extra">{message.senderName}</div>
+                    {showName && (
+                        <div
+                            className={`mb-0.5 text-xs font-semibold ${isClassic ? '' : 'text-(--cnl-chat-accent)'}`}
+                            style={isClassic ? { color: isMine ? 'var(--cnl-chat-mine-name)' : personColor(message.senderName) } : undefined}
+                        >
+                            {message.senderName}
+                        </div>
                     )}
 
                     {message.replyTo && !isDeleted && (
                         <button
                             type="button"
                             onClick={() => onJump(message.replyTo!.messageId)}
-                            className="mb-1.5 block w-full cursor-pointer rounded border-0 border-l-2 border-solid border-primary-extra bg-black/25 px-2 py-1 text-left text-xs text-white"
+                            className="mb-1.5 block w-full cursor-pointer rounded border-0 border-l-2 border-solid border-(--cnl-chat-accent) bg-(--cnl-chat-quote-bg) px-2 py-1 text-left text-xs text-inherit"
                         >
-                            <span className="block font-semibold text-primary-extra">{message.replyTo.senderName}</span>
+                            <span className="block font-semibold text-(--cnl-chat-accent)">{message.replyTo.senderName}</span>
                             <span className="line-clamp-2 opacity-85">{getMessagePreview(message.replyTo, chatText)}</span>
                         </button>
                     )}
@@ -166,7 +196,7 @@ function ChatMessageBubbleComponent({
                     {hasToolbar && (
                         <div
                             className={[
-                                'absolute -top-4 z-10 hidden items-center rounded-md border border-solid border-white/10 bg-[#141414] p-0.5 shadow-lg',
+                                'absolute -top-4 z-10 hidden items-center rounded-md border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-toolbar-bg) p-0.5 shadow-lg',
                                 'group-hover:flex group-focus-within:flex has-[.ant-popover-open]:flex has-[.ant-dropdown-open]:flex',
                                 isMine ? 'right-1' : 'left-1',
                             ].join(' ')}
@@ -211,7 +241,7 @@ function ChatMessageBubbleComponent({
                                     type="button"
                                     aria-pressed={isMineReaction}
                                     onClick={() => onToggleReaction(message, reaction.emoji)}
-                                    className={`flex cursor-pointer items-center gap-1 rounded-full border border-solid px-1.5 text-xs leading-5 text-white ${isMineReaction ? 'border-primary-light bg-primary-dark/60' : 'border-white/15 bg-[#141414]'}`}
+                                    className={`flex cursor-pointer items-center gap-1 rounded-full border border-solid px-1.5 text-xs leading-5 text-(--cnl-chat-text) ${isMineReaction ? 'border-(--cnl-chat-accent) bg-(--cnl-chat-accent)/30' : 'border-(--cnl-chat-border) bg-(--cnl-chat-surface)'}`}
                                 >
                                     <span>{reaction.emoji}</span>
                                     {reaction.userIds.length > 1 && <span>{reaction.userIds.length}</span>}
@@ -229,12 +259,16 @@ function ChatMessageBubbleComponent({
                             {text('retry')}
                         </Button>
                         <span aria-hidden>·</span>
-                        <Button type="link" size="small" className="h-auto! p-0! text-xs! text-secondary-light!" onClick={() => onDiscard(message.clientId!)}>
+                        <Button type="link" size="small" className="h-auto! p-0! text-xs! text-(--cnl-chat-muted)!" onClick={() => onDiscard(message.clientId!)}>
                             {text('discard')}
                         </Button>
                     </div>
                 )}
             </div>
+
+            {isClassic && isMine && (
+                <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar message={message} />}</div>
+            )}
         </div>
     );
 }

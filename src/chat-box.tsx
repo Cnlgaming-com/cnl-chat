@@ -7,6 +7,7 @@ import type { ChatConversation, ChatFailureReason } from './chat.type.ts';
 
 import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
+import { chatThemeStyle } from './chat-theme.ts';
 import { getFailureReason } from './chat-transport.error.ts';
 import { ChatWindow } from './chat-window.tsx';
 
@@ -24,16 +25,17 @@ function DefaultLoginPrompt() {
     const { text } = useChatText();
 
     return (
-        <div className="flex h-full min-h-64 flex-col items-center justify-center bg-[#141414] px-4 text-center">
-            <div className="mb-2 font-medium text-white">{text('loginRequired')}</div>
-            <div className="text-sm text-secondary-light">{text('loginRequiredDescription')}</div>
+        <div className="flex h-full min-h-64 flex-col items-center justify-center bg-(--cnl-chat-surface) px-4 text-center">
+            <div className="mb-2 font-medium text-(--cnl-chat-text)">{text('loginRequired')}</div>
+            <div className="text-sm text-(--cnl-chat-muted)">{text('loginRequiredDescription')}</div>
         </div>
     );
 }
 
 /** Same props as `ChatSupport`, so moving a surface to the new chat is a one-line swap. */
 export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFocus, headerActions }: ChatBoxProps) {
-    const { transport, me, connection, retryConnection, loginPrompt } = useChat();
+    const { transport, me, connection, retryConnection, loginPrompt, appearance } = useChat();
+    const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
     const [conversation, setConversation] = useState<ChatConversation | null>(null);
     /** Why opening failed; `null` while it hasn't. */
@@ -74,7 +76,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
     }, [transport, meId, connection, orderId, orderCode, skipUpdateOrder, openAttempt]);
 
     if (!me) {
-        return <div className={`${frameClass} w-full ${className ?? ''}`}>{loginPrompt ?? <DefaultLoginPrompt />}</div>;
+        return <div style={themeStyle} className={`${frameClass} w-full ${className ?? ''}`}>{loginPrompt ?? <DefaultLoginPrompt />}</div>;
     }
 
     if (connection === 'failed' || connection === 'unavailable' || openFailure) {
@@ -88,12 +90,12 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
         }
 
         return (
-            <div className={`flex ${frameClass} w-full flex-col items-center justify-center gap-3 bg-[#141414] px-4 text-center text-white ${className ?? ''}`}>
+            <div style={themeStyle} className={`flex ${frameClass} w-full flex-col items-center justify-center gap-3 bg-(--cnl-chat-surface) px-4 text-center text-(--cnl-chat-text) ${className ?? ''}`}>
                 <div className="font-medium">{message}</div>
                 <Button
                     type="primary"
                     onClick={() => (openFailure ? setOpenAttempt(attempt => attempt + 1) : retryConnection())}
-                    className="h-auto! rounded-lg! bg-primary-dark! px-6! py-2!"
+                    className="h-auto! rounded-lg! bg-(--cnl-chat-accent)! px-6! py-2!"
                 >
                     {text('retry')}
                 </Button>
@@ -103,7 +105,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
 
     if (!conversation) {
         return (
-            <div className={`flex ${frameClass} w-full items-center justify-center bg-[#141414] ${className ?? ''}`}>
+            <div style={themeStyle} className={`flex ${frameClass} w-full items-center justify-center bg-(--cnl-chat-surface) ${className ?? ''}`}>
                 <Spin />
             </div>
         );

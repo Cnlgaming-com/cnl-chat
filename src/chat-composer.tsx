@@ -19,7 +19,7 @@ import { useVoiceRecorder } from './use-voice-recorder.ts';
 type TextAreaRef = GetRef<typeof Input.TextArea>;
 
 const TYPING_IDLE_MS = 3000;
-const ICON_BUTTON = 'text-secondary-light! hover:text-white! shrink-0';
+const ICON_BUTTON = 'text-(--cnl-chat-muted)! hover:text-(--cnl-chat-text)! shrink-0';
 
 export interface ChatComposerHandle {
     focus: () => void;
@@ -43,10 +43,10 @@ interface ChatComposerProps {
 
 function ContextBanner({ title, body, closeLabel, onClose }: { title: string; body: string; closeLabel: string; onClose: () => void }) {
     return (
-        <div className="flex items-center gap-2 border-0 border-t border-solid border-white/10 bg-secondary/60 px-3 py-1.5">
-            <div className="min-w-0 flex-1 border-0 border-l-2 border-solid border-primary-extra pl-2 text-xs">
-                <div className="font-semibold text-primary-extra">{title}</div>
-                <div className="truncate text-secondary-light">{body}</div>
+        <div className="flex items-center gap-2 border-0 border-t border-solid border-(--cnl-chat-border) bg-(--cnl-chat-quote-bg) px-3 py-1.5">
+            <div className="min-w-0 flex-1 border-0 border-l-2 border-solid border-(--cnl-chat-accent) pl-2 text-xs">
+                <div className="font-semibold text-(--cnl-chat-accent)">{title}</div>
+                <div className="truncate text-(--cnl-chat-muted)">{body}</div>
             </div>
             <Button type="text" size="small" aria-label={closeLabel} icon={<CloseOutlined />} onClick={onClose} className={ICON_BUTTON} />
         </div>
@@ -81,7 +81,8 @@ export function ChatComposer({
 }: ChatComposerProps) {
     const chatText = useChatText();
     const { text } = chatText;
-    const { capabilities } = useChat();
+    const { capabilities, appearance } = useChat();
+    const isClassic = appearance === 'classic';
     const canAttach = capabilities.files || capabilities.images;
     const attachItems = [
         ...(canAttach ? [{ key: 'file', icon: <PaperClipOutlined />, label: text(capabilities.files ? 'attachFile' : 'attachPhoto') }] : []),
@@ -220,17 +221,126 @@ export function ChatComposer({
 
     if (recorder.isRecording) {
         return (
-            <div className="flex shrink-0 items-center gap-2 border-0 border-t border-solid border-white/10 p-2.5">
+            <div className="flex shrink-0 items-center gap-2 border-0 border-t border-solid border-(--cnl-chat-border) bg-(--cnl-chat-composer-bg) p-2.5">
                 <Tooltip title={text('voiceCancel')}>
                     <Button type="text" aria-label={text('voiceCancel')} icon={<DeleteOutlined />} onClick={recorder.cancel} className={ICON_BUTTON} />
                 </Tooltip>
-                <div className="flex flex-1 items-center gap-2 text-sm text-white" role="status">
+                <div className="flex flex-1 items-center gap-2 text-sm text-(--cnl-chat-text)" role="status">
                     <span className="size-2.5 animate-pulse rounded-full bg-red" />
                     <span className="tabular-nums">{formatDuration(recorder.elapsedSec)}</span>
                 </div>
                 <Tooltip title={text('voiceSend')}>
-                    <Button type="primary" shape="circle" aria-label={text('voiceSend')} icon={<SendOutlined />} onClick={handleSendRecording} className="bg-primary-dark! shrink-0" />
+                    <Button type="primary" shape="circle" aria-label={text('voiceSend')} icon={<SendOutlined />} onClick={handleSendRecording} className="bg-(--cnl-chat-accent)! shrink-0" />
                 </Tooltip>
+            </div>
+        );
+    }
+
+    const emojiButton = (
+        <ChatEmojiPicker
+            label={text('emojiPicker')}
+            onSelect={(emoji) => {
+                handleChange(`${value}${emoji}`);
+                inputRef.current?.focus();
+            }}
+        >
+            <Button type="text" aria-label={text('emojiPicker')} icon={<SmileOutlined />} className={ICON_BUTTON} />
+        </ChatEmojiPicker>
+    );
+    const attachButtons = (
+        <>
+            {!editing && attachItems.length > 1 && (
+                <Dropdown trigger={['click']} placement="topLeft" menu={{ items: attachItems, onClick: ({ key }) => handleAttach(key) }}>
+                    <Button type="text" aria-label={text('attachMenu')} icon={<PaperClipOutlined />} className={ICON_BUTTON} />
+                </Dropdown>
+            )}
+            {!editing && onlyAttachItem && (
+                <Tooltip title={onlyAttachItem.label}>
+                    <Button type="text" aria-label={onlyAttachItem.label} icon={onlyAttachItem.icon} onClick={() => handleAttach(onlyAttachItem.key)} className={ICON_BUTTON} />
+                </Tooltip>
+            )}
+        </>
+    );
+    const fileInput = (
+        <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            hidden
+            {...(fileAccept ? { accept: fileAccept } : {})}
+            data-testid="chat-file-input"
+            onChange={(event) => {
+                onFiles(Array.from(event.target.files ?? []));
+                event.target.value = '';
+            }}
+        />
+    );
+    const textArea = (
+        <Input.TextArea
+            ref={inputRef}
+            aria-label={text('messageInput')}
+            placeholder={text(isClassic ? 'messageInputClassic' : 'messageInput')}
+            value={value}
+            maxLength={CHAT_MAX_TEXT_LENGTH}
+            autoSize={{ minRows: 1, maxRows: 5 }}
+            autoFocus={autoFocus}
+            onChange={event => handleChange(event.target.value)}
+            onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    submit();
+                }
+                else if (event.key === 'Escape' && banner) {
+                    event.stopPropagation();
+                    onCancelContext();
+                }
+            }}
+            onPaste={(event) => {
+                const files = Array.from(event.clipboardData.files);
+
+                if (files.length > 0) {
+                    event.preventDefault();
+                    onFiles(files);
+                }
+            }}
+            className={isClassic
+                ? 'min-w-0 flex-1 border-none! bg-transparent! px-1! py-1.5! text-base! text-(--cnl-chat-input-text)! shadow-none! placeholder:text-(--cnl-chat-muted)! sm:text-sm!'
+                : 'min-w-0 flex-1 rounded-2xl! border-transparent! bg-(--cnl-chat-input-bg)! px-3! py-1.5! text-base! text-(--cnl-chat-input-text)! placeholder:text-(--cnl-chat-muted)! sm:text-sm!'}
+        />
+    );
+    const sendOrRecord = value.trim() || editing || !capabilities.voice
+        ? (
+                <Tooltip title={text(editing ? 'save' : 'send')}>
+                    <Button
+                        type={isClassic ? 'text' : 'primary'}
+                        shape="circle"
+                        aria-label={text(editing ? 'save' : 'send')}
+                        icon={<SendOutlined />}
+                        disabled={!canSubmit}
+                        onClick={submit}
+                        className={isClassic ? `${ICON_BUTTON} disabled:opacity-50` : 'ml-1 shrink-0 bg-(--cnl-chat-accent)! disabled:opacity-50'}
+                    />
+                </Tooltip>
+            )
+        : (
+                <Tooltip title={text('voiceRecord')}>
+                    <Button type="text" aria-label={text('voiceRecord')} icon={<AudioOutlined />} onClick={handleStartRecording} className={ICON_BUTTON} />
+                </Tooltip>
+            );
+
+    if (isClassic) {
+        return (
+            <div className="shrink-0">
+                {banner && <ContextBanner {...banner} closeLabel={text('cancel')} onClose={onCancelContext} />}
+                <div className="flex items-end gap-2 bg-(--cnl-chat-composer-bg) px-4 py-3">
+                    <div className="flex min-w-0 flex-1 items-end rounded-lg bg-(--cnl-chat-input-bg) py-1 pr-1 pl-3">
+                        {textArea}
+                        {attachButtons}
+                        {emojiButton}
+                    </div>
+                    {fileInput}
+                    <div className="pb-1">{sendOrRecord}</div>
+                </div>
             </div>
         );
     }
@@ -238,90 +348,12 @@ export function ChatComposer({
     return (
         <div className="shrink-0">
             {banner && <ContextBanner {...banner} closeLabel={text('cancel')} onClose={onCancelContext} />}
-            <div className="flex items-end gap-1 border-0 border-t border-solid border-white/10 p-2.5">
-                <ChatEmojiPicker
-                    label={text('emojiPicker')}
-                    onSelect={(emoji) => {
-                        handleChange(`${value}${emoji}`);
-                        inputRef.current?.focus();
-                    }}
-                >
-                    <Button type="text" aria-label={text('emojiPicker')} icon={<SmileOutlined />} className={ICON_BUTTON} />
-                </ChatEmojiPicker>
-
-                {!editing && attachItems.length > 1 && (
-                    <Dropdown trigger={['click']} placement="topLeft" menu={{ items: attachItems, onClick: ({ key }) => handleAttach(key) }}>
-                        <Button type="text" aria-label={text('attachMenu')} icon={<PaperClipOutlined />} className={ICON_BUTTON} />
-                    </Dropdown>
-                )}
-                {!editing && onlyAttachItem && (
-                    <Tooltip title={onlyAttachItem.label}>
-                        <Button type="text" aria-label={onlyAttachItem.label} icon={onlyAttachItem.icon} onClick={() => handleAttach(onlyAttachItem.key)} className={ICON_BUTTON} />
-                    </Tooltip>
-                )}
-
-                <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    hidden
-                    {...(fileAccept ? { accept: fileAccept } : {})}
-                    data-testid="chat-file-input"
-                    onChange={(event) => {
-                        onFiles(Array.from(event.target.files ?? []));
-                        event.target.value = '';
-                    }}
-                />
-
-                <Input.TextArea
-                    ref={inputRef}
-                    aria-label={text('messageInput')}
-                    placeholder={text('messageInput')}
-                    value={value}
-                    maxLength={CHAT_MAX_TEXT_LENGTH}
-                    autoSize={{ minRows: 1, maxRows: 5 }}
-                    autoFocus={autoFocus}
-                    onChange={event => handleChange(event.target.value)}
-                    onKeyDown={(event) => {
-                        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                            event.preventDefault();
-                            submit();
-                        }
-                        else if (event.key === 'Escape' && banner) {
-                            event.stopPropagation();
-                            onCancelContext();
-                        }
-                    }}
-                    onPaste={(event) => {
-                        const files = Array.from(event.clipboardData.files);
-
-                        if (files.length > 0) {
-                            event.preventDefault();
-                            onFiles(files);
-                        }
-                    }}
-                    className="min-w-0 flex-1 rounded-2xl! border-transparent! bg-secondary! px-3! py-1.5! text-base! text-white! placeholder:text-secondary-light! sm:text-sm!"
-                />
-
-                {value.trim() || editing || !capabilities.voice
-                    ? (
-                            <Tooltip title={text(editing ? 'save' : 'send')}>
-                                <Button
-                                    type="primary"
-                                    shape="circle"
-                                    aria-label={text(editing ? 'save' : 'send')}
-                                    icon={<SendOutlined />}
-                                    disabled={!canSubmit}
-                                    onClick={submit}
-                                    className="ml-1 shrink-0 bg-primary-dark! disabled:opacity-50"
-                                />
-                            </Tooltip>
-                        )
-                    : (
-                            <Tooltip title={text('voiceRecord')}>
-                                <Button type="text" aria-label={text('voiceRecord')} icon={<AudioOutlined />} onClick={handleStartRecording} className={ICON_BUTTON} />
-                            </Tooltip>
-                        )}
+            <div className="flex items-end gap-1 border-0 border-t border-solid border-(--cnl-chat-border) p-2.5">
+                {emojiButton}
+                {attachButtons}
+                {fileInput}
+                {textArea}
+                {sendOrRecord}
             </div>
         </div>
     );

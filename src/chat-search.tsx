@@ -10,7 +10,7 @@ import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
 
 const DEBOUNCE_MS = 300;
-const ICON_BUTTON = 'text-secondary-light! hover:text-white! shrink-0';
+const ICON_BUTTON = 'text-(--cnl-chat-muted)! hover:text-(--cnl-chat-text)! shrink-0';
 
 interface ChatSearchProps {
     conversationId: string;
@@ -87,7 +87,7 @@ export function ChatSearch({ conversationId, onQueryChange, onJump, onClose }: C
     };
 
     return (
-        <div className="flex shrink-0 items-center gap-1 border-0 border-b border-solid border-white/10 bg-secondary/60 px-2 py-1.5">
+        <div className="flex shrink-0 items-center gap-1 border-0 border-b border-solid border-(--cnl-chat-border) bg-(--cnl-chat-quote-bg) px-2 py-1.5">
             <Input
                 autoFocus
                 size="small"
@@ -109,7 +109,7 @@ export function ChatSearch({ conversationId, onQueryChange, onJump, onClose }: C
                 className="min-w-0 flex-1"
             />
             {hasSearched && (
-                <span className="shrink-0 px-1 text-xs text-secondary-light tabular-nums" role="status">
+                <span className="shrink-0 px-1 text-xs text-(--cnl-chat-muted) tabular-nums" role="status">
                     {results.length > 0
                         ? text('searchCount', { current: position + 1, total: results.length })
                         : text('searchEmpty')}

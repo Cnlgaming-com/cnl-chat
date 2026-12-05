@@ -71,7 +71,7 @@ export function ChatLauncher() {
                                         aria-label={text('close')}
                                         icon={<CloseOutlined />}
                                         onClick={() => setIsOpen(false)}
-                                        className="shrink-0 text-white/80! hover:text-white!"
+                                        className="shrink-0 text-(--cnl-chat-header-text)/80! hover:text-(--cnl-chat-header-text)!"
                                     />
                                 )}
                             />

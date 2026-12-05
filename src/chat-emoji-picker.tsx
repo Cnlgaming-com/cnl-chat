@@ -87,7 +87,7 @@ export function ChatEmojiPicker({ label, onSelect, children, emojis = EMOJIS, co
                         <button
                             key={emoji}
                             type="button"
-                            className="flex size-8 cursor-pointer items-center justify-center rounded border-none bg-transparent text-lg hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-primary-light"
+                            className="flex size-8 cursor-pointer items-center justify-center rounded border-none bg-transparent text-lg hover:bg-(--cnl-chat-row-hover) focus-visible:outline-2 focus-visible:outline-(--cnl-chat-accent)"
                             onClick={() => {
                                 onSelect(emoji);
                                 setIsOpen(false);

@@ -63,6 +63,9 @@ const CATCH_UP_PAGES = 10;
 /** The backend closes the socket with this when the page's Origin isn't allowed. */
 const ORIGIN_REFUSED = 4403;
 const INBOX_KEY = '__inbox__';
+/** Staff inbox rows: newest messages read per changed conversation, for the preview and the customer's name. */
+const PREVIEW_PAGE = 5;
+const PREVIEW_CONCURRENCY = 4;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30_000;
 const UPLOAD_ATTEMPTS = 3;
@@ -94,6 +97,27 @@ interface Scope {
     remoteId?: string;
     remote?: ChatV2Conversation | null;
     lastMessage?: ChatMessage | undefined;
+    /** The other side's name from their newest message seen (the customer, for staff). */
+    peerName?: string;
+    peerNameSequence?: string;
+    /** `latestMessageSequence` the inbox preview was last read at. */
+    previewSequence?: string | undefined;
+}
+
+/** Sequences are fixed-width sortable strings (ULID-like); decimal ones are compared as numbers. */
+function isAfter(sequence: string | undefined, than: string | undefined): boolean {
+    if (!sequence) {
+        return false;
+    }
+    if (!than) {
+        return true;
+    }
+    try {
+        return BigInt(sequence) > BigInt(than);
+    }
+    catch {
+        return sequence > than;
+    }
 }
 
 interface LiveListener {
@@ -256,6 +280,20 @@ function uploadStatusError(response: UploadResponse): ChatTransportError {
 
 function isCloseCode(value: unknown, code: number): boolean {
     return typeof value === 'object' && value !== null && 'code' in value && (value as { code: unknown }).code === code;
+}
+
+/** Tries for one read: the first plus two retries. */
+const READ_ATTEMPTS = 3;
+
+/** A failure that usually passes on its own (busy dependency, lost request). Shown as `temporary`. */
+class PassingFailure extends ChatTransportError {
+    constructor(message: string) {
+        super('temporary', message);
+    }
+}
+
+function isPassingFailure(error: unknown): boolean {
+    return error instanceof PassingFailure;
 }
 
 function jitteredWait(attempt: number): number {
@@ -788,7 +826,12 @@ export class ChatV2Transport implements ChatTransport {
             return custom;
         }
 
-        return scope.kind === 'order' ? (scope.orderCode ?? scope.orderId ?? '') : this.peer.name;
+        if (scope.kind === 'order') {
+            return scope.orderCode ?? scope.orderId ?? '';
+        }
+
+        // Staff see each general chat under its customer's name, once a message has told us it.
+        return (this.isStaff ? scope.peerName : undefined) ?? this.peer.name;
     }
 
     private toConversation(scope: Scope): ChatConversation {
@@ -799,7 +842,7 @@ export class ChatV2Transport implements ChatTransport {
             kind: scope.kind,
             title: this.titleFor(scope),
             ...(scope.orderCode ? { orderCode: scope.orderCode } : {}),
-            participants: [this.requireMe(), this.peer],
+            participants: [this.requireMe(), scope.peerName ? { ...this.peer, name: scope.peerName } : this.peer],
             ...(scope.lastMessage ? { lastMessage: scope.lastMessage } : {}),
             unreadCount: remote?.unreadCount ?? 0,
             ...(remote?.unreadCountCapped ? { unreadCountCapped: true } : {}),
@@ -849,6 +892,47 @@ export class ChatV2Transport implements ChatTransport {
             scope.remote = remote;
             this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
         });
+        void this.loadPreviews(generation);
+    }
+
+    /**
+     * Staff inbox rows show the newest message and the customer's name, which the inbox query
+     * doesn't return. Reads a short page for each conversation that changed since its last read.
+     */
+    private async loadPreviews(generation: number): Promise<void> {
+        const stale = [...this.scopes.values()].filter(scope => scope.remoteId
+            && scope.remote?.latestMessageSequence
+            && scope.previewSequence !== scope.remote.latestMessageSequence
+            && scope.lastMessage?.sequence !== scope.remote.latestMessageSequence);
+        let next = 0;
+
+        const work = async () => {
+            while (next < stale.length && generation === this.generation) {
+                const scope = stale[next]!;
+                const target = scope.remote!.latestMessageSequence;
+
+                next += 1;
+                scope.previewSequence = target;
+                try {
+                    const { messages } = await this.fetchPage(scope, PREVIEW_PAGE);
+                    const latest = messages.at(-1);
+
+                    if (generation !== this.generation) {
+                        return;
+                    }
+                    if (latest && (!scope.lastMessage || isAfter(latest.sequence, scope.lastMessage.sequence))) {
+                        scope.lastMessage = latest;
+                    }
+                    this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+                }
+                catch {
+                    // A row without a preview still works; the next change retries it.
+                    scope.previewSequence = undefined;
+                }
+            }
+        };
+
+        await Promise.all(Array.from({ length: PREVIEW_CONCURRENCY }, work));
     }
 
     private async loadMediaCapabilities(input: ChatV2ScopeInput): Promise<void> {
@@ -892,6 +976,11 @@ export class ChatV2Transport implements ChatTransport {
         const me = this.requireMe();
         // My side is every customer message for a customer, and every agent message for staff.
         const isMine = item.kind === (this.isStaff ? 'AGENT' : 'CUSTOMER');
+
+        if (!isMine && item.authorName && isAfter(item.sequence, scope.peerNameSequence)) {
+            scope.peerName = item.authorName;
+            scope.peerNameSequence = item.sequence;
+        }
         const attachments = item.attachments.flatMap((attachment): ChatAttachment[] => {
             const url = this.resolveApiUrl(attachment.originalUrl);
 
@@ -1181,10 +1270,33 @@ export class ChatV2Transport implements ChatTransport {
         return response.result ?? null;
     }
 
+    /**
+     * Sends one operation. A read that fails for a passing reason (`RETRYABLE_DEPENDENCY`, a network
+     * error) is tried again with backoff, as the backend guide asks; writes are not, so the UI's
+     * Retry stays the user's choice.
+     */
     private async request<TResult, TVariables>(
         operation: ChatV2Operation<TResult, TVariables>,
         variables: TVariables,
         { write = false }: { write?: boolean } = {},
+    ): Promise<TResult> {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                return await this.requestOnce(operation, variables, write);
+            }
+            catch (error) {
+                if (write || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
+                    throw error;
+                }
+                await this.sleep(jitteredWait(attempt + 1));
+            }
+        }
+    }
+
+    private async requestOnce<TResult, TVariables>(
+        operation: ChatV2Operation<TResult, TVariables>,
+        variables: TVariables,
+        write: boolean,
     ): Promise<TResult> {
         let payload: { data?: TResult | null; errors?: GraphQLErrorShape[] };
 
@@ -1206,13 +1318,18 @@ export class ChatV2Transport implements ChatTransport {
             payload = await response.json() as typeof payload;
         }
         catch {
-            throw new ChatTransportError('temporary', 'Chat request did not complete.');
+            throw new PassingFailure('Chat request did not complete.');
         }
 
         const [firstError] = payload.errors ?? [];
 
         if (firstError) {
-            throw toChatV2Error(firstError.extensions?.code, firstError.message);
+            const code = String(firstError.extensions?.code ?? '');
+
+            if (code === 'RETRYABLE_DEPENDENCY' || code === '503') {
+                throw new PassingFailure(firstError.message ?? 'Chat is busy.');
+            }
+            throw toChatV2Error(code, firstError.message);
         }
         if (!payload.data) {
             throw new ChatTransportError('temporary', 'Chat response had no data.');
