@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 - 2026-12-06
+
+- Marking read is retried when the backend is busy or the save outcome is unknown
+  (`RETRYABLE_DEPENDENCY`, `INDETERMINATE_COMMIT`). "Read up to this sequence" is safe to repeat, so the
+  unread count no longer waits for the next message to catch up.
+
 ## 0.4.0 - 2026-12-05
 
 - Quoted reply and emoji reactions on the Chat v2 API (backend release 1C), for customers and

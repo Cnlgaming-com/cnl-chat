@@ -614,9 +614,10 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
 
+        // "Read up to this sequence" is set-style: repeating it is safe, so a busy answer is retried.
         await this.request(MARK_READ, {
             input: { audience: this.audience, conversationId: scope.remoteId, sequence: upTo.sequence },
-        }, { write: true });
+        }, { idempotent: true });
         await this.refreshConversation(scope);
     }
 

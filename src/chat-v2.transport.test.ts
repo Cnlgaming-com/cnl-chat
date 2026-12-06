@@ -363,6 +363,19 @@ describe('ChatV2Transport', () => {
             await transport.markRead(`GENERAL-${ME.id}`, { id: 'm2', createdAt: '2026-11-27T03:00:00.000Z', sequence: 's2' });
             expect(backend.last('MarkChatV2Read').variables.input).toEqual({ audience: 'CUSTOMER', conversationId: REMOTE_ID, sequence: 's2' });
         });
+
+        it('marks read again when the save outcome is unknown, since the same sequence is safe to repeat', async () => {
+            let unknown = 1;
+
+            backend.on('MarkChatV2Read', () => (unknown-- > 0
+                ? graphqlError('INDETERMINATE_COMMIT', 'The save outcome is unknown. Retry the same key.')
+                : ok('markChatV2Read', { lastReadSequence: 's2' })));
+            await transport.connect(ME);
+
+            await transport.markRead(`GENERAL-${ME.id}`, { id: 'm2', createdAt: '2026-11-27T03:00:00.000Z', sequence: 's2' });
+            expect(backend.count('MarkChatV2Read')).toBe(2);
+            expect(backend.last('MarkChatV2Read').variables.input).toEqual({ audience: 'CUSTOMER', conversationId: REMOTE_ID, sequence: 's2' });
+        });
     });
 
     describe('sending', () => {
