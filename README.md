@@ -6,19 +6,21 @@ and the admin app (`cnlgaming-admin`) as staff.
 
 ## Install
 
-GitHub Packages needs a token to install, even for a public package. Create a GitHub personal
-access token (classic) with `read:packages`, then add this `.npmrc` next to the app's
-`package.json`:
-
-```ini
-@cnlgaming-com:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${GITHUB_PACKAGES_TOKEN}
-```
+No token needed. Each version is a file on the repository's GitHub Releases, so install it by URL
+(pin the exact version, as with any other dependency):
 
 ```sh
-export GITHUB_PACKAGES_TOKEN=<token>   # also set it as a CI secret
-pnpm add @cnlgaming-com/cnl-chat
+pnpm add "@cnlgaming-com/cnl-chat@https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.4.1/cnlgaming-com-cnl-chat-0.4.1.tgz"
 ```
+
+The app's `package.json` then reads:
+
+```json
+"@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.4.1/cnlgaming-com-cnl-chat-0.4.1.tgz"
+```
+
+The lockfile records the file's checksum, so an install fails rather than taking a changed file. The
+app needs no `.npmrc` entry for `@cnlgaming-com`.
 
 Peer dependencies the app already has: `react` and `react-dom` 19, `antd` 5.27+ or 6,
 `@ant-design/icons` 6 and `graphql` 16.
@@ -152,10 +154,15 @@ pnpm build && pnpm check:schema http://localhost:8000/graphql
 
 ## Release
 
-1. Bump `version` in `package.json` and add a line to `CHANGELOG.md`.
-2. Commit, then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
-3. The `Check and publish` workflow tests, builds and publishes that version to GitHub Packages.
+Only people with write access to this repository can release (pushing a tag needs it).
 
-The first publish creates the package under the Cnlgaming-com organisation. To make it public, open
-it under the organisation's **Packages** tab, then **Package settings → Change visibility**.
-Installing still needs the token above.
+1. Bump `version` in `package.json` and add a section to `CHANGELOG.md` (`## 0.4.2 - <date>`).
+2. Commit, then tag and push: `git tag v0.4.2 && git push origin main v0.4.2`.
+3. The `Check and publish` workflow tests and builds, then creates the GitHub Release `v0.4.2` with
+   `cnlgaming-com-cnl-chat-0.4.2.tgz` attached and that version's changelog as notes. It also still
+   publishes to GitHub Packages, which needs a token to install, for apps not yet moved to the URL.
+4. In each app, change the version in the URL (twice) and run `pnpm install`.
+
+For a tag pushed before the release job existed, run the workflow by hand (**Actions → Check and
+publish → Run workflow**) with `release_tag`, for example `v0.4.1`. A release file is never replaced:
+the apps' lockfiles pin its checksum, so a fix ships as a new version.

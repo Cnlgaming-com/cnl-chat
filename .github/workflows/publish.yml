@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Attach the package to the GitHub Release of this existing tag (e.g. v0.4.1). Empty: checks only.'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -46,3 +51,47 @@ jobs:
       - run: pnpm publish --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # A `v<version>` tag also gets a GitHub Release with the packed package attached. Apps install it
+  # from the release URL, which needs no token because the repository is public:
+  #   "@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v<version>/cnlgaming-com-cnl-chat-<version>.tgz"
+  # Only people who can push tags (repository write access) can publish a version. Run the workflow by
+  # hand with `release_tag` to add the release for a tag pushed before this job existed.
+  release:
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the tag name
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Check the tag matches package.json
+        run: test "v$(node -p "require('./package.json').version")" = "$TAG"
+      - name: Pack (builds dist)
+        run: pnpm pack
+      - name: Attach to the GitHub Release
+        run: |
+          version="${TAG#v}"
+          file="cnlgaming-com-cnl-chat-${version}.tgz"
+          test -f "$file"
+          # Release notes: this version's section of CHANGELOG.md.
+          awk -v head="## ${version}" '$0 == head || index($0, head " ") == 1 { on = 1; next } /^## / { if (on) exit } on' CHANGELOG.md > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Never replace a published file: the apps' lockfiles pin its checksum.
+            gh release upload "$TAG" "$file"
+          else
+            gh release create "$TAG" "$file" --verify-tag --title "$TAG" --notes-file notes.md
+          fi
