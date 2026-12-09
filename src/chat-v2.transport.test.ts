@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UploadResponse } from './chat-v2.transport.ts';
 import type { ChatEvent } from './chat.type.ts';
 
-import { getFailureReason } from './chat-transport.error.ts';
-import { ChatV2Transport, toChatV2Error, toSendKey } from './chat-v2.transport.ts';
+import { getFailureReason, isChatCancelled } from './chat-transport.error.ts';
+import { ChatV2Transport, toChatV2Error, toSendKey, UPLOAD_ATTEMPTS, uploadRetryWait } from './chat-v2.transport.ts';
 
 const ME = { id: 'user-1', name: 'Linh' };
 const REMOTE_ID = '11111111-1111-4111-8111-111111111111';
@@ -235,6 +235,7 @@ describe('ChatV2Transport', () => {
 
             expect(transport.capabilities.imageMimeTypes).toEqual(['image/jpeg', 'image/png']);
             expect(transport.capabilities.maxAttachmentBytes).toBe(4 * 1024 * 1024);
+            expect(transport.capabilities.maxAttachmentsPerMessage).toBe(3);
             expect(transport.capabilities.reactions).toBe(false);
         });
 
@@ -414,6 +415,17 @@ describe('ChatV2Transport', () => {
             expect(backend.last('SendChatV2Message').variables.input?.['attachmentIds']).toEqual(['att-1']);
         });
 
+        it('sends text and several images as one message', async () => {
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: REMOTE_ID, messageId: 'm1', sequence: 's1', sentAt: '2026-11-27T03:00:00.000Z' }));
+            await transport.connect(ME);
+
+            const images = ['att-1', 'att-2'].map(id => ({ id, url: '', name: `${id}.jpg`, size: 1, mimeType: 'image/jpeg' }));
+            const message = await transport.sendMessage({ clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, kind: 'image', text: 'look', attachments: images });
+
+            expect(backend.last('SendChatV2Message').variables.input).toMatchObject({ text: 'look', attachmentIds: ['att-1', 'att-2'] });
+            expect(message.attachments).toHaveLength(2);
+        });
+
         it('explains an unpaid Order', async () => {
             backend.on('SendChatV2Message', () => graphqlError('FORBIDDEN', 'Order chat starts after payment.'));
             await transport.connect(ME);
@@ -501,6 +513,252 @@ describe('ChatV2Transport', () => {
             const error = await transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png'), () => undefined).catch((caught: unknown) => caught);
 
             expect(getFailureReason(error)).toBe('attachmentExpired');
+        });
+
+        describe('cancel', () => {
+            const CONVERSATION = `GENERAL-${ME.id}`;
+            let controller: AbortController;
+
+            function withUpload(options: Pick<ConstructorParameters<typeof ChatV2Transport>[0], 'uploadBytes' | 'sleep'>) {
+                transport.disconnect();
+                transport = new ChatV2Transport({
+                    graphqlUrl: `${API}/graphql`,
+                    graphqlWsUrl: 'ws://api.test/graphql',
+                    apiOrigin: API,
+                    fetch: backend.fetch,
+                    createWsClient: ws.create,
+                    sleep: async () => undefined,
+                    ...options,
+                });
+            }
+
+            function upload() {
+                return transport.uploadAttachment(CONVERSATION, new File(['x'], 'a.png', { type: 'image/png' }), () => undefined, controller.signal)
+                    .catch((caught: unknown) => caught);
+            }
+
+            beforeEach(() => {
+                controller = new AbortController();
+                backend.on('DiscardChatV2Image', () => ok('discardChatV2Image', { id: 'att-1', state: 'ABANDONED' }));
+            });
+
+            it('before it starts: rejects at once, with no intent made', async () => {
+                await transport.connect(ME);
+                controller.abort();
+
+                expect(isChatCancelled(await upload())).toBe(true);
+                expect(backend.count('CreateChatV2ImageIntent')).toBe(0);
+                expect(backend.count('DiscardChatV2Image')).toBe(0);
+            });
+
+            it('while the intent is made: lets it finish, then discards it without uploading', async () => {
+                backend.on('CreateChatV2ImageIntent', () => {
+                    controller.abort();
+
+                    return ok('createChatV2ImageIntent', { id: 'att-1', state: 'UPLOADING' });
+                });
+                await transport.connect(ME);
+
+                const error = await upload();
+
+                await flush();
+                expect(isChatCancelled(error)).toBe(true);
+                expect(getFailureReason(error)).toBeUndefined();
+                expect(uploads).toHaveLength(0);
+                expect(backend.last('DiscardChatV2Image').variables.input).toEqual({ audience: 'CUSTOMER', attachmentId: 'att-1' });
+            });
+
+            it('while the bytes upload: aborts the request and discards the intent', async () => {
+                let received: AbortSignal | undefined;
+
+                withUpload({
+                    uploadBytes: (_url, _file, _onProgress, signal) => {
+                        received = signal;
+
+                        return new Promise(() => undefined);
+                    },
+                });
+                await transport.connect(ME);
+
+                const pending = upload();
+
+                await flush();
+                controller.abort();
+
+                const error = await pending;
+
+                await flush();
+                expect(isChatCancelled(error)).toBe(true);
+                expect(received?.aborted).toBe(true);
+                expect(backend.count('CompleteChatV2ImageUpload')).toBe(0);
+                expect(backend.count('DiscardChatV2Image')).toBe(1);
+            });
+
+            it('while the bytes upload: stops waiting even if the upload ignores the signal', async () => {
+                withUpload({ uploadBytes: () => new Promise(() => undefined) });
+                await transport.connect(ME);
+
+                const pending = upload();
+
+                await flush();
+                controller.abort();
+
+                expect(isChatCancelled(await pending)).toBe(true);
+            });
+
+            it('while waiting to retry a busy server: stops waiting and tries no more', async () => {
+                let attempts = 0;
+                let isUploading = false;
+
+                withUpload({
+                    uploadBytes: async () => {
+                        attempts += 1;
+
+                        return { status: 503, retryAfter: 5 };
+                    },
+                    // Connecting may wait too; only the wait between upload tries hangs.
+                    sleep: async () => {
+                        if (isUploading) {
+                            await new Promise(() => undefined);
+                        }
+                    },
+                });
+                await transport.connect(ME);
+                isUploading = true;
+
+                const pending = upload();
+
+                await flush();
+                controller.abort();
+
+                const error = await pending;
+
+                await flush();
+                expect(isChatCancelled(error)).toBe(true);
+                expect(attempts).toBe(1);
+                expect(backend.count('DiscardChatV2Image')).toBe(1);
+            });
+
+            it('while the upload is completed: lets it finish, then discards the image', async () => {
+                backend.on('CompleteChatV2ImageUpload', () => {
+                    controller.abort();
+
+                    return ok('completeChatV2ImageUpload', { id: 'att-1', state: 'READY' });
+                });
+                await transport.connect(ME);
+
+                const error = await upload();
+
+                await flush();
+                expect(isChatCancelled(error)).toBe(true);
+                expect(backend.count('DiscardChatV2Image')).toBe(1);
+            });
+
+            it('after it finished: discardAttachment gives the image back', async () => {
+                await transport.connect(ME);
+
+                const attachment = await transport.uploadAttachment(CONVERSATION, new File(['x'], 'a.png', { type: 'image/png' }), () => undefined, controller.signal);
+
+                controller.abort();
+                await transport.discardAttachment(CONVERSATION, attachment.id!);
+
+                expect(backend.count('DiscardChatV2Image')).toBe(1);
+                expect(backend.last('DiscardChatV2Image').variables.input).toEqual({ audience: 'CUSTOMER', attachmentId: 'att-1' });
+            });
+
+            it('never reports a failed discard', async () => {
+                backend.on('DiscardChatV2Image', () => graphqlError('STALE_STATE', 'This image was already sent and cannot be discarded.'));
+                await transport.connect(ME);
+
+                await expect(transport.discardAttachment(CONVERSATION, 'att-1')).resolves.toBeUndefined();
+            });
+
+            it('aborts the browser request in the default uploader', async () => {
+                const requests: Array<{ aborted: boolean; onabort?: () => void }> = [];
+
+                class FakeXhr {
+                    upload = {};
+                    aborted = false;
+                    onabort?: () => void;
+                    open() {}
+                    setRequestHeader() {}
+                    send() {
+                        requests.push(this);
+                    }
+
+                    abort() {
+                        this.aborted = true;
+                        this.onabort?.();
+                    }
+                }
+
+                vi.stubGlobal('XMLHttpRequest', FakeXhr);
+                withUpload({});
+                try {
+                    await transport.connect(ME);
+
+                    const pending = upload();
+
+                    await flush();
+                    controller.abort();
+
+                    expect(isChatCancelled(await pending)).toBe(true);
+                    expect(requests).toHaveLength(1);
+                    expect(requests[0]?.aborted).toBe(true);
+                }
+                finally {
+                    vi.unstubAllGlobals();
+                }
+            });
+        });
+
+        describe('busy retry', () => {
+            it('tries three times in all, with growing gaps, then fails and discards the intent', async () => {
+                const waits: number[] = [];
+
+                backend.on('DiscardChatV2Image', () => ok('discardChatV2Image', { id: 'att-1', state: 'ABANDONED' }));
+                vi.spyOn(Math, 'random').mockReturnValue(0.5);
+                transport.disconnect();
+                transport = new ChatV2Transport({
+                    graphqlUrl: `${API}/graphql`,
+                    graphqlWsUrl: 'ws://api.test/graphql',
+                    apiOrigin: API,
+                    fetch: backend.fetch,
+                    createWsClient: ws.create,
+                    uploadBytes: async (url, file) => {
+                        uploads.push({ url, file });
+
+                        return { status: 503 };
+                    },
+                    sleep: async (ms) => {
+                        waits.push(ms);
+                    },
+                });
+                await transport.connect(ME);
+                waits.length = 0;
+
+                const error = await transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png'), () => undefined).catch((caught: unknown) => caught);
+
+                await flush();
+                expect(UPLOAD_ATTEMPTS).toBe(3);
+                expect(uploads).toHaveLength(3);
+                expect(waits).toEqual([750, 1500]);
+                expect(getFailureReason(error)).toBe('temporary');
+                expect(isChatCancelled(error)).toBe(false);
+                expect(backend.count('DiscardChatV2Image')).toBe(1);
+                vi.restoreAllMocks();
+            });
+
+            it('waits at least Retry-After, and longer for each later try', () => {
+                expect(uploadRetryWait(1, 3, () => 0)).toBe(3000);
+                expect(uploadRetryWait(1, undefined, () => 0)).toBe(500);
+                expect(uploadRetryWait(1, undefined, () => 1)).toBe(1000);
+                expect(uploadRetryWait(2, undefined, () => 0)).toBe(1000);
+                expect(uploadRetryWait(2, undefined, () => 1)).toBe(2000);
+                // Jitter never makes a later gap shorter than the earlier one.
+                expect(uploadRetryWait(2, undefined, () => 0)).toBeGreaterThanOrEqual(uploadRetryWait(1, undefined, () => 1));
+                expect(uploadRetryWait(20, 600, () => 1)).toBe(30_000);
+            });
         });
 
         it('reads a protected image with the login cookie', async () => {

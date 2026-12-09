@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0 - 2026-12-09
+
+- Photos wait in the composer and are sent with the message's text as one message, up to
+  `maxAttachmentsPerMessage` (Chat v2: the server's `maxAttachments`, 3). Each uploads as soon as it
+  is picked, pasted or dropped, with progress; Send stays off until every photo is uploaded (none
+  uploading, none failed). Other files and voice still send on their own.
+- Photos are shrunk before upload: longest side 2560 px, JPEG at 85%, or WebP when the photo has
+  transparency. Upright by EXIF orientation. GIF, animated PNG/WebP, SVG and anything the browser
+  can't decode are sent as they are, as is a photo that re-encoding doesn't make smaller. Without
+  `createImageBitmap` or a canvas the original is sent. The size limit is checked on the shrunk
+  file, so a large phone photo no longer gets "Files can be up to 5 MB".
+- Cancel (the ✕ on a photo) aborts its upload: the request, or the wait before a busy retry, stops
+  at once; an intent or completion in flight is let finish, then the image is discarded
+  (`discardChatV2Image`, best effort, errors never shown). A cancelled upload rejects with
+  `ChatCancelledError` and the photo is removed without an error. Leaving the conversation cancels
+  what's left. Failed uploads and discarded failed messages also give their images back.
+- A busy server (503) is asked again after `Retry-After` (at least) with a growing, jittered
+  backoff, 3 tries in all; then the photo shows as failed with a retry button.
+- API (all additive): `ChatTransport.uploadAttachment(conversationId, file, onProgress, signal?)`;
+  optional `ChatTransport.discardAttachment(conversationId, attachmentId)`;
+  `ChatMessageDraft.attachments`; `ChatCapabilities.maxAttachmentsPerMessage`;
+  `ChatV2TransportOptions.uploadBytes` gets a 4th `signal` argument; `ChatCancelledError` and
+  `isChatCancelled` are exported. New copy keys `attachmentLimit`, `imageCancel`, `imageFailed`,
+  `imageRemove`, `imageRetry` and `imageUploading`.
+
 ## 0.4.1 - 2026-12-06
 
 - Marking read is retried when the backend is busy or the save outcome is unknown

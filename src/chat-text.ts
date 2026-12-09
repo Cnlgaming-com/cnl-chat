@@ -23,6 +23,8 @@ export const CHAT_COPY = {
     attachMenu: 'Attach',
     attachmentBlocked: 'This file type can\'t be sent.',
     attachmentEmpty: 'This file is empty.',
+    /** Too many photos for one message. */
+    attachmentLimit: 'You can send up to {count} photos in one message.',
     attachmentTooLarge: 'Files can be up to {limit}.',
     attachmentUnsupported: 'This file type can\'t be sent here.',
     attachPhoto: 'Photo',
@@ -59,7 +61,17 @@ export const CHAT_COPY = {
     failureStaleState: 'A newer message arrived. Check it, then try again.',
     failureTemporary: 'Couldn\'t reach chat. Retry in a moment.',
     genericError: 'Something went wrong. Please try again.',
+    /** Composer photo tray: stops an upload in progress. */
+    imageCancel: 'Cancel upload',
+    /** Composer photo tray: the upload failed. */
+    imageFailed: 'Upload failed',
+    /** Composer photo tray: takes out a photo that is uploaded or failed. */
+    imageRemove: 'Remove photo',
+    /** Composer photo tray: uploads a failed photo again. */
+    imageRetry: 'Retry upload',
     imageUnavailable: 'Image unavailable',
+    /** Composer photo tray, for screen readers: a photo still uploading. */
+    imageUploading: 'Uploading {name}',
     liveSupport: 'Live Support',
     loadFailed: 'Chat failed to load.',
     loadingOlder: 'Loading earlier messages…',

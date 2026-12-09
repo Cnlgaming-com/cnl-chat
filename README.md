@@ -10,13 +10,13 @@ No token needed. Each version is a file on the repository's GitHub Releases, so 
 (pin the exact version, as with any other dependency):
 
 ```sh
-pnpm add "@cnlgaming-com/cnl-chat@https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.4.1/cnlgaming-com-cnl-chat-0.4.1.tgz"
+pnpm add "@cnlgaming-com/cnl-chat@https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.5.0/cnlgaming-com-cnl-chat-0.5.0.tgz"
 ```
 
 The app's `package.json` then reads:
 
 ```json
-"@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.4.1/cnlgaming-com-cnl-chat-0.4.1.tgz"
+"@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.5.0/cnlgaming-com-cnl-chat-0.5.0.tgz"
 ```
 
 The lockfile records the file's checksum, so an install fails rather than taking a changed file. The
@@ -128,6 +128,12 @@ reads messages without those fields and keeps both hidden, so the package works 
   backend is asked again with the same value. Reactors are shown by name (tooltip), never by id.
 - **`MESSAGE_UPDATED`** reloads only the message it names (`chatV2MessagesByIds`), without paging or
   scrolling; a refetch after a lost hint also picks up changed reactions.
+- **Photos** wait in the composer and go out with the next message, with its text, up to the
+  server's `maxAttachments` (3) per message. Each is shrunk first (longest side 2560 px, JPEG, or
+  WebP when it has transparency, at 85%; GIF and animations are sent as they are) and uploads at
+  once. Send stays off until every photo is uploaded. A busy server (503) is asked again after
+  `Retry-After`, three tries in all with growing gaps; then the photo shows as failed with a retry
+  button. Removing a photo aborts its upload and discards it on the server (`discardChatV2Image`).
 
 Edit, delete, search, typing, presence, voice, location and files stay hidden through
 `transport.capabilities` until the backend adds them. The mock transport turns everything on.

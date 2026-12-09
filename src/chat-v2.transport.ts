@@ -32,12 +32,13 @@ import type {
 } from './chat-v2.operations.ts';
 
 import { withMyReaction } from './chat.util.ts';
-import { ChatTransportError, getFailureReason } from './chat-transport.error.ts';
+import { ChatCancelledError, ChatTransportError, getFailureReason, isChatCancelled } from './chat-transport.error.ts';
 import {
     COMPLETE_IMAGE_UPLOAD,
     CONVERSATION_UPDATES,
     CONVERSATION_UPDATES_1C,
     CREATE_IMAGE_INTENT,
+    DISCARD_IMAGE,
     GET_CAPABILITIES,
     GET_CONVERSATION,
     GET_CONVERSATIONS,
@@ -87,7 +88,10 @@ const PREVIEW_PAGE = 5;
 const PREVIEW_CONCURRENCY = 4;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30_000;
-const UPLOAD_ATTEMPTS = 3;
+/** Tries for one image's bytes when the server answers 503 (busy): the first plus two retries. */
+export const UPLOAD_ATTEMPTS = 3;
+/** The shortest wait before the first upload retry. Each later retry waits about twice as long. */
+const UPLOAD_RETRY_BASE_MS = 1000;
 const MIME_BY_FORMAT: Record<string, string> = { JPEG: 'image/jpeg', PNG: 'image/png', WEBP: 'image/webp' };
 /** `chatV2MessagesByIds` takes at most this many ids. */
 const BY_IDS_MAX = 50;
@@ -126,6 +130,7 @@ export const CHAT_V2_CAPABILITIES: ChatCapabilities = {
     images: true,
     imageMimeTypes: Object.values(MIME_BY_FORMAT),
     maxAttachmentBytes: 5 * 1024 * 1024,
+    maxAttachmentsPerMessage: 3,
 };
 
 interface Scope {
@@ -226,7 +231,11 @@ export interface ChatV2TransportOptions {
     conversationTitle?: (info: ChatV2ConversationInfo) => string | undefined;
     fetch?: typeof fetch;
     createWsClient?: (options: ClientOptions) => ChatV2WsClient;
-    uploadBytes?: (url: string, file: File, onProgress: (fraction: number) => void) => Promise<UploadResponse>;
+    /**
+     * Sends an image's bytes. Should stop when `signal` aborts (the default aborts its request);
+     * one that ignores it is no longer waited for, and its image is discarded.
+     */
+    uploadBytes?: (url: string, file: File, onProgress: (fraction: number) => void, signal?: AbortSignal) => Promise<UploadResponse>;
     /** Waits between retries. Tests replace it. */
     sleep?: (ms: number) => Promise<void>;
 }
@@ -269,20 +278,30 @@ export function toSendKey(clientId: string): string {
     return clientId.replace(/[^\w-]/g, '_').slice(0, 128) || 'send';
 }
 
-function uploadWithXhr(url: string, file: File, onProgress: (fraction: number) => void): Promise<UploadResponse> {
-    return new Promise((resolve) => {
+function uploadWithXhr(url: string, file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<UploadResponse> {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new ChatCancelledError());
+
+            return;
+        }
+
         const xhr = new XMLHttpRequest();
+        const onAbort = () => xhr.abort();
+        const settle = () => signal?.removeEventListener('abort', onAbort);
 
         xhr.open('PUT', url);
         xhr.withCredentials = true;
         xhr.setRequestHeader('Content-Type', 'application/octet-stream');
         xhr.setRequestHeader('x-chat-v2-request', '1');
         xhr.upload.onprogress = (event) => {
-            if (event.lengthComputable) {
+            if (event.lengthComputable && !signal?.aborted) {
                 onProgress(event.loaded / event.total);
             }
         };
         xhr.onload = () => {
+            settle();
+
             const retryAfter = Number(xhr.getResponseHeader('Retry-After'));
             let code: string | undefined;
 
@@ -294,9 +313,51 @@ function uploadWithXhr(url: string, file: File, onProgress: (fraction: number) =
             }
             resolve({ status: xhr.status, ...(retryAfter > 0 ? { retryAfter } : {}), ...(code ? { code } : {}) });
         };
-        xhr.onerror = () => resolve({ status: 0 });
+        xhr.onerror = () => {
+            settle();
+            resolve({ status: 0 });
+        };
+        xhr.onabort = () => {
+            settle();
+            reject(new ChatCancelledError());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
         xhr.send(file);
     });
+}
+
+/**
+ * Settles like `promise`, or rejects with `ChatCancelledError` as soon as `signal` aborts. The work
+ * itself isn't stopped: the caller decides what to do with its result.
+ */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) {
+        return promise;
+    }
+    if (signal.aborted) {
+        promise.catch(() => undefined);
+
+        return Promise.reject(new ChatCancelledError());
+    }
+
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new ChatCancelledError());
+
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
+}
+
+/**
+ * How long to wait before upload retry `attempt` (1 = the first retry) after a 503. `Retry-After`
+ * is the least wait; the backoff, with jitter, makes each gap longer than the last.
+ */
+export function uploadRetryWait(attempt: number, retryAfterSeconds?: number, random: () => number = Math.random): number {
+    const backoff = Math.min(RETRY_MAX_MS, UPLOAD_RETRY_BASE_MS * 2 ** (attempt - 1));
+    // Equal jitter: between half and all of the backoff, so gaps still grow attempt by attempt.
+    const jittered = backoff / 2 + random() * (backoff / 2);
+
+    return Math.min(RETRY_MAX_MS, Math.max(jittered, (retryAfterSeconds ?? 0) * 1000));
 }
 
 function uploadStatusError(response: UploadResponse): ChatTransportError {
@@ -506,12 +567,13 @@ export class ChatV2Transport implements ChatTransport {
 
         // A reply needs an existing conversation; the UI only offers it on a message in one.
         const replyToId = this.has1C && scope.remoteId ? draft.replyToId : undefined;
+        const images = draft.attachments ?? (draft.attachment ? [draft.attachment] : []);
         const data = await this.request(SEND_MESSAGE, {
             input: {
                 ...this.scopeInput(scope),
                 sendKey: toSendKey(draft.clientId),
                 text: draft.text,
-                attachmentIds: draft.attachment?.id ? [draft.attachment.id] : [],
+                attachmentIds: images.flatMap(image => (image.id ? [image.id] : [])),
                 ...(replyToId ? { replyToMessageId: replyToId } : {}),
             },
         }, { write: true });
@@ -527,7 +589,9 @@ export class ChatV2Transport implements ChatTransport {
             senderName: me.name,
             kind: draft.kind,
             text: draft.text,
-            ...(draft.attachment ? { attachment: draft.attachment } : {}),
+            ...(draft.attachments
+                ? { attachments: draft.attachments, ...(draft.attachments[0] ? { attachment: draft.attachments[0] } : {}) }
+                : draft.attachment ? { attachment: draft.attachment } : {}),
             ...(replyToId ? { replyTo: this.quotePreview(replyToId) } : {}),
             reactions: [],
             createdAt,
@@ -621,17 +685,95 @@ export class ChatV2Transport implements ChatTransport {
         await this.refreshConversation(scope);
     }
 
-    async uploadAttachment(conversationId: string, file: File, onProgress: (percent: number) => void): Promise<ChatAttachment> {
+    /**
+     * Intent, bytes (up to `UPLOAD_ATTEMPTS` tries while the server answers 503), then complete.
+     *
+     * Aborting `signal` rejects with `ChatCancelledError` and, once an intent exists, discards it
+     * (best effort). The intent and complete mutations aren't interrupted: their answer is awaited,
+     * then dropped. The bytes request and the wait between tries stop at once.
+     */
+    async uploadAttachment(conversationId: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal): Promise<ChatAttachment> {
         const scope = this.requireScope(conversationId);
-        const intent = this.unwrap((await this.request(CREATE_IMAGE_INTENT, {
-            input: this.scopeInput(scope),
-        }, { write: true })).createChatV2ImageIntent);
-        const uploadUrl = `${this.options.apiOrigin}/rest/chat-v2/images/${encodeURIComponent(intent.id)}?audience=${this.audience}`;
 
+        if (signal?.aborted) {
+            throw new ChatCancelledError();
+        }
+
+        let intent: { id: string };
+
+        try {
+            intent = this.unwrap((await this.request(CREATE_IMAGE_INTENT, {
+                input: this.scopeInput(scope),
+            }, { write: true })).createChatV2ImageIntent);
+        }
+        catch (error) {
+            // Cancelled while the intent was being made: the user no longer cares why it failed.
+            throw signal?.aborted ? new ChatCancelledError() : error;
+        }
+
+        const report = (percent: number) => {
+            if (!signal?.aborted) {
+                onProgress(percent);
+            }
+        };
+
+        try {
+            const done = await this.uploadIntent(intent.id, file, report, signal);
+            const url = this.resolveApiUrl(done.originalUrl);
+
+            report(100);
+
+            return {
+                id: done.id,
+                // Empty when the server gave no readable URL: the sender keeps the local preview.
+                url: url ?? '',
+                name: file.name,
+                size: done.byteSize ?? file.size,
+                mimeType: done.mime ?? file.type,
+                ...(done.width ? { width: done.width } : {}),
+                ...(done.height ? { height: done.height } : {}),
+                isProtected: true,
+            };
+        }
+        catch (error) {
+            // A cancelled or failed intent is never sent, and it holds one of the account's upload slots.
+            void this.discardAttachment(conversationId, intent.id);
+            throw isChatCancelled(error) ? new ChatCancelledError() : error;
+        }
+    }
+
+    /**
+     * Gives up an image that won't be sent. Best effort: errors are swallowed, never shown. Safe to
+     * repeat; an image already sent is refused by the backend and stays as it is.
+     */
+    async discardAttachment(_conversationId: string, attachmentId: string): Promise<void> {
+        try {
+            await this.request(DISCARD_IMAGE, {
+                input: { audience: this.audience, attachmentId },
+            }, { idempotent: true });
+        }
+        catch {
+            // The backend's cleanup removes an abandoned draft on its own.
+        }
+    }
+
+    private async uploadIntent(attachmentId: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal) {
+        const uploadUrl = `${this.options.apiOrigin}/rest/chat-v2/images/${encodeURIComponent(attachmentId)}?audience=${this.audience}`;
+        const throwIfAborted = () => {
+            if (signal?.aborted) {
+                throw new ChatCancelledError();
+            }
+        };
+
+        throwIfAborted();
         onProgress(5);
         for (let attempt = 1; ; attempt += 1) {
-            const response = await this.uploadBytes(uploadUrl, file, fraction => onProgress(5 + Math.round(fraction * 85)));
+            const response = await untilAborted(
+                this.uploadBytes(uploadUrl, file, fraction => onProgress(5 + Math.round(fraction * 85)), signal),
+                signal,
+            );
 
+            throwIfAborted();
             if (response.status === 204) {
                 break;
             }
@@ -639,27 +781,17 @@ export class ChatV2Transport implements ChatTransport {
             if (response.status !== 503 || attempt >= UPLOAD_ATTEMPTS) {
                 throw uploadStatusError(response);
             }
-            await this.sleep(response.retryAfter ? response.retryAfter * 1000 : jitteredWait(attempt));
+            await untilAborted(this.sleep(uploadRetryWait(attempt, response.retryAfter)), signal);
         }
 
         const done = this.unwrap((await this.request(COMPLETE_IMAGE_UPLOAD, {
-            input: { audience: this.audience, attachmentId: intent.id },
+            input: { audience: this.audience, attachmentId },
         }, { write: true })).completeChatV2ImageUpload);
-        const url = this.resolveApiUrl(done.originalUrl);
 
-        onProgress(100);
+        // Completed, but the user no longer wants it: the caller discards it.
+        throwIfAborted();
 
-        return {
-            id: done.id,
-            // Empty when the server gave no readable URL: the sender keeps the local preview.
-            url: url ?? '',
-            name: file.name,
-            size: done.byteSize ?? file.size,
-            mimeType: done.mime ?? file.type,
-            ...(done.width ? { width: done.width } : {}),
-            ...(done.height ? { height: done.height } : {}),
-            isProtected: true,
-        };
+        return done;
     }
 
     async loadAttachment(url: string): Promise<Blob> {
@@ -1042,6 +1174,7 @@ export class ChatV2Transport implements ChatTransport {
                     images: result.uploadAvailable && mimeTypes.length > 0,
                     imageMimeTypes: mimeTypes,
                     maxAttachmentBytes: result.maxBytes,
+                    ...(result.maxAttachments > 0 ? { maxAttachmentsPerMessage: result.maxAttachments } : {}),
                 };
             }
         }

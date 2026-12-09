@@ -135,7 +135,8 @@ export function formatDuration(totalSeconds: number): string {
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export type ChatAttachmentError = 'attachmentEmpty' | 'attachmentTooLarge' | 'attachmentBlocked' | 'attachmentUnsupported';
+/** Why a file was refused. `attachmentLimit`: the message already has as many photos as it may carry. */
+export type ChatAttachmentError = 'attachmentEmpty' | 'attachmentTooLarge' | 'attachmentBlocked' | 'attachmentUnsupported' | 'attachmentLimit';
 
 type AttachmentLimits = Pick<ChatCapabilities, 'files' | 'images' | 'imageMimeTypes' | 'maxAttachmentBytes'>;
 

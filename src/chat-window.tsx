@@ -14,7 +14,7 @@ import { useChat } from './chat-provider.tsx';
 import { ChatSearch } from './chat-search.tsx';
 import { useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
-import { formatFileSize } from './chat.util.ts';
+import { formatFileSize, isInlineImage } from './chat.util.ts';
 import { useChatThread } from './use-chat-thread.ts';
 
 const HEADER_BUTTON = 'text-(--cnl-chat-header-text)/80! hover:text-(--cnl-chat-header-text)! shrink-0';
@@ -76,7 +76,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance } = useChat();
     const { text } = useChatText();
     const thread = useChatThread(conversation);
-    const { markRead, sendText, sendFile, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
+    const { markRead, sendMessage, sendFile, addImages, cancelImage, retryImage, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
     const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
     const [editing, setEditing] = useState<ChatMessage | null>(null);
     const [deleting, setDeleting] = useState<ChatMessage | null>(null);
@@ -116,18 +116,24 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const showError = useCallback(() => notify.error(text('genericError')), [notify, text]);
 
     const handleFiles = useCallback((files: File[]) => {
-        files.forEach((file, index) => {
+        const limitValues = { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 0 };
+        // Photos wait in the composer and go out with the next message (which carries the quote).
+        const photos = capabilities.images ? files.filter(file => isInlineImage(file.type)) : [];
+        const others = files.filter(file => !photos.includes(file));
+
+        addImages(photos).forEach(({ file, error }) => notify.error(`${file.name}: ${text(error, limitValues)}`));
+        others.forEach((file, index) => {
             // Only the first file in a batch carries the quote.
             const error = sendFile(file, index === 0 ? (replyTo ?? undefined) : undefined);
 
             if (error) {
-                notify.error(`${file.name}: ${text(error, { limit: formatFileSize(capabilities.maxAttachmentBytes) })}`);
+                notify.error(`${file.name}: ${text(error, limitValues)}`);
             }
         });
-        if (files.length > 0) {
+        if (others.length > 0) {
             setReplyTo(null);
         }
-    }, [capabilities.maxAttachmentBytes, notify, replyTo, sendFile, text]);
+    }, [addImages, capabilities.images, capabilities.maxAttachmentBytes, capabilities.maxAttachmentsPerMessage, notify, replyTo, sendFile, text]);
 
     const handleJump = useCallback(async (messageId: string) => {
         if (await ensureLoaded(messageId).catch(() => false)) {
@@ -297,8 +303,9 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                 isDisabled={thread.status !== 'ready'}
                 {...(autoFocus ? { autoFocus } : {})}
                 onSendText={(value) => {
-                    sendText(value, replyTo ?? undefined);
-                    setReplyTo(null);
+                    if (sendMessage(value, replyTo ?? undefined)) {
+                        setReplyTo(null);
+                    }
                 }}
                 onSaveEdit={(value) => {
                     if (editing && value !== editing.text) {
@@ -318,6 +325,9 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                 onShareLocation={() => setIsSharingLocation(true)}
                 onVoiceError={error => notify.error(text(error))}
                 onTyping={setTyping}
+                images={thread.images}
+                onCancelImage={cancelImage}
+                onRetryImage={retryImage}
             />
 
             {isDraggingFile && (

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MockChatTransport } from './chat-mock.transport.ts';
+import type { ChatAttachment } from './chat.type.ts';
 
 import { ChatBox } from './chat-box.tsx';
 import { createMockChatTransport } from './chat-mock.transport.ts';
@@ -288,6 +289,54 @@ describe('ChatBox with a Phase 1 backend', () => {
         fireEvent.keyDown(input, { key: 'Enter' });
 
         expect(await screen.findByText('Not sent: Order chat starts after payment.')).toBeTruthy();
+    });
+
+    it('keeps Send off until the photo is uploaded, and cancel takes it out', async () => {
+        const uploads: Array<{ signal?: AbortSignal | undefined; resolve: (attachment: ChatAttachment) => void }> = [];
+
+        URL.createObjectURL = vi.fn(() => 'blob:local');
+        URL.revokeObjectURL = vi.fn();
+        vi.spyOn(transport, 'uploadAttachment').mockImplementation((_id, _file, _progress, signal) => new Promise((resolve) => {
+            uploads.push({ signal, resolve });
+        }));
+        await renderPhaseOne();
+
+        const send = () => screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement;
+
+        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File(['x'], 'a.jpg', { type: 'image/jpeg' })] } });
+        expect(await screen.findByRole('status', { name: 'Uploading a.jpg' })).toBeTruthy();
+        fireEvent.change(screen.getByRole('textbox', { name: 'Type a message…' }), { target: { value: 'look' } });
+        expect(send().disabled).toBe(true);
+
+        await waitFor(() => expect(uploads).toHaveLength(1));
+        act(() => uploads[0]!.resolve({ id: 'att-1', url: 'https://cdn.test/a.jpg', name: 'a.jpg', size: 1, mimeType: 'image/jpeg' }));
+        await waitFor(() => expect(send().disabled).toBe(false));
+
+        // A second photo: Send is off again while it uploads, and cancelling it aborts the upload.
+        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File(['y'], 'b.jpg', { type: 'image/jpeg' })] } });
+        await waitFor(() => expect(uploads).toHaveLength(2));
+        expect(send().disabled).toBe(true);
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel upload' }));
+        expect(uploads[1]!.signal?.aborted).toBe(true);
+        expect(screen.getAllByTestId('chat-image-draft')).toHaveLength(1);
+        expect(send().disabled).toBe(false);
+    });
+
+    it('shows a failed photo with a retry button', async () => {
+        URL.createObjectURL = vi.fn(() => 'blob:local');
+        URL.revokeObjectURL = vi.fn();
+        vi.spyOn(transport, 'uploadAttachment')
+            .mockRejectedValueOnce(new ChatTransportError('temporary'))
+            .mockResolvedValueOnce({ id: 'att-1', url: 'https://cdn.test/a.jpg', name: 'a.jpg', size: 1, mimeType: 'image/jpeg' });
+        await renderPhaseOne();
+
+        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File(['x'], 'a.jpg', { type: 'image/jpeg' })] } });
+
+        const retry = await screen.findByRole('button', { name: 'Retry upload: Couldn\'t reach chat. Retry in a moment.' });
+
+        expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(true);
+        fireEvent.click(retry);
+        await waitFor(() => expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(false));
     });
 
     it('shows chat as unavailable when the backend has it off', async () => {

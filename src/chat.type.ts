@@ -48,6 +48,8 @@ export interface ChatCapabilities {
     /** `undefined` accepts any inline image type. */
     imageMimeTypes?: string[];
     maxAttachmentBytes: number;
+    /** Images one message may carry. `undefined`: no limit. */
+    maxAttachmentsPerMessage?: number;
 }
 
 export interface ChatUser {
@@ -168,6 +170,8 @@ export interface ChatMessageDraft {
     kind: Exclude<ChatMessageKind, 'system'>;
     text: string;
     attachment?: ChatAttachment;
+    /** Several uploaded images in one message (with or without text). Takes precedence over `attachment`. */
+    attachments?: ChatAttachment[];
     location?: ChatLocation;
     replyToId?: string;
 }
@@ -209,7 +213,16 @@ export interface ChatTransport {
     setTyping: (conversationId: string, isTyping: boolean) => void;
     /** Newest first. */
     searchMessages: (conversationId: string, query: string) => Promise<ChatMessage[]>;
-    uploadAttachment: (conversationId: string, file: File, onProgress: (percent: number) => void) => Promise<ChatAttachment>;
+    /**
+     * Uploads one file. Aborting `signal` cancels it: the promise rejects with an error that
+     * `isChatCancelled` recognises (`ChatCancelledError`), and nothing is shown as failed.
+     */
+    uploadAttachment: (conversationId: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal) => Promise<ChatAttachment>;
+    /**
+     * Optional: give up an uploaded attachment that won't be sent (the user removed it). Best
+     * effort: never rejects.
+     */
+    discardAttachment?: (conversationId: string, attachmentId: string) => Promise<void>;
     /** Optional: keep live updates flowing for a conversation while it is on screen. Returns the release. */
     watch?: (conversationId: string) => () => void;
     /** Optional: read a protected attachment with the login cookie. */

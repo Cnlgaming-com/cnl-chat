@@ -14,7 +14,7 @@ import { getMessagePreview, useChatText } from './chat-text.ts';
 import { initials, personColor } from './chat-theme.ts';
 import { isMyReaction, isReadByPeer, reactionCount } from './chat.util.ts';
 
-const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
+export const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
     attachmentExpired: 'failureAttachmentExpired',
     chatUnavailable: 'failureChatUnavailable',
     invalidInput: 'failureInvalidInput',

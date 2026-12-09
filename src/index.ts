@@ -17,7 +17,7 @@ export type { ChatNotify, ChatProviderProps } from './chat-provider.tsx';
 export { CHAT_COPY, getMessagePreview, useChatText } from './chat-text.ts';
 export type { ChatCopyKey, ChatText, ChatTextValues, ChatTranslate } from './chat-text.ts';
 export type { ChatAppearance } from './chat-theme.ts';
-export { ChatTransportError, getFailureReason } from './chat-transport.error.ts';
+export { ChatCancelledError, ChatTransportError, getFailureReason, isChatCancelled } from './chat-transport.error.ts';
 export { CHAT_V2_AUDIENCE, CHAT_V2_OPERATIONS } from './chat-v2.operations.ts';
 export type { ChatV2Audience } from './chat-v2.operations.ts';
 export { CHAT_V2_CAPABILITIES, ChatV2Transport, createChatV2Transport, toChatV2Error } from './chat-v2.transport.ts';
