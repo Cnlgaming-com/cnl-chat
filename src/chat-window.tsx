@@ -116,7 +116,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const showError = useCallback(() => notify.error(text('genericError')), [notify, text]);
 
     const handleFiles = useCallback((files: File[]) => {
-        const limitValues = { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 0 };
+        const limitValues = { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 1 };
         // Photos wait in the composer and go out with the next message (which carries the quote).
         const photos = capabilities.images ? files.filter(file => isInlineImage(file.type)) : [];
         const others = files.filter(file => !photos.includes(file));

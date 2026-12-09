@@ -58,7 +58,7 @@ function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; on
                 const isBusy = image.status === 'preparing' || image.status === 'uploading';
                 const isFailed = image.status === 'failed';
                 const failure = image.error
-                    ? text(image.error, { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 0 })
+                    ? text(image.error, { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 1 })
                     : image.failureReason ? text(FAILURE_COPY[image.failureReason]) : text('imageFailed');
                 const closeLabel = text(isBusy ? 'imageCancel' : 'imageRemove');
 
