@@ -289,7 +289,14 @@ export function useChatThread(conversation: ChatConversation) {
                 uploaded ??= await Promise.all(images.map(image => transport.uploadAttachment(conversationId, image.file, () => undefined)));
 
                 try {
-                    return await transport.sendMessage({ ...baseDraft(clientId, replyTo), kind: 'image', text, attachments: uploaded });
+                    return await transport.sendMessage({
+                        ...baseDraft(clientId, replyTo),
+                        kind: 'image',
+                        text,
+                        attachments: uploaded,
+                        // One photo is also `attachment`, as before 0.5.0, for transports that read only that.
+                        ...(uploaded.length === 1 ? { attachment: uploaded[0]! } : {}),
+                    });
                 }
                 catch (error) {
                     if (getFailureReason(error) === 'attachmentExpired') {

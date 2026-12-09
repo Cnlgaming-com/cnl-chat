@@ -82,15 +82,17 @@ export function outputTypes(hasAlpha: boolean, allowedTypes?: string[]): ImageOu
 }
 
 /**
- * Which file to upload. The re-encoded one when it's smaller, or when the original is too large to
- * send anyway; otherwise the original (re-encoding only cost quality).
+ * Which file to upload. The re-encoded one when the image had to be resized (the original is over
+ * the server's edge or pixel limit, so it would be refused however small), when it's smaller, or
+ * when the original is too large to send anyway; otherwise the original (re-encoding only cost
+ * quality).
  */
-export function pickUploadFile<T extends Pick<Blob, 'size'>>(original: T, encoded: T | undefined, maxBytes: number): T {
+export function pickUploadFile<T extends Pick<Blob, 'size'>>(original: T, encoded: T | undefined, maxBytes: number, resized = false): T {
     if (!encoded) {
         return original;
     }
 
-    return encoded.size < original.size || original.size > maxBytes ? encoded : original;
+    return resized || encoded.size < original.size || original.size > maxBytes ? encoded : original;
 }
 
 function renamed(name: string, type: ImageOutputType): string {
@@ -105,6 +107,15 @@ type Canvas2D = OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
 interface DrawTarget {
     context: Canvas2D;
     encode: (type: ImageOutputType, quality: number) => Promise<Blob | null>;
+    /** Frees the pixels at once (a 2560 px canvas holds about 26 MB) instead of at garbage collection. */
+    release: () => void;
+}
+
+function releaser(canvas: { width: number; height: number }): () => void {
+    return () => {
+        canvas.width = 0;
+        canvas.height = 0;
+    };
 }
 
 function createDrawTarget(width: number, height: number): DrawTarget | undefined {
@@ -112,7 +123,13 @@ function createDrawTarget(width: number, height: number): DrawTarget | undefined
         const canvas = new OffscreenCanvas(width, height);
         const context = canvas.getContext('2d');
 
-        return context ? { context, encode: (type, quality) => canvas.convertToBlob({ type, quality }) } : undefined;
+        if (!context) {
+            releaser(canvas)();
+
+            return undefined;
+        }
+
+        return { context, encode: (type, quality) => canvas.convertToBlob({ type, quality }), release: releaser(canvas) };
     }
     if (typeof document !== 'undefined') {
         const canvas = document.createElement('canvas');
@@ -122,9 +139,13 @@ function createDrawTarget(width: number, height: number): DrawTarget | undefined
 
         const context = canvas.getContext('2d');
 
-        return context && typeof canvas.toBlob === 'function'
-            ? { context, encode: (type, quality) => new Promise(resolve => canvas.toBlob(resolve, type, quality)) }
-            : undefined;
+        if (!context || typeof canvas.toBlob !== 'function') {
+            releaser(canvas)();
+
+            return undefined;
+        }
+
+        return { context, encode: (type, quality) => new Promise(resolve => canvas.toBlob(resolve, type, quality)), release: releaser(canvas) };
     }
 
     return undefined;
@@ -169,6 +190,7 @@ async function readHead(file: Blob): Promise<Uint8Array> {
 export async function shrinkImage(file: File, options: ShrinkImageOptions): Promise<File> {
     const { maxBytes, allowedTypes, maxEdge = IMAGE_MAX_EDGE, quality = IMAGE_QUALITY } = options;
     let bitmap: ImageBitmap | undefined;
+    let target: DrawTarget | undefined;
 
     if (!canReencode(file.type) || typeof createImageBitmap !== 'function') {
         return file;
@@ -183,7 +205,7 @@ export async function shrinkImage(file: File, options: ShrinkImageOptions): Prom
         bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
 
         const size = scaledSize(bitmap.width, bitmap.height, maxEdge);
-        const target = createDrawTarget(size.width, size.height);
+        target = createDrawTarget(size.width, size.height);
 
         if (!target) {
             return file;
@@ -204,12 +226,13 @@ export async function shrinkImage(file: File, options: ShrinkImageOptions): Prom
             }
         }
 
-        return pickUploadFile(file, encoded, maxBytes);
+        return pickUploadFile(file, encoded, maxBytes, size.resized);
     }
     catch {
         return file;
     }
     finally {
         bitmap?.close();
+        target?.release();
     }
 }

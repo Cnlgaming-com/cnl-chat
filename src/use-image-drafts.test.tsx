@@ -9,6 +9,7 @@ import type { ChatAttachment, ChatConversation } from './chat.type.ts';
 import { createMockChatTransport, MOCK_CHAT_CAPABILITIES } from './chat-mock.transport.ts';
 import { ChatProvider } from './chat-provider.tsx';
 import { ChatCancelledError, ChatTransportError } from './chat-transport.error.ts';
+import { CHAT_V2_CAPABILITIES } from './chat-v2.transport.ts';
 import { useChatThread } from './use-chat-thread.ts';
 import { canSendMessage } from './use-image-drafts.ts';
 
@@ -216,6 +217,54 @@ describe('photos in the composer', () => {
         expect(MOCK_CHAT_CAPABILITIES.maxAttachmentsPerMessage).toBe(3);
         expect(result.current.images).toHaveLength(3);
         expect(refused.map(item => [item.file.name, item.error])).toEqual([['d.jpg', 'attachmentLimit']]);
+    });
+
+    it('takes one photo per message from a transport that sets no per-message limit', async () => {
+        const { maxAttachmentsPerMessage: _unset, ...custom } = MOCK_CHAT_CAPABILITIES;
+
+        transport.capabilities = custom;
+
+        const { result } = await renderThread();
+        let refused: Array<{ file: File; error: string }> = [];
+
+        act(() => {
+            refused = result.current.addImages([photo('a.jpg'), photo('b.jpg')]);
+        });
+
+        expect(result.current.images).toHaveLength(1);
+        expect(refused.map(item => [item.file.name, item.error])).toEqual([['b.jpg', 'attachmentLimit']]);
+    });
+
+    it('also sets `attachment` when a message has one photo, for transports that read only that', async () => {
+        const send = vi.spyOn(transport, 'sendMessage');
+        const { result } = await renderThread();
+
+        act(() => void result.current.addImages([photo()]));
+        await waitFor(() => expect(pending).toHaveLength(1));
+        act(() => pending[0]!.resolve(uploaded('att-1')));
+        await waitFor(() => expect(result.current.images[0]?.status).toBe('uploaded'));
+        act(() => void result.current.sendMessage(''));
+
+        await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+        expect(send.mock.calls[0]?.[0]).toMatchObject({ kind: 'image', attachment: { id: 'att-1' }, attachments: [{ id: 'att-1' }] });
+    });
+
+    it('refuses at pick time a type the server doesn\'t take, as before', async () => {
+        transport.capabilities = CHAT_V2_CAPABILITIES;
+
+        const { result } = await renderThread();
+        let refused: Array<{ file: File; error: string }> = [];
+
+        act(() => {
+            refused = result.current.addImages([
+                new File(['GIF89a'], 'a.gif', { type: 'image/gif' }),
+                new File(['heic'], 'b.heic', { type: 'image/heic' }),
+                photo('c.jpg'),
+            ]);
+        });
+
+        expect(refused.map(item => [item.file.name, item.error])).toEqual([['a.gif', 'attachmentUnsupported'], ['b.heic', 'attachmentUnsupported']]);
+        expect(result.current.images.map(image => image.name)).toEqual(['c.jpg']);
     });
 
     it('marks a photo still too large after shrinking as refused, with no retry', async () => {

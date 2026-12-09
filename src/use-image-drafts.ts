@@ -160,14 +160,16 @@ export function useImageDrafts(transport: ChatTransport, conversationId: string,
 
     /** Stages photos and starts their uploads. Returns the files refused at once, with why. */
     const addImages = useCallback((files: File[]): Array<{ file: File; error: ChatAttachmentError }> => {
-        const { maxAttachmentsPerMessage = Infinity } = limitsRef.current;
+        // A transport that doesn't say how many photos a message may carry gets one: it may read only `attachment`.
+        const { maxAttachmentsPerMessage = 1 } = limitsRef.current;
         const refused: Array<{ file: File; error: ChatAttachmentError }> = [];
         const added: ChatImageDraft[] = [];
 
         for (const file of files) {
-            // Type and size are checked once the photo is shrunk: it may come out as JPEG, and smaller.
-            const { files, images: imagesOn } = limitsRef.current;
-            const error = validateAttachment(file, { files, images: imagesOn, maxAttachmentBytes: Infinity });
+            // The type is checked now, as before: whether the browser can turn a type the server doesn't
+            // take (HEIC, AVIF) into JPEG is only known after decoding, too late to refuse it at pick
+            // time. The size is checked once the photo is shrunk, which usually makes it fit.
+            const error = validateAttachment(file, { ...limitsRef.current, maxAttachmentBytes: Infinity });
 
             if (error) {
                 refused.push({ file, error });

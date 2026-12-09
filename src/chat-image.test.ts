@@ -31,14 +31,16 @@ interface FakeCanvasOptions {
 
 /** Stubs `createImageBitmap` and `OffscreenCanvas` the way a browser that supports them behaves. */
 function fakeBrowser(width: number, height: number, { alpha = false, writes = type => type, encodedBytes = 10 }: FakeCanvasOptions = {}) {
-    const canvases: Array<{ width: number; height: number; requests: Array<{ type?: string; quality?: number }> }> = [];
+    const canvases: Array<{ width: number; height: number; created: { width: number; height: number }; requests: Array<{ type?: string; quality?: number }> }> = [];
     const close = vi.fn();
     const decode = vi.fn(async () => ({ width, height, close }));
 
     class FakeOffscreenCanvas {
         requests: Array<{ type?: string; quality?: number }> = [];
+        created: { width: number; height: number };
 
         constructor(public width: number, public height: number) {
+            this.created = { width, height };
             canvases.push(this);
         }
 
@@ -114,6 +116,12 @@ describe('image shrink decisions', () => {
         expect(pickUploadFile(original, { size: 4 * MB }, 5 * MB)).toBe(original);
         expect(pickUploadFile({ size: 8 * MB }, { size: 9 * MB }, 5 * MB)).toEqual({ size: 9 * MB });
     });
+
+    it('always takes the re-encoded file when the image had to be resized', () => {
+        // The original is over the server's edge or pixel limit, so it would be refused however small.
+        expect(pickUploadFile({ size: MB }, { size: 2 * MB }, 5 * MB, true)).toEqual({ size: 2 * MB });
+        expect(pickUploadFile({ size: MB }, { size: 2 * MB }, 5 * MB, false)).toEqual({ size: MB });
+    });
 });
 
 describe('shrinkImage', () => {
@@ -147,7 +155,7 @@ describe('shrinkImage', () => {
         const result = await shrinkImage(photo, { maxBytes: 5 * MB, allowedTypes: ['image/jpeg', 'image/png', 'image/webp'] });
 
         expect(browser.decode).toHaveBeenCalledWith(photo, { imageOrientation: 'from-image' });
-        expect(browser.canvases[0]).toMatchObject({ width: 2560, height: 1920 });
+        expect(browser.canvases[0]?.created).toEqual({ width: 2560, height: 1920 });
         expect(browser.canvases[0]?.requests).toEqual([{ type: 'image/jpeg', quality: IMAGE_QUALITY }]);
         expect(result).not.toBe(photo);
         expect(result.type).toBe('image/jpeg');
@@ -194,6 +202,51 @@ describe('shrinkImage', () => {
         const original = file('x'.repeat(5000), 'small.jpg', 'image/jpeg');
 
         expect(await shrinkImage(original, { maxBytes: 5 * MB })).toBe(original);
+    });
+
+    it('sends the resized copy even when it is larger than the original', async () => {
+        fakeBrowser(6000, 4000, { encodedBytes: 9000 });
+
+        const original = file('x'.repeat(5000), 'huge.jpg', 'image/jpeg');
+        const result = await shrinkImage(original, { maxBytes: 5 * MB });
+
+        expect(result).not.toBe(original);
+        expect(result.size).toBe(9000);
+    });
+
+    it('frees the OffscreenCanvas memory once done', async () => {
+        const browser = fakeBrowser(4000, 3000);
+
+        await shrinkImage(file('x'.repeat(5000), 'a.jpg', 'image/jpeg'), { maxBytes: 5 * MB });
+
+        expect(browser.canvases[0]).toMatchObject({ width: 0, height: 0 });
+    });
+
+    it('frees the <canvas> memory once done, also when encoding fails', async () => {
+        const drawn: HTMLCanvasElement[] = [];
+
+        fakeBrowser(4000, 3000);
+        vi.stubGlobal('OffscreenCanvas', undefined);
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+            drawn.push(this);
+
+            return {
+                drawImage: vi.fn(),
+                getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4).fill(255) }),
+            } as unknown as CanvasRenderingContext2D;
+        } as unknown as HTMLCanvasElement['getContext']);
+        const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob')
+            .mockImplementationOnce((callback, type) => callback(new Blob([new Uint8Array(10)], { type: type ?? 'image/png' })))
+            .mockImplementationOnce(() => {
+                throw new Error('encoder crashed');
+            });
+
+        await shrinkImage(file('x'.repeat(5000), 'a.jpg', 'image/jpeg'), { maxBytes: 5 * MB });
+        await shrinkImage(file('x'.repeat(5000), 'b.jpg', 'image/jpeg'), { maxBytes: 5 * MB });
+
+        expect(toBlob).toHaveBeenCalledTimes(2);
+        expect(drawn).toHaveLength(2);
+        drawn.forEach(canvas => expect([canvas.width, canvas.height]).toEqual([0, 0]));
     });
 
     it('never touches GIF or animated WebP', async () => {
