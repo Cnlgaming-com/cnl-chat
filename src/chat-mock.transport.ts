@@ -12,6 +12,8 @@ import type {
     ChatUser,
 } from './chat.type.ts';
 
+import { ChatCancelledError } from './chat-transport.error.ts';
+
 /** The mock supports every feature, so the preview shows the full UI. */
 export const MOCK_CHAT_CAPABILITIES: ChatCapabilities = {
     reply: true,
@@ -26,6 +28,7 @@ export const MOCK_CHAT_CAPABILITIES: ChatCapabilities = {
     files: true,
     images: true,
     maxAttachmentBytes: 25 * 1024 * 1024,
+    maxAttachmentsPerMessage: 3,
 };
 
 const SUPPORT: ChatUser = { id: 'mock-support', name: 'Cnlgaming Support' };
@@ -282,10 +285,12 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
             const thread = threadOf(draft.conversationId);
             const replied = draft.replyToId ? messageOf(thread, draft.replyToId) : undefined;
+            const attachment = draft.attachment ?? draft.attachments?.[0];
             const message = buildMessage(draft.conversationId, me, draft.text, new Date().toISOString(), {
                 clientId: draft.clientId,
                 kind: draft.kind,
-                ...(draft.attachment ? { attachment: draft.attachment } : {}),
+                ...(draft.attachments ? { attachments: draft.attachments } : {}),
+                ...(attachment ? { attachment } : {}),
                 ...(draft.location ? { location: draft.location } : {}),
                 ...(replied
                     ? { replyTo: { messageId: replied.id, senderName: replied.senderName, kind: replied.kind, text: replied.text } }
@@ -343,10 +348,15 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
             return threadOf(conversationId).messages.filter(message => !message.deletedAt && message.text.toLowerCase().includes(needle)).reverse();
         }),
-        uploadAttachment: (_conversationId, file, onProgress) => new Promise<ChatAttachment>((resolve, reject) => {
+        uploadAttachment: (_conversationId, file, onProgress, signal) => new Promise<ChatAttachment>((resolve, reject) => {
             let percent = 0;
 
             const tick = () => {
+                if (signal?.aborted) {
+                    reject(new ChatCancelledError());
+
+                    return;
+                }
                 if (failSends) {
                     reject(new Error('Mock upload failure'));
 
@@ -358,6 +368,7 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
                 if (percent >= 100) {
                     resolve({
+                        id: `mock-attachment-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                         url: URL.createObjectURL(file),
                         name: file.name,
                         size: file.size,
@@ -370,8 +381,10 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
                 later(tick, latencyMs);
             };
 
+            signal?.addEventListener('abort', () => reject(new ChatCancelledError()), { once: true });
             later(tick, latencyMs);
         }),
+        discardAttachment: async () => undefined,
         simulateIncoming,
         setFailSends(shouldFail) {
             failSends = shouldFail;

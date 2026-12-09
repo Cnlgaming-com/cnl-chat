@@ -242,6 +242,18 @@ mutation CompleteChatV2ImageUpload($input: Input_ChatV2ImageId!) {
   completeChatV2ImageUpload(input: $input) { success message result { state ${ATTACHMENT_FIELDS} } }
 }`);
 
+/**
+ * Gives up an image that was never sent: any state but `BOUND` (sent), which fails with
+ * `STALE_STATE`. Repeating it is safe; an image already discarded answers `success` again.
+ */
+export const DISCARD_IMAGE = operation<
+    { discardChatV2Image: ChatV2Response<{ id: string; state: string }> },
+    { input: { audience: ChatV2Audience; attachmentId: string } }
+>('DiscardChatV2Image', `
+mutation DiscardChatV2Image($input: Input_ChatV2ImageId!) {
+  discardChatV2Image(input: $input) { success message result { id state } }
+}`);
+
 /** Refetch hints for one open conversation. */
 export const CONVERSATION_UPDATES = operation<
     { chatV2Updates: ChatV2Signal },
@@ -283,6 +295,7 @@ export const CHAT_V2_OPERATIONS = [
     MARK_DONE,
     CREATE_IMAGE_INTENT,
     COMPLETE_IMAGE_UPLOAD,
+    DISCARD_IMAGE,
     CONVERSATION_UPDATES,
     CONVERSATION_UPDATES_1C,
     INBOX_UPDATES,

@@ -2,18 +2,21 @@
 
 import type { GetRef } from 'antd';
 
-import { AudioOutlined, CloseOutlined, DeleteOutlined, EnvironmentOutlined, PaperClipOutlined, SendOutlined, SmileOutlined } from '@ant-design/icons';
-import { Button, Dropdown, Input, Tooltip } from 'antd';
+import { AudioOutlined, CloseOutlined, DeleteOutlined, EnvironmentOutlined, PaperClipOutlined, ReloadOutlined, SendOutlined, SmileOutlined } from '@ant-design/icons';
+import { Button, Dropdown, Input, Progress, Tooltip } from 'antd';
 import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 
 import type { ChatText } from './chat-text.ts';
 import type { ChatMessage } from './chat.type.ts';
+import type { ChatImageDraft } from './use-image-drafts.ts';
 import type { VoiceRecorderError, VoiceRecording } from './use-voice-recorder.ts';
 
 import { ChatEmojiPicker } from './chat-emoji-picker.tsx';
+import { FAILURE_COPY } from './chat-message-bubble.tsx';
 import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
-import { CHAT_MAX_TEXT_LENGTH, formatDuration } from './chat.util.ts';
+import { CHAT_MAX_TEXT_LENGTH, formatDuration, formatFileSize } from './chat.util.ts';
+import { canSendMessage } from './use-image-drafts.ts';
 import { useVoiceRecorder } from './use-voice-recorder.ts';
 
 type TextAreaRef = GetRef<typeof Input.TextArea>;
@@ -39,6 +42,69 @@ interface ChatComposerProps {
     onShareLocation: () => void;
     onVoiceError: (error: VoiceRecorderError) => void;
     onTyping: (isTyping: boolean) => void;
+    /** Photos staged for the next message. Send stays off until every one is uploaded. */
+    images?: ChatImageDraft[];
+    onCancelImage?: (key: string) => void;
+    onRetryImage?: (key: string) => void;
+}
+
+function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; onCancel: (key: string) => void; onRetry: (key: string) => void }) {
+    const { text } = useChatText();
+    const { capabilities } = useChat();
+
+    return (
+        <ul aria-label={text('previewImage')} className="m-0 flex list-none gap-2 overflow-x-auto border-0 border-t border-solid border-(--cnl-chat-border) px-3 pt-2 pb-0">
+            {images.map((image) => {
+                const isBusy = image.status === 'preparing' || image.status === 'uploading';
+                const isFailed = image.status === 'failed';
+                const failure = image.error
+                    ? text(image.error, { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 1 })
+                    : image.failureReason ? text(FAILURE_COPY[image.failureReason]) : text('imageFailed');
+                const closeLabel = text(isBusy ? 'imageCancel' : 'imageRemove');
+
+                return (
+                    <li key={image.key} data-testid="chat-image-draft" data-status={image.status} className="relative size-16 shrink-0">
+                        <img
+                            src={image.previewUrl}
+                            alt={image.name}
+                            className={`size-16 rounded-lg object-cover ${isBusy ? 'opacity-60' : ''} ${isFailed ? 'opacity-40 outline-2 outline-red outline-solid' : ''}`}
+                        />
+                        {isBusy && (
+                            <span role="status" aria-label={text('imageUploading', { name: image.name })} className="absolute inset-x-1 bottom-1">
+                                <Progress percent={image.progress} size="small" showInfo={false} strokeColor="#7cf3e0" className="m-0! block" />
+                            </span>
+                        )}
+                        {isFailed && (
+                            <Tooltip title={failure}>
+                                {image.error
+                                    ? <span role="alert" aria-label={failure} className="absolute inset-0 flex items-center justify-center text-xs font-semibold text-red">!</span>
+                                    : (
+                                            <Button
+                                                type="text"
+                                                size="small"
+                                                aria-label={`${text('imageRetry')}: ${failure}`}
+                                                icon={<ReloadOutlined />}
+                                                onClick={() => onRetry(image.key)}
+                                                className="absolute! inset-0 m-auto! text-white!"
+                                            />
+                                        )}
+                            </Tooltip>
+                        )}
+                        <Button
+                            type="text"
+                            size="small"
+                            shape="circle"
+                            aria-label={closeLabel}
+                            title={closeLabel}
+                            icon={<CloseOutlined />}
+                            onClick={() => onCancel(image.key)}
+                            className="absolute! -top-1.5 -right-1.5 size-5! min-w-0! bg-black/70! text-[10px]! text-white!"
+                        />
+                    </li>
+                );
+            })}
+        </ul>
+    );
 }
 
 function ContextBanner({ title, body, closeLabel, onClose }: { title: string; body: string; closeLabel: string; onClose: () => void }) {
@@ -78,6 +144,9 @@ export function ChatComposer({
     onShareLocation,
     onVoiceError,
     onTyping,
+    images = [],
+    onCancelImage = () => undefined,
+    onRetryImage = () => undefined,
 }: ChatComposerProps) {
     const chatText = useChatText();
     const { text } = chatText;
@@ -107,7 +176,8 @@ export function ChatComposer({
             fileInputRef.current?.click();
         }
     };
-    const canSubmit = value.trim().length > 0 && !isDisabled;
+    // An edit is text only; a new message also needs every photo uploaded.
+    const canSubmit = !isDisabled && (editing ? value.trim().length > 0 : canSendMessage(value, images));
 
     useEffect(() => {
         onTypingRef.current = onTyping;
@@ -182,7 +252,7 @@ export function ChatComposer({
     const submit = () => {
         const trimmed = value.trim();
 
-        if (!trimmed || isDisabled) {
+        if (!canSubmit) {
             return;
         }
 
@@ -308,7 +378,7 @@ export function ChatComposer({
                 : 'min-w-0 flex-1 rounded-2xl! border-transparent! bg-(--cnl-chat-input-bg)! px-3! py-1.5! text-base! text-(--cnl-chat-input-text)! placeholder:text-(--cnl-chat-muted)! sm:text-sm!'}
         />
     );
-    const sendOrRecord = value.trim() || editing || !capabilities.voice
+    const sendOrRecord = value.trim() || editing || images.length > 0 || !capabilities.voice
         ? (
                 <Tooltip title={text(editing ? 'save' : 'send')}>
                     <Button
@@ -332,6 +402,7 @@ export function ChatComposer({
         return (
             <div className="shrink-0">
                 {banner && <ContextBanner {...banner} closeLabel={text('cancel')} onClose={onCancelContext} />}
+                {!editing && images.length > 0 && <ImageTray images={images} onCancel={onCancelImage} onRetry={onRetryImage} />}
                 <div className="flex items-end gap-2 bg-(--cnl-chat-composer-bg) px-4 py-3">
                     <div className="flex min-w-0 flex-1 items-end rounded-lg bg-(--cnl-chat-input-bg) py-1 pr-1 pl-3">
                         {textArea}
@@ -348,6 +419,7 @@ export function ChatComposer({
     return (
         <div className="shrink-0">
             {banner && <ContextBanner {...banner} closeLabel={text('cancel')} onClose={onCancelContext} />}
+            {!editing && images.length > 0 && <ImageTray images={images} onCancel={onCancelImage} onRetry={onRetryImage} />}
             <div className="flex items-end gap-1 border-0 border-t border-solid border-(--cnl-chat-border) p-2.5">
                 {emojiButton}
                 {attachButtons}
