@@ -53,6 +53,8 @@ interface DraftEntry {
     original: File;
     /** The shrunk file once prepared; a retry uploads it again without shrinking again. */
     prepared?: File;
+    /** The original was sent as it was and the server refused it: it has been re-encoded once. */
+    reencoded?: boolean;
     controller?: AbortController;
 }
 
@@ -159,7 +161,34 @@ export function useImageDrafts(transport: ChatTransport, conversationId: string,
             if (signal.aborted || isChatCancelled(error)) {
                 return;
             }
-            patch(key, { status: 'failed', failureReason: getFailureReason(error) ?? 'temporary' });
+
+            const failureReason = getFailureReason(error) ?? 'temporary';
+
+            // The photo went up untouched and the server refused its bytes (a container defect a
+            // header can't show): re-encode it once and upload that copy instead.
+            if (failureReason === 'invalidInput' && entry.prepared === entry.original && !entry.reencoded) {
+                const { maxAttachmentBytes, imageMimeTypes, maxImageEdge, maxImagePixels } = limitsRef.current;
+                const reencoded = await shrinkImage(entry.original, {
+                    maxBytes: maxAttachmentBytes,
+                    allowedTypes: imageMimeTypes,
+                    serverMaxEdge: maxImageEdge,
+                    serverMaxPixels: maxImagePixels,
+                    reencode: true,
+                });
+
+                entry.reencoded = true;
+                if (signal.aborted) {
+                    return;
+                }
+                if (reencoded !== entry.original && !validateAttachment(reencoded, limitsRef.current)) {
+                    entry.prepared = reencoded;
+                    // A fresh attempt: its own controller, so cancel still reaches it.
+                    await upload(key);
+
+                    return;
+                }
+            }
+            patch(key, { status: 'failed', failureReason });
         }
     }, [conversationId, discard, patch, transport]);
 

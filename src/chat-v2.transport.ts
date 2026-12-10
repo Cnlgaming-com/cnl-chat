@@ -1176,8 +1176,9 @@ export class ChatV2Transport implements ChatTransport {
                     images: result.uploadAvailable && mimeTypes.length > 0,
                     imageMimeTypes: mimeTypes,
                     maxAttachmentBytes: result.maxBytes,
-                    ...(result.maxEdge > 0 ? { maxImageEdge: result.maxEdge } : {}),
-                    ...(result.maxPixels > 0 ? { maxImagePixels: result.maxPixels } : {}),
+                    // 0 or less: the server didn't say; fall back to the Chat v2 limits, not a stale value.
+                    maxImageEdge: result.maxEdge > 0 ? result.maxEdge : CHAT_V2_CAPABILITIES.maxImageEdge!,
+                    maxImagePixels: result.maxPixels > 0 ? result.maxPixels : CHAT_V2_CAPABILITIES.maxImagePixels!,
                     ...(result.maxAttachments > 0 ? { maxAttachmentsPerMessage: result.maxAttachments } : {}),
                 };
             }
