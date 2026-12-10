@@ -194,11 +194,11 @@ mutation SetChatV2Reaction($input: Input_SetChatV2Reaction!) {
 }`);
 
 export const GET_MEDIA_CAPABILITIES = operation<
-    { chatV2MediaCapabilities: ChatV2Response<{ uploadAvailable: boolean; formats: ChatV2ImageFormat[]; maxAttachments: number; maxBytes: number }> },
+    { chatV2MediaCapabilities: ChatV2Response<{ uploadAvailable: boolean; formats: ChatV2ImageFormat[]; maxAttachments: number; maxBytes: number; maxEdge: number; maxPixels: number }> },
     { input: ChatV2ScopeInput }
 >('GetChatV2MediaCapabilities', `
 query GetChatV2MediaCapabilities($input: Input_ChatV2Scope!) {
-  chatV2MediaCapabilities(input: $input) { success message result { uploadAvailable formats maxAttachments maxBytes } }
+  chatV2MediaCapabilities(input: $input) { success message result { uploadAvailable formats maxAttachments maxBytes maxEdge maxPixels } }
 }`);
 
 export const SEND_MESSAGE = operation<

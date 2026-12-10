@@ -73,6 +73,8 @@ class FakeBackend {
             formats: ['JPEG', 'PNG'],
             maxAttachments: 3,
             maxBytes: 4 * 1024 * 1024,
+            maxEdge: 3000,
+            maxPixels: 9_000_000,
         }));
     }
 
@@ -236,6 +238,8 @@ describe('ChatV2Transport', () => {
             expect(transport.capabilities.imageMimeTypes).toEqual(['image/jpeg', 'image/png']);
             expect(transport.capabilities.maxAttachmentBytes).toBe(4 * 1024 * 1024);
             expect(transport.capabilities.maxAttachmentsPerMessage).toBe(3);
+            expect(transport.capabilities.maxImageEdge).toBe(3000);
+            expect(transport.capabilities.maxImagePixels).toBe(9_000_000);
             expect(transport.capabilities.reactions).toBe(false);
         });
 
@@ -245,6 +249,8 @@ describe('ChatV2Transport', () => {
                 formats: ['JPEG'],
                 maxAttachments: 3,
                 maxBytes: 1,
+                maxEdge: 4096,
+                maxPixels: 16_000_000,
             }));
 
             await transport.connect(ME);

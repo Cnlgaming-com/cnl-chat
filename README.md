@@ -131,7 +131,9 @@ reads messages without those fields and keeps both hidden, so the package works 
 - **Photos** wait in the composer and go out with the next message, with its text, up to the
   server's `maxAttachments` (3) per message. Each is shrunk first (longest side 2560 px, JPEG, or
   WebP when it has transparency, at 85%; GIF and animations are sent as they are) and uploads at
-  once. Send stays off until every photo is uploaded. A busy server (503) is asked again after
+  once. A photo that already fits (a JPEG or WebP within the limits and 2560 px, or such a PNG up to
+  1 MB) is sent untouched, and a tall screenshot is only fitted to the server's `maxEdge` and
+  `maxPixels`. Send stays off until every photo is uploaded. A busy server (503) is asked again after
   `Retry-After`, three tries in all with growing gaps; then the photo shows as failed with a retry
   button. Removing a photo aborts its upload and discards it on the server (`discardChatV2Image`).
 

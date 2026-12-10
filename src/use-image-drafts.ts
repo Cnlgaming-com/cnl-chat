@@ -56,7 +56,7 @@ interface DraftEntry {
     controller?: AbortController;
 }
 
-type ImageLimits = Pick<ChatCapabilities, 'files' | 'images' | 'imageMimeTypes' | 'maxAttachmentBytes' | 'maxAttachmentsPerMessage'>;
+type ImageLimits = Pick<ChatCapabilities, 'files' | 'images' | 'imageMimeTypes' | 'maxAttachmentBytes' | 'maxImageEdge' | 'maxImagePixels' | 'maxAttachmentsPerMessage'>;
 
 let nextKey = 0;
 
@@ -117,8 +117,13 @@ export function useImageDrafts(transport: ChatTransport, conversationId: string,
         patch(key, { status: entry.prepared ? 'uploading' : 'preparing', progress: 0 }, ['failureReason', 'error']);
         try {
             if (!entry.prepared) {
-                const { maxAttachmentBytes, imageMimeTypes } = limitsRef.current;
-                const prepared = await shrinkImage(entry.original, { maxBytes: maxAttachmentBytes, allowedTypes: imageMimeTypes });
+                const { maxAttachmentBytes, imageMimeTypes, maxImageEdge, maxImagePixels } = limitsRef.current;
+                const prepared = await shrinkImage(entry.original, {
+                    maxBytes: maxAttachmentBytes,
+                    allowedTypes: imageMimeTypes,
+                    serverMaxEdge: maxImageEdge,
+                    serverMaxPixels: maxImagePixels,
+                });
 
                 if (signal.aborted) {
                     return;

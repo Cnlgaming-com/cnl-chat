@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.1 - 2026-12-10
+
+- A photo that already fits is sent as it is, without decoding or re-encoding it: a JPEG or WebP
+  the server takes, within its byte limit, with its longest side at most 2560 px; or such a PNG up
+  to 1 MB, so screenshot text isn't blurred by JPEG. The size is read from the file's header (PNG,
+  JPEG, WebP), or from the decoded image when the header doesn't say. A larger PNG is still tried
+  as JPEG and the smaller file sent, as before. The server still checks every upload and removes
+  EXIF itself.
+- A tall screenshot or panorama (one side at least twice the other) is no longer cut to 2560 px:
+  it keeps its size when it fits the server's limits, else it is fitted to them (a 1080 x 6000
+  screenshot now goes up at 737 x 4096, not 460 x 2560). No photo goes over the server's pixel
+  limit.
+- `ChatCapabilities` has two optional fields, `maxImageEdge` and `maxImagePixels`. The Chat v2
+  transport fills them from `chatV2MediaCapabilities` (`maxEdge`, `maxPixels`; 4096 and 16 MP by
+  default). A custom transport may leave them unset: the Chat v2 limits are used.
+
 ## 0.5.0 - 2026-12-09
 
 - Photos wait in the composer and are sent with the message's text as one message, up to

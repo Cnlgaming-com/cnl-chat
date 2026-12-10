@@ -130,6 +130,8 @@ export const CHAT_V2_CAPABILITIES: ChatCapabilities = {
     images: true,
     imageMimeTypes: Object.values(MIME_BY_FORMAT),
     maxAttachmentBytes: 5 * 1024 * 1024,
+    maxImageEdge: 4096,
+    maxImagePixels: 16_000_000,
     maxAttachmentsPerMessage: 3,
 };
 
@@ -1174,6 +1176,8 @@ export class ChatV2Transport implements ChatTransport {
                     images: result.uploadAvailable && mimeTypes.length > 0,
                     imageMimeTypes: mimeTypes,
                     maxAttachmentBytes: result.maxBytes,
+                    ...(result.maxEdge > 0 ? { maxImageEdge: result.maxEdge } : {}),
+                    ...(result.maxPixels > 0 ? { maxImagePixels: result.maxPixels } : {}),
                     ...(result.maxAttachments > 0 ? { maxAttachmentsPerMessage: result.maxAttachments } : {}),
                 };
             }
