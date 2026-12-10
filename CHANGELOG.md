@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.1 - 2026-12-10
+
+- A photo that already fits is sent as it is, without decoding or re-encoding it: a JPEG or WebP
+  the server takes, within its byte limit, with its longest side at most 2560 px; or such a PNG up
+  to 1 MB, so screenshot text isn't blurred by JPEG. The type and size are read from the file's own
+  bytes (PNG, JPEG, WebP header), never from its name, and the file is kept only when its bytes are
+  the type it claims and nothing in the header would make the server refuse it: a JPEG frame type
+  other than baseline, extended or progressive, 12-bit samples, a marker the server refuses, an ICC
+  profile over 1 MiB (or a PNG one that might inflate past it), a WebP whose RIFF size runs past the
+  file. Everything else is re-encoded and the re-encoded copy is sent, even when larger. A larger
+  PNG is still tried as JPEG and the smaller file sent, as before. The server still checks every
+  upload and removes EXIF itself.
+- If the server refuses a photo that was sent as it was (`invalidInput`: a defect past the header,
+  such as a bad chunk CRC or a missing end marker), it is re-encoded and uploaded again once.
+- A tall screenshot or panorama (one side at least twice the other) is no longer cut to 2560 px:
+  it keeps its size when it fits the server's limits, else it is fitted to them (a 1080 x 6000
+  screenshot now goes up at 737 x 4096, not 460 x 2560). No photo goes over the server's pixel
+  limit.
+- `ChatCapabilities` has two optional fields, `maxImageEdge` and `maxImagePixels`. The Chat v2
+  transport fills them from `chatV2MediaCapabilities` (`maxEdge`, `maxPixels`), and falls back to
+  4096 and 16 MP when the server sends 0. A custom transport may leave them unset: the Chat v2
+  limits are used. The capabilities query now asks for those two fields, so it needs a backend that
+  serves them (the fields shipped with the
+  backend's image path, so every backend with that query has them).
+
 ## 0.5.0 - 2026-12-09
 
 - Photos wait in the composer and are sent with the message's text as one message, up to

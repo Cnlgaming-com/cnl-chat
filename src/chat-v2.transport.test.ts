@@ -73,6 +73,8 @@ class FakeBackend {
             formats: ['JPEG', 'PNG'],
             maxAttachments: 3,
             maxBytes: 4 * 1024 * 1024,
+            maxEdge: 3000,
+            maxPixels: 9_000_000,
         }));
     }
 
@@ -236,7 +238,25 @@ describe('ChatV2Transport', () => {
             expect(transport.capabilities.imageMimeTypes).toEqual(['image/jpeg', 'image/png']);
             expect(transport.capabilities.maxAttachmentBytes).toBe(4 * 1024 * 1024);
             expect(transport.capabilities.maxAttachmentsPerMessage).toBe(3);
+            expect(transport.capabilities.maxImageEdge).toBe(3000);
+            expect(transport.capabilities.maxImagePixels).toBe(9_000_000);
             expect(transport.capabilities.reactions).toBe(false);
+        });
+
+        it('falls back to the Chat v2 image limits when the backend gives none', async () => {
+            backend.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
+                uploadAvailable: true,
+                formats: ['JPEG'],
+                maxAttachments: 3,
+                maxBytes: 4 * 1024 * 1024,
+                maxEdge: 0,
+                maxPixels: 0,
+            }));
+
+            await transport.connect(ME);
+
+            expect(transport.capabilities.maxImageEdge).toBe(4096);
+            expect(transport.capabilities.maxImagePixels).toBe(16_000_000);
         });
 
         it('turns images off when uploads are unavailable', async () => {
@@ -245,6 +265,8 @@ describe('ChatV2Transport', () => {
                 formats: ['JPEG'],
                 maxAttachments: 3,
                 maxBytes: 1,
+                maxEdge: 4096,
+                maxPixels: 16_000_000,
             }));
 
             await transport.connect(ME);

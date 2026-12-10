@@ -13,6 +13,23 @@ import { CHAT_V2_CAPABILITIES } from './chat-v2.transport.ts';
 import { useChatThread } from './use-chat-thread.ts';
 import { canSendMessage } from './use-image-drafts.ts';
 
+// jsdom has no createImageBitmap, so the real shrinkImage sends every file as it is; the spy keeps
+// that and records the limits it is given.
+const shrink = vi.hoisted(() => ({ calls: [] as Array<{ file: File; options: Record<string, unknown> }>, reencoded: undefined as File | undefined }));
+
+vi.mock('./chat-image.ts', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('./chat-image.ts')>();
+
+    return {
+        ...actual,
+        shrinkImage: async (file: File, options: Record<string, unknown>) => {
+            shrink.calls.push({ file, options });
+
+            return options.reencode && shrink.reencoded ? shrink.reencoded : file;
+        },
+    };
+});
+
 const ME = { id: 'me', name: 'Me' };
 
 function photo(name = 'a.jpg') {
@@ -70,6 +87,8 @@ describe('photos in the composer', () => {
         URL.createObjectURL = vi.fn(() => `blob:local-${(nextUrl += 1)}`);
         URL.revokeObjectURL = vi.fn();
         pending = [];
+        shrink.calls = [];
+        shrink.reencoded = undefined;
         transport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false });
         await transport.connect(ME);
         conversation = await transport.openConversation({ orderId: '48213', orderCode: 'CNL-48213' });
@@ -265,6 +284,55 @@ describe('photos in the composer', () => {
 
         expect(refused.map(item => [item.file.name, item.error])).toEqual([['a.gif', 'attachmentUnsupported'], ['b.heic', 'attachmentUnsupported']]);
         expect(result.current.images.map(image => image.name)).toEqual(['c.jpg']);
+    });
+
+    it('shrinks with the server\'s edge and pixel limits', async () => {
+        transport.capabilities = { ...MOCK_CHAT_CAPABILITIES, maxImageEdge: 3000, maxImagePixels: 9_000_000 };
+
+        const { result } = await renderThread();
+
+        act(() => void result.current.addImages([photo()]));
+        await waitFor(() => expect(pending).toHaveLength(1));
+
+        expect(shrink.calls[0]?.options).toMatchObject({ serverMaxEdge: 3000, serverMaxPixels: 9_000_000 });
+    });
+
+    it('re-encodes and uploads again once when the server refuses a photo sent as it was', async () => {
+        const reencoded = new File(['re-encoded'], 'a.jpg', { type: 'image/jpeg' });
+
+        shrink.reencoded = reencoded;
+
+        const upload = vi.mocked(transport.uploadAttachment);
+        const { result } = await renderThread();
+        const original = photo();
+
+        act(() => void result.current.addImages([original]));
+        await waitFor(() => expect(pending).toHaveLength(1));
+        expect(upload.mock.calls[0]?.[1]).toBe(original);
+
+        await act(async () => pending[0]!.reject(new ChatTransportError('invalidInput', 'JPEG scan data is truncated before EOI')));
+        await waitFor(() => expect(pending).toHaveLength(2));
+        expect(upload.mock.calls[1]?.[1]).toBe(reencoded);
+        expect(shrink.calls[1]?.options).toMatchObject({ reencode: true });
+        expect(result.current.images[0]?.status).toBe('uploading');
+
+        // Refused again: no third try.
+        await act(async () => pending[1]!.reject(new ChatTransportError('invalidInput', 'still refused')));
+        await waitFor(() => expect(result.current.images[0]).toMatchObject({ status: 'failed', failureReason: 'invalidInput' }));
+        expect(pending).toHaveLength(2);
+    });
+
+    it('does not re-encode after a refusal it can\'t fix that way', async () => {
+        shrink.reencoded = new File(['re-encoded'], 'a.jpg', { type: 'image/jpeg' });
+
+        const { result } = await renderThread();
+
+        act(() => void result.current.addImages([photo()]));
+        await waitFor(() => expect(pending).toHaveLength(1));
+        await act(async () => pending[0]!.reject(new ChatTransportError('temporary')));
+
+        expect(result.current.images[0]).toMatchObject({ status: 'failed', failureReason: 'temporary' });
+        expect(shrink.calls).toHaveLength(1);
     });
 
     it('marks a photo still too large after shrinking as refused, with no retry', async () => {

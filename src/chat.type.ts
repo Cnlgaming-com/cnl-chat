@@ -48,6 +48,10 @@ export interface ChatCapabilities {
     /** `undefined` accepts any inline image type. */
     imageMimeTypes?: string[];
     maxAttachmentBytes: number;
+    /** Longest image side the server takes, in px. `undefined`: 4096. */
+    maxImageEdge?: number;
+    /** Most pixels an image may have. `undefined`: 16 MP. */
+    maxImagePixels?: number;
     /** Images one message may carry. `undefined`: no limit. */
     maxAttachmentsPerMessage?: number;
 }
