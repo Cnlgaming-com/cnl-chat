@@ -18,6 +18,7 @@ export const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
     attachmentExpired: 'failureAttachmentExpired',
     chatUnavailable: 'failureChatUnavailable',
     invalidInput: 'failureInvalidInput',
+    migrating: 'failureMigrating',
     notStarted: 'failureNotStarted',
     orderUnavailable: 'failureOrderUnavailable',
     orderUnpaid: 'failureOrderUnpaid',

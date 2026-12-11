@@ -2,9 +2,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MockChatTransport } from './chat-mock.transport.ts';
-import type { ChatAttachment } from './chat.type.ts';
+import type { ChatAttachment, ChatMessage } from './chat.type.ts';
 
 import { ChatBox } from './chat-box.tsx';
+import { ChatMessageContent } from './chat-message-content.tsx';
 import { createMockChatTransport } from './chat-mock.transport.ts';
 import { ChatProvider, shouldAlert } from './chat-provider.tsx';
 import { ChatTransportError } from './chat-transport.error.ts';
@@ -348,6 +349,154 @@ describe('ChatBox with a Phase 1 backend', () => {
         );
 
         expect(await screen.findByText('Chat is unavailable right now.')).toBeTruthy();
+    });
+
+    it('shows migrating copy and retries when connect fails with migrating', async () => {
+        vi.spyOn(transport, 'connect')
+            .mockRejectedValueOnce(new ChatTransportError('migrating'))
+            .mockResolvedValueOnce(undefined);
+        render(
+            <ChatProvider transport={transport} me={ME}>
+                <ChatBox orderId="48213" orderCode="CNL-48213" />
+            </ChatProvider>,
+        );
+
+        expect(await screen.findByText('Chat is moving, back in a few minutes.')).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        expect(await screen.findByRole('textbox', { name: 'Type a message…' })).toBeTruthy();
+    });
+
+    it('shows migrating copy and retries when openConversation fails with migrating', async () => {
+        const open = transport.openConversation.bind(transport);
+
+        vi.spyOn(transport, 'openConversation')
+            .mockRejectedValueOnce(new ChatTransportError('migrating'))
+            .mockImplementationOnce(open);
+        render(
+            <ChatProvider transport={transport} me={ME}>
+                <ChatBox orderId="48213" orderCode="CNL-48213" />
+            </ChatProvider>,
+        );
+
+        expect(await screen.findByText('Chat is moving, back in a few minutes.')).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        expect(await screen.findByRole('textbox', { name: 'Type a message…' })).toBeTruthy();
+    });
+
+    it('shows migrating copy when sendMessage fails with migrating', async () => {
+        vi.spyOn(transport, 'sendMessage').mockRejectedValueOnce(new ChatTransportError('migrating'));
+        await renderPhaseOne();
+
+        const input = screen.getByRole('textbox', { name: 'Type a message…' });
+
+        fireEvent.change(input, { target: { value: 'hello' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+
+        expect(await screen.findByText('Not sent: Chat is moving, back in a few minutes.')).toBeTruthy();
+    });
+});
+
+describe('ChatMessageContent legacy files', () => {
+    let transport: MockChatTransport;
+
+    beforeEach(() => {
+        transport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false });
+    });
+
+    afterEach(() => {
+        cleanup();
+        transport.disconnect();
+    });
+
+    function renderContent(message: ChatMessage) {
+        return render(
+            <ChatProvider transport={transport} me={ME}>
+                <ChatMessageContent message={message} />
+            </ChatProvider>,
+        );
+    }
+
+    const baseMessage: Omit<ChatMessage, 'kind'> = {
+        id: 'm1',
+        conversationId: 'ORDER-1',
+        senderId: 'support',
+        senderName: 'Support',
+        text: '',
+        reactions: [],
+        createdAt: '2026-12-10T00:00:00.000Z',
+        delivery: 'sent',
+    };
+
+    it('renders available LEGACY_FILE chip as a download link with no inline img', () => {
+        const { container } = renderContent({
+            ...baseMessage,
+            kind: 'file',
+            attachments: [{
+                id: 'f1',
+                kind: 'file',
+                url: 'https://api.test/rest/chat-v2/files/f1?audience=CUSTOMER',
+                name: 'receipt.pdf',
+                size: 2048,
+                mimeType: 'application/pdf',
+                available: true,
+            }],
+        });
+
+        const link = screen.getByRole('link', { name: 'Download receipt.pdf' });
+
+        expect(link.getAttribute('href')).toBe('https://api.test/rest/chat-v2/files/f1?audience=CUSTOMER');
+        expect(link.getAttribute('download')).toBe('receipt.pdf');
+        expect(link.getAttribute('rel')).toContain('noopener');
+        expect(screen.getByText('2.0 KB')).toBeTruthy();
+        expect(container.querySelector('img')).toBeNull();
+    });
+
+    it('renders unavailable LEGACY_FILE chip as non-link "File no longer available" with fileName', () => {
+        renderContent({
+            ...baseMessage,
+            kind: 'file',
+            attachments: [{
+                id: 'f2',
+                kind: 'file',
+                url: '',
+                name: 'old.zip',
+                size: 1024,
+                mimeType: 'application/zip',
+                available: false,
+            }],
+        });
+
+        expect(screen.queryByRole('link')).toBeNull();
+        expect(screen.getByText('old.zip')).toBeTruthy();
+        expect(screen.getByText(/File no longer available/)).toBeTruthy();
+    });
+
+    it('renders mixed image and LEGACY_FILE attachments together without rendering legacy file as img', () => {
+        const { container } = renderContent({
+            ...baseMessage,
+            kind: 'image',
+            attachments: [
+                {
+                    id: 'img-1',
+                    url: 'https://api.test/rest/chat-v2/images/img-1?audience=CUSTOMER',
+                    name: 'photo.png',
+                    size: 500,
+                    mimeType: 'image/png',
+                },
+                {
+                    id: 'f3',
+                    kind: 'file',
+                    url: 'https://api.test/rest/chat-v2/files/f3?audience=CUSTOMER',
+                    name: 'guide.txt',
+                    size: 128,
+                    mimeType: 'text/plain',
+                    available: true,
+                },
+            ],
+        });
+
+        expect(container.querySelectorAll('img')).toHaveLength(1);
+        expect(screen.getByRole('link', { name: 'Download guide.txt' })).toBeTruthy();
     });
 });
 

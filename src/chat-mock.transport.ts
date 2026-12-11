@@ -253,11 +253,19 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
                 listeners.delete(listener);
             };
         },
-        listConversations: () => respond(() => [...threads.values()]
-            .map(thread => thread.conversation)
-            .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))),
+        listConversations: (params?: { search?: string }) => respond(() => {
+            const needle = params?.search?.trim().toLowerCase();
+
+            return [...threads.values()]
+                .map(thread => thread.conversation)
+                .filter(conversation => !needle
+                    || conversation.title.toLowerCase().includes(needle)
+                    || conversation.id.toLowerCase().includes(needle)
+                    || (conversation.orderCode?.toLowerCase().includes(needle) ?? false))
+                .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+        }),
         openConversation: (params: ChatOpenParams) => respond(() => {
-            const id = params.orderId ? `ORDER-${params.orderId}` : `GENERAL-${me.id}`;
+            const id = params.orderId ? `ORDER-${params.orderId}` : params.customerId ? `GENERAL-${params.customerId}` : `GENERAL-${me.id}`;
             const existing = threads.get(id);
 
             if (existing) {

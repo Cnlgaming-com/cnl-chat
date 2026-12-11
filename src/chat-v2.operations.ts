@@ -29,6 +29,7 @@ export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' 
 export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
 export type ChatV2DoneResultKind = 'COMPLETED' | 'REPLAYED' | 'UNCHANGED';
 export type ChatV2ImageFormat = 'JPEG' | 'PNG' | 'WEBP';
+export type ChatV2AttachmentKind = 'IMAGE' | 'LEGACY_FILE';
 
 /** Every Chat v2 query and mutation answers in this envelope. */
 export interface ChatV2Response<T> {
@@ -43,6 +44,13 @@ export interface ChatV2ScopeInput {
     channel?: ChatV2Channel;
     conversationId?: string;
     orderId?: string;
+}
+
+export interface ChatV2StaffConversationInput {
+    audience: ChatV2Audience;
+    channel: ChatV2Channel;
+    orderId?: string;
+    customerId?: string;
 }
 
 export interface ChatV2Conversation {
@@ -63,6 +71,9 @@ export interface ChatV2Conversation {
 
 export interface ChatV2Attachment {
     id: string;
+    kind?: ChatV2AttachmentKind | null;
+    fileName?: string | null;
+    available?: boolean | null;
     byteSize?: number | null;
     format?: ChatV2ImageFormat | null;
     width?: number | null;
@@ -123,7 +134,7 @@ export interface ChatV2Signal {
 }
 
 const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision markDoneAvailable';
-const ATTACHMENT_FIELDS = 'id byteSize format width height mime originalUrl';
+const ATTACHMENT_FIELDS = 'id kind fileName available byteSize format width height mime originalUrl';
 const MESSAGE_FIELDS = `id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} }`;
 const REACTION_FIELDS = 'emoji count mine names';
 /** Release 1C (reply and reactions). A backend without it rejects these fields. */
@@ -140,9 +151,17 @@ query GetChatV2Conversation($input: Input_ChatV2Scope!) {
   chatV2Conversation(input: $input) { success message result { ${CONVERSATION_FIELDS} } }
 }`);
 
+export const GET_STAFF_CONVERSATION = operation<
+    { chatV2StaffConversation: ChatV2Response<ChatV2Conversation> },
+    { input: ChatV2StaffConversationInput }
+>('GetChatV2StaffConversation', `
+query GetChatV2StaffConversation($input: Input_ChatV2StaffConversation!) {
+  chatV2StaffConversation(input: $input) { success message result { ${CONVERSATION_FIELDS} } }
+}`);
+
 export const GET_CONVERSATIONS = operation<
     { chatV2Conversations: ChatV2Response<{ items: ChatV2Conversation[]; nextCursor?: string | null }> },
-    { input: { audience: ChatV2Audience; filter?: ChatV2InboxFilter; limit?: number; cursor?: string } }
+    { input: { audience: ChatV2Audience; filter?: ChatV2InboxFilter; limit?: number; cursor?: string; search?: string } }
 >('GetChatV2Conversations', `
 query GetChatV2Conversations($input: Input_ChatV2Page!) {
   chatV2Conversations(input: $input) { success message result { items { ${CONVERSATION_FIELDS} } nextCursor } }
@@ -283,6 +302,7 @@ subscription ChatV2InboxUpdates($audience: E_ChatV2Audience!) {
 
 export const CHAT_V2_OPERATIONS = [
     GET_CONVERSATION,
+    GET_STAFF_CONVERSATION,
     GET_CONVERSATIONS,
     GET_MESSAGES,
     GET_MESSAGES_1C,

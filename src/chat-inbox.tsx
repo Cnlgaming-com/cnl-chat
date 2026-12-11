@@ -1,7 +1,7 @@
 'use client';
 
 import { Avatar, Badge, Empty, Input, Segmented, Spin, Switch } from 'antd';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatConversation, ChatConversationKind } from './chat.type.ts';
 
@@ -130,11 +130,59 @@ export function ChatInbox({
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [filter, setFilter] = useState<InboxFilter>('all');
     const [query, setQuery] = useState('');
-    const visible = useMemo(() => filterConversations(conversations, kind ?? filter, query), [conversations, kind, filter, query]);
+    const [searchResults, setSearchResults] = useState<ChatConversation[] | null>(null);
+    const searchSeqRef = useRef(0);
+    const baseList = searchResults ?? conversations;
+    const visible = useMemo(
+        () => filterConversations(baseList, kind ?? filter, searchResults ? '' : query),
+        [baseList, kind, filter, searchResults, query],
+    );
     const selected = conversations.find(conversation => conversation.id === selectedId);
     const meId = me?.id;
     const firstVisibleId = visible[0]?.id;
     const shownRef = useRef<{ id: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ id: null, callback: onConversationSelected });
+
+    const runServerSearch = useCallback((raw: string) => {
+        const trimmed = raw.trim();
+        const seq = ++searchSeqRef.current;
+
+        if (!trimmed) {
+            setSearchResults(null);
+
+            return;
+        }
+
+        transport.listConversations({ search: trimmed })
+            .then((results) => {
+                if (searchSeqRef.current === seq) {
+                    setSearchResults(results);
+                }
+            })
+            .catch(() => {
+                if (searchSeqRef.current === seq) {
+                    setSearchResults([]);
+                }
+            });
+    }, [transport]);
+
+    useEffect(() => {
+        if (openGeneral) {
+            return;
+        }
+        const trimmed = query.trim();
+
+        if (!trimmed) {
+            searchSeqRef.current += 1;
+            // eslint-disable-next-line react-hooks/set-state-in-effect
+            setSearchResults(null);
+
+            return;
+        }
+
+        const timer = setTimeout(() => runServerSearch(trimmed), 300);
+
+        return () => clearTimeout(timer);
+    }, [openGeneral, query, runServerSearch]);
 
     useEffect(() => {
         shownRef.current.callback = onConversationSelected;
@@ -199,10 +247,12 @@ export function ChatInbox({
         };
     }, [transport, meId, connection, openGeneral]);
 
-    if (connection === 'failed' || connection === 'unavailable') {
+    if (connection === 'failed' || connection === 'unavailable' || connection === 'migrating') {
+        const messageKey = connection === 'unavailable' ? 'chatUnavailable' : connection === 'migrating' ? 'chatMigrating' : 'loadFailed';
+
         return (
             <div style={themeStyle} className={`flex h-full flex-col items-center justify-center gap-3 bg-(--cnl-chat-surface) text-(--cnl-chat-text) ${className}`}>
-                <div className="font-medium">{text(connection === 'unavailable' ? 'chatUnavailable' : 'loadFailed')}</div>
+                <div className="font-medium">{text(messageKey)}</div>
                 <button type="button" onClick={retryConnection} className="cursor-pointer rounded-lg border-none bg-(--cnl-chat-accent) px-6 py-2 font-medium text-white">
                     {text('retry')}
                 </button>
@@ -225,6 +275,17 @@ export function ChatInbox({
                 {isClassic && (
                     <div className="flex shrink-0 flex-col gap-2 border-0 border-b border-solid border-(--cnl-chat-border) bg-(--cnl-chat-composer-bg) px-4 py-3.5">
                         <DesktopAlertSwitch />
+                        {!openGeneral && (
+                            <Input
+                                size="small"
+                                allowClear
+                                aria-label={text('conversationSearchStaff')}
+                                placeholder={text('conversationSearchStaff')}
+                                value={query}
+                                onChange={event => setQuery(event.target.value)}
+                                onPressEnter={() => runServerSearch(query)}
+                            />
+                        )}
                         {!kind && (
                             <Segmented<InboxFilter>
                                 block
@@ -246,10 +307,15 @@ export function ChatInbox({
                         <Input
                             size="small"
                             allowClear
-                            aria-label={text('conversationSearch')}
-                            placeholder={text('conversationSearch')}
+                            aria-label={text(openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
+                            placeholder={text(openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
                             value={query}
                             onChange={event => setQuery(event.target.value)}
+                            onPressEnter={() => {
+                                if (!openGeneral) {
+                                    runServerSearch(query);
+                                }
+                            }}
                         />
                         {!kind && (
                             <Segmented<InboxFilter>

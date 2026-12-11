@@ -7,6 +7,7 @@ import type { ChatConversation } from './chat.type.ts';
 import { ChatInbox } from './chat-inbox.tsx';
 import { createMockChatTransport } from './chat-mock.transport.ts';
 import { ChatProvider } from './chat-provider.tsx';
+import { ChatTransportError } from './chat-transport.error.ts';
 
 const ME = { id: 'me', name: 'Me' };
 
@@ -104,5 +105,51 @@ describe('ChatInbox', () => {
         expect(JSON.parse(window.localStorage.getItem('cnl-chat-alerts') ?? '{}')).toMatchObject({ desktop: true });
         vi.unstubAllGlobals();
         window.localStorage.clear();
+    });
+
+    it('shows migrating copy and retries when connect fails with migrating', async () => {
+        vi.spyOn(transport, 'connect')
+            .mockRejectedValueOnce(new ChatTransportError('migrating'))
+            .mockResolvedValueOnce(undefined);
+        renderInbox({ kind: 'order' });
+
+        expect(await screen.findByText('Chat is moving, back in a few minutes.')).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        expect(await screen.findAllByText('CNL-48213')).toBeTruthy();
+    });
+
+    it('calls listConversations with the staff search query on submit and restores on clear', async () => {
+        const listSpy = vi.spyOn(transport, 'listConversations');
+
+        renderInbox({}, 'classic');
+        await screen.findAllByText('CNL-48213');
+
+        const input = screen.getByPlaceholderText('Order code or email');
+
+        fireEvent.change(input, { target: { value: 'CNL-47120' } });
+        fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', charCode: 13 });
+
+        await waitFor(() => expect(listSpy).toHaveBeenCalledWith({ search: 'CNL-47120' }));
+        await waitFor(() => expect(screen.queryByText('CNL-48213')).toBeNull());
+        expect(screen.getByText('CNL-47120')).toBeTruthy();
+
+        fireEvent.click(screen.getByRole('button', { name: 'close-circle' }));
+
+        expect(await screen.findByText('CNL-48213')).toBeTruthy();
+    });
+
+    it('ignores whitespace-only search input in staff mode', async () => {
+        const listSpy = vi.spyOn(transport, 'listConversations');
+
+        renderInbox({}, 'classic');
+        await screen.findAllByText('CNL-48213');
+        const initialCalls = listSpy.mock.calls.length;
+
+        const input = screen.getByPlaceholderText('Order code or email');
+
+        fireEvent.change(input, { target: { value: '   ' } });
+        fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', charCode: 13 });
+
+        expect(listSpy).toHaveBeenCalledTimes(initialCalls);
     });
 });

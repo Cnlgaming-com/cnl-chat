@@ -11,8 +11,8 @@ export type ChatMessageKind = 'text' | 'image' | 'file' | 'voice' | 'location' |
 
 export type ChatDeliveryStatus = 'sending' | 'sent' | 'failed';
 
-/** `unavailable`: the backend has native chat switched off. */
-export type ChatConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'failed' | 'unavailable';
+/** `unavailable`: the backend has native chat switched off. `migrating`: conversation import in progress. */
+export type ChatConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'failed' | 'unavailable' | 'migrating';
 
 /** Why a send failed, when the backend said. Each maps to customer-facing copy. */
 export type ChatFailureReason
@@ -27,6 +27,7 @@ export type ChatFailureReason
         | 'notStarted'
         /** A newer message arrived before the action was saved: refresh and decide again. */
         | 'staleState'
+        | 'migrating'
         | 'temporary';
 
 /** What a backend supports. The UI hides every action whose flag is false. */
@@ -65,10 +66,14 @@ export interface ChatUser {
 export interface ChatAttachment {
     /** Backend attachment id, once uploaded. */
     id?: string;
+    /** Attachment kind: `'image'` (default) or `'file'` (legacy TalkJS file, download-only). */
+    kind?: 'image' | 'file';
     url: string;
     name: string;
     size: number;
     mimeType: string;
+    /** `false` when a legacy file's bytes were not imported (`url` is empty). */
+    available?: boolean;
     /** Voice messages only. */
     durationSec?: number;
     width?: number;
@@ -164,6 +169,8 @@ export interface ChatOpenParams {
     conversationId?: string;
     orderId?: string;
     orderCode?: string;
+    /** Staff: opens a customer's general conversation by their user id. */
+    customerId?: string;
     /** Mirrors `ChatSupport`: don't stamp the conversation id back onto the order or profile. */
     skipUpdateOrder?: boolean;
 }
@@ -203,7 +210,7 @@ export interface ChatTransport {
     disconnect: () => void;
     /** Returns the unsubscribe function. */
     subscribe: (listener: ChatEventListener) => () => void;
-    listConversations: () => Promise<ChatConversation[]>;
+    listConversations: (params?: { search?: string }) => Promise<ChatConversation[]>;
     /** Get-or-create, like TalkJS `getOrCreateConversation`. */
     openConversation: (params: ChatOpenParams) => Promise<ChatConversation>;
     listMessages: (conversationId: string, options?: { beforeId?: string; limit?: number }) => Promise<ChatMessagePage>;
