@@ -109,8 +109,7 @@ describe('ChatInbox', () => {
 
     it('shows migrating copy and retries when connect fails with migrating', async () => {
         vi.spyOn(transport, 'connect')
-            .mockRejectedValueOnce(new ChatTransportError('migrating'))
-            .mockResolvedValueOnce(undefined);
+            .mockRejectedValueOnce(new ChatTransportError('migrating'));
         renderInbox({ kind: 'order' });
 
         expect(await screen.findByText('Chat is moving, back in a few minutes.')).toBeTruthy();
