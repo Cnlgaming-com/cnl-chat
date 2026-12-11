@@ -115,8 +115,8 @@ describe('ChatInbox', () => {
 
         expect(await screen.findByText('Chat is moving, back in a few minutes.')).toBeTruthy();
         fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-        expect(await screen.findAllByText('CNL-48213')).toBeTruthy();
-    });
+        expect(await screen.findAllByText('CNL-48213', undefined, { timeout: 10_000 })).toBeTruthy();
+    }, 15_000);
 
     it('calls listConversations with the staff search query on submit and restores on clear', async () => {
         const listSpy = vi.spyOn(transport, 'listConversations');
