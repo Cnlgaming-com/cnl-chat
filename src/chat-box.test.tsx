@@ -394,6 +394,24 @@ describe('ChatBox with a Phase 1 backend', () => {
 
         expect(await screen.findByText('Not sent: Chat is moving, back in a few minutes.')).toBeTruthy();
     });
+
+    it('shows migrating copy and retries when ChatWindow listMessages fails with migrating', async () => {
+        const originalList = transport.listMessages.bind(transport);
+
+        vi.spyOn(transport, 'listMessages')
+            .mockRejectedValueOnce(new ChatTransportError('migrating'))
+            .mockImplementationOnce(originalList);
+
+        render(
+            <ChatProvider transport={transport} me={ME}>
+                <ChatBox orderId="48213" orderCode="CNL-48213" />
+            </ChatProvider>,
+        );
+
+        expect(await screen.findByText('Chat is moving, back in a few minutes.')).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        expect(await screen.findByText('Hi, how long will delivery take?')).toBeTruthy();
+    });
 });
 
 describe('ChatMessageContent legacy files', () => {

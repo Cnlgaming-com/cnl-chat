@@ -3,11 +3,12 @@
 import { Avatar, Badge, Empty, Input, Segmented, Spin, Switch } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import type { ChatConversation, ChatConversationKind } from './chat.type.ts';
+import type { ChatConversation, ChatConversationKind, ChatFailureReason } from './chat.type.ts';
 
 import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
+import { getFailureReason } from './chat-transport.error.ts';
 import { ChatWindow } from './chat-window.tsx';
 import { filterConversations } from './chat.util.ts';
 
@@ -128,16 +129,20 @@ export function ChatInbox({
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
     const [selectedId, setSelectedId] = useState<string | null>(null);
+    const [picked, setPicked] = useState<ChatConversation | null>(null);
     const [filter, setFilter] = useState<InboxFilter>('all');
     const [query, setQuery] = useState('');
     const [searchResults, setSearchResults] = useState<ChatConversation[] | null>(null);
+    const [searchFailure, setSearchFailure] = useState<ChatFailureReason | 'unknown' | null>(null);
     const searchSeqRef = useRef(0);
     const baseList = searchResults ?? conversations;
     const visible = useMemo(
         () => filterConversations(baseList, kind ?? filter, searchResults ? '' : query),
         [baseList, kind, filter, searchResults, query],
     );
-    const selected = conversations.find(conversation => conversation.id === selectedId);
+    const selected = conversations.find(conversation => conversation.id === selectedId)
+        ?? searchResults?.find(conversation => conversation.id === selectedId)
+        ?? (picked?.id === selectedId ? picked : undefined);
     const meId = me?.id;
     const firstVisibleId = visible[0]?.id;
     const shownRef = useRef<{ id: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ id: null, callback: onConversationSelected });
@@ -148,19 +153,23 @@ export function ChatInbox({
 
         if (!trimmed) {
             setSearchResults(null);
+            setSearchFailure(null);
 
             return;
         }
 
+        setSearchFailure(null);
         transport.listConversations({ search: trimmed })
             .then((results) => {
                 if (searchSeqRef.current === seq) {
                     setSearchResults(results);
+                    setSearchFailure(null);
                 }
             })
-            .catch(() => {
+            .catch((error: unknown) => {
                 if (searchSeqRef.current === seq) {
                     setSearchResults([]);
+                    setSearchFailure(getFailureReason(error) ?? 'unknown');
                 }
             });
     }, [transport]);
@@ -175,6 +184,7 @@ export function ChatInbox({
             searchSeqRef.current += 1;
             // eslint-disable-next-line react-hooks/set-state-in-effect
             setSearchResults(null);
+            setSearchFailure(null);
 
             return;
         }
@@ -333,25 +343,42 @@ export function ChatInbox({
                     </div>
                 )}
                 <div className="min-h-0 flex-1 overflow-y-auto">
-                    {visible.length === 0
-                        ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text('conversationEmpty')} />
-                        : visible.map(conversation => (
-                                <ConversationRow
-                                    key={conversation.id}
-                                    conversation={conversation}
-                                    isSelected={conversation.id === selectedId}
-                                    onSelect={() => {
-                                        setSelectedId(conversation.id);
-                                        onSelectConversation?.(conversation);
-                                    }}
-                                />
-                            ))}
+                    {searchFailure === 'migrating'
+                        ? (
+                                <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center text-(--cnl-chat-text)">
+                                    <div className="font-medium">{text('chatMigrating')}</div>
+                                    <button type="button" onClick={() => runServerSearch(query)} className="cursor-pointer rounded-lg border-none bg-(--cnl-chat-accent) px-6 py-2 font-medium text-white">
+                                        {text('retry')}
+                                    </button>
+                                </div>
+                            )
+                        : visible.length === 0
+                            ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text('conversationEmpty')} />
+                            : visible.map(conversation => (
+                                    <ConversationRow
+                                        key={conversation.id}
+                                        conversation={conversation}
+                                        isSelected={conversation.id === selectedId}
+                                        onSelect={() => {
+                                            setSelectedId(conversation.id);
+                                            setPicked(conversation);
+                                            onSelectConversation?.(conversation);
+                                        }}
+                                    />
+                                ))}
                 </div>
             </nav>
 
             <div className={`min-h-0 min-w-0 flex-1 ${isClassic ? 'overflow-hidden rounded-lg border border-solid border-(--cnl-chat-border)' : ''} ${selected ? 'block' : 'hidden md:block'}`}>
                 {selected && (
-                    <ChatWindow key={selected.id} conversation={selected} onBack={() => setSelectedId(null)} />
+                    <ChatWindow
+                        key={selected.id}
+                        conversation={selected}
+                        onBack={() => {
+                            setSelectedId(null);
+                            setPicked(null);
+                        }}
+                    />
                 )}
             </div>
         </div>

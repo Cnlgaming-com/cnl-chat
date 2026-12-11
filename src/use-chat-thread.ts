@@ -73,9 +73,11 @@ export function useChatThread(conversation: ChatConversation) {
 
                 dispatch({ type: 'load-success', messages, hasMore, ...(unreadAnchorId ? { unreadAnchorId } : {}) });
             })
-            .catch(() => {
+            .catch((error: unknown) => {
                 if (!cancelled) {
-                    dispatch({ type: 'load-error' });
+                    const reason = getFailureReason(error);
+
+                    dispatch({ type: 'load-error', ...(reason ? { reason } : {}) });
                 }
             });
 

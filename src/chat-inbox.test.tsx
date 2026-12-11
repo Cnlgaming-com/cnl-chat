@@ -151,4 +151,79 @@ describe('ChatInbox', () => {
 
         expect(listSpy).toHaveBeenCalledTimes(initialCalls);
     });
+
+    it('opens a server search result absent from ChatProvider conversations and keeps it open after clearing search', async () => {
+        const recentConv: ChatConversation = {
+            id: 'ORDER-recent',
+            kind: 'order',
+            title: 'CNL-RECENT',
+            orderCode: 'CNL-RECENT',
+            participants: [ME],
+            unreadCount: 0,
+            updatedAt: new Date(2000).toISOString(),
+        };
+        const oldConv: ChatConversation = {
+            id: 'ORDER-old',
+            kind: 'order',
+            title: 'CNL-OLD',
+            orderCode: 'CNL-OLD',
+            participants: [ME],
+            unreadCount: 0,
+            updatedAt: new Date(1000).toISOString(),
+        };
+        const selectedSpy = vi.fn<(conversation: ChatConversation | null) => void>();
+
+        vi.spyOn(transport, 'listConversations').mockImplementation(async (params) => {
+            return params?.search === 'CNL-OLD' ? [oldConv] : [recentConv];
+        });
+        vi.spyOn(transport, 'listMessages').mockResolvedValue({ messages: [], hasMore: false });
+
+        renderInbox({ onConversationSelected: selectedSpy }, 'classic');
+        await screen.findByText('CNL-RECENT');
+
+        const input = screen.getByPlaceholderText('Order code or email');
+
+        fireEvent.change(input, { target: { value: 'CNL-OLD' } });
+        fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', charCode: 13 });
+
+        fireEvent.click((await screen.findByText('CNL-OLD')).closest('button')!);
+
+        await waitFor(() => expect(selectedSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'ORDER-old' })));
+        expect(screen.getByText('Your order was created: CNL-OLD.')).toBeTruthy();
+
+        fireEvent.click(screen.getByRole('button', { name: 'close-circle' }));
+
+        expect(await screen.findByText('CNL-RECENT')).toBeTruthy();
+        expect(screen.getByText('Your order was created: CNL-OLD.')).toBeTruthy();
+        expect(selectedSpy).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'ORDER-old' }));
+    });
+
+    it('shows migrating copy and retries when inbox search fails with migrating', async () => {
+        const originalList = transport.listConversations.bind(transport);
+        let failSearch = true;
+
+        vi.spyOn(transport, 'listConversations').mockImplementation(async (params) => {
+            if (params?.search && failSearch) {
+                throw new ChatTransportError('migrating');
+            }
+
+            return originalList(params);
+        });
+
+        renderInbox({}, 'classic');
+        await screen.findAllByText('CNL-48213');
+
+        const input = screen.getByPlaceholderText('Order code or email');
+
+        fireEvent.change(input, { target: { value: 'CNL-47120' } });
+        fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', charCode: 13 });
+
+        expect(await screen.findByText('Chat is moving, back in a few minutes.')).toBeTruthy();
+
+        failSearch = false;
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+        expect(await screen.findByText('CNL-47120')).toBeTruthy();
+        expect(screen.queryByText('Chat is moving, back in a few minutes.')).toBeNull();
+    });
 });
