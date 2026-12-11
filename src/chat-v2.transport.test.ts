@@ -361,6 +361,84 @@ describe('ChatV2Transport', () => {
             })]);
         });
 
+        it('maps available LEGACY_FILE attachments as download-only file items', async () => {
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+                items: [remoteMessage('m1', 's1', {
+                    body: '',
+                    attachments: [{
+                        id: 'file-1',
+                        kind: 'LEGACY_FILE',
+                        fileName: 'receipt.pdf',
+                        available: true,
+                        byteSize: 2048,
+                        mime: 'application/pdf',
+                        originalUrl: '/rest/chat-v2/files/file-1?audience=CUSTOMER',
+                    }],
+                })],
+                nextCursor: null,
+            }));
+            await transport.connect(ME);
+
+            const [message] = (await transport.listMessages(`GENERAL-${ME.id}`)).messages;
+
+            expect(message?.kind).toBe('file');
+            expect(message?.attachment).toEqual(expect.objectContaining({
+                id: 'file-1',
+                kind: 'file',
+                url: `${API}/rest/chat-v2/files/file-1?audience=CUSTOMER`,
+                name: 'receipt.pdf',
+                size: 2048,
+                available: true,
+            }));
+        });
+
+        it('keeps unavailable LEGACY_FILE attachments and falls back when fileName or byteSize is null', async () => {
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+                items: [remoteMessage('m1', 's1', {
+                    body: '',
+                    attachments: [
+                        { id: 'img-null', kind: 'IMAGE', originalUrl: null },
+                        { id: 'file-missing', kind: 'LEGACY_FILE', fileName: null, available: false, byteSize: null, originalUrl: null },
+                    ],
+                })],
+                nextCursor: null,
+            }));
+            await transport.connect(ME);
+
+            const [message] = (await transport.listMessages(`GENERAL-${ME.id}`)).messages;
+
+            expect(message?.kind).toBe('file');
+            expect(message?.attachments).toEqual([expect.objectContaining({
+                id: 'file-missing',
+                kind: 'file',
+                url: '',
+                name: 'File',
+                size: 0,
+                available: false,
+            })]);
+        });
+
+        it('maps messages mixing images and LEGACY_FILE attachments without dropping either', async () => {
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+                items: [remoteMessage('m1', 's1', {
+                    body: 'see attached',
+                    attachments: [
+                        { id: 'img-1', kind: 'IMAGE', format: 'PNG', byteSize: 100, originalUrl: '/rest/chat-v2/images/img-1?audience=CUSTOMER' },
+                        { id: 'file-1', kind: 'LEGACY_FILE', fileName: 'invoice.pdf', available: true, byteSize: 512, originalUrl: '/rest/chat-v2/files/file-1?audience=CUSTOMER' },
+                    ],
+                })],
+                nextCursor: null,
+            }));
+            await transport.connect(ME);
+
+            const [message] = (await transport.listMessages(`GENERAL-${ME.id}`)).messages;
+
+            expect(message?.kind).toBe('image');
+            expect(message?.attachments).toHaveLength(2);
+            expect(message?.attachments?.[0]).toMatchObject({ id: 'img-1', url: `${API}/rest/chat-v2/images/img-1?audience=CUSTOMER` });
+            expect(message?.attachments?.[1]).toMatchObject({ id: 'file-1', kind: 'file', name: 'invoice.pdf', available: true });
+        });
+
         it('pages back with the server cursor for the oldest loaded message', async () => {
             backend.on('GetChatV2Messages', ({ variables }) => (variables.input?.['cursor']
                 ? ok('chatV2Messages', { items: [remoteMessage('m0', 's0')], nextCursor: null })
@@ -1202,6 +1280,7 @@ describe('ChatV2Transport for staff', () => {
         ];
         backend.on('GetChatV2Conversations', () => ok('chatV2Conversations', { items: inbox, nextCursor: null }));
         backend.on('GetChatV2Conversation', ({ variables }) => ok('chatV2Conversation', inbox.find(item => item.id === variables.input?.['conversationId']) ?? null));
+        backend.on('GetChatV2StaffConversation', () => ok('chatV2StaffConversation', null));
         backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
             items: [remoteMessage('m1', 's1'), remoteMessage('m2', 's2', { kind: 'CUSTOMER', authorId: 'cust-1', authorName: null })],
             nextCursor: null,
@@ -1328,29 +1407,72 @@ describe('ChatV2Transport for staff', () => {
         expect(uploads).toEqual([`${API}/rest/chat-v2/images/att-1?audience=STAFF`]);
     });
 
-    it('opens an Order chat by finding its conversation in the inbox, paging back when needed', async () => {
-        const older = conversation({ id: 'conv-old-order', channel: 'ORDER', orderId: 'o-1' });
+    it('opens an Order chat via chatV2StaffConversation without scanning the inbox', async () => {
+        const orderChat = conversation({ id: 'conv-old-order', channel: 'ORDER', orderId: 'o-1' });
 
-        backend.on('GetChatV2Conversations', ({ variables }) => (variables.input?.['cursor']
-            ? ok('chatV2Conversations', { items: [older], nextCursor: null })
-            : ok('chatV2Conversations', { items: inbox, nextCursor: 'page-2' })));
-        backend.on('GetChatV2Conversation', ({ variables }) => ok('chatV2Conversation', [...inbox, older].find(item => item.id === variables.input?.['conversationId']) ?? null));
+        backend.on('GetChatV2StaffConversation', ({ variables }) => {
+            expect(variables.input).toEqual({ audience: 'STAFF', channel: 'ORDER', orderId: 'o-1' });
+
+            return ok('chatV2StaffConversation', orderChat);
+        });
         await transport.connect(ME);
+        const inboxCallsBefore = backend.count('GetChatV2Conversations');
 
         const opened = await transport.openConversation({ orderId: 'o-1', orderCode: 'ORD-1' });
 
         expect(opened).toMatchObject({ id: 'ORDER-o-1', kind: 'order', remoteId: 'conv-old-order', orderId: 'o-1', orderCode: 'ORD-1' });
-        expect(backend.last('GetChatV2Conversation').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-old-order' });
-        // Staff never ask the backend for an Order scope: it answers "Choose a conversation".
-        expect(backend.calls.some(call => call.operationName === 'GetChatV2Conversation' && call.variables.input?.['orderId'])).toBe(false);
+        expect(backend.count('GetChatV2Conversations')).toBe(inboxCallsBefore);
     });
 
-    it('says an Order chat has not started when no conversation exists for it', async () => {
+    it('opens a customer general chat via chatV2StaffConversation with channel GENERAL', async () => {
+        const generalChat = conversation({ id: 'conv-cust-42', channel: 'GENERAL' });
+
+        backend.on('GetChatV2StaffConversation', ({ variables }) => {
+            expect(variables.input).toEqual({ audience: 'STAFF', channel: 'GENERAL', customerId: 'cust-42' });
+
+            return ok('chatV2StaffConversation', generalChat);
+        });
         await transport.connect(ME);
 
-        const error = await transport.openConversation({ orderId: 'o-none' }).catch((caught: unknown) => caught);
+        const opened = await transport.openConversation({ customerId: 'cust-42' });
 
-        expect(getFailureReason(error)).toBe('notStarted');
+        expect(opened).toMatchObject({ id: 'GENERAL-conv-cust-42', kind: 'general', remoteId: 'conv-cust-42' });
+    });
+
+    it('says a chat has not started when chatV2StaffConversation returns null', async () => {
+        await transport.connect(ME);
+
+        const orderError = await transport.openConversation({ orderId: 'o-none' }).catch((caught: unknown) => caught);
+        const customerError = await transport.openConversation({ customerId: 'cust-none' }).catch((caught: unknown) => caught);
+
+        expect(getFailureReason(orderError)).toBe('notStarted');
+        expect(getFailureReason(customerError)).toBe('notStarted');
+    });
+
+    it('passes trimmed search to chatV2Conversations and skips search when empty or whitespace', async () => {
+        await transport.connect(ME);
+        const callsBefore = backend.count('GetChatV2Conversations');
+
+        await transport.listConversations({ search: '' });
+        await transport.listConversations({ search: '   ' });
+        expect(backend.count('GetChatV2Conversations')).toBe(callsBefore);
+
+        const matched = conversation({ id: 'conv-match', channel: 'ORDER', orderId: 'o-99' });
+
+        backend.on('GetChatV2Conversations', () => ok('chatV2Conversations', { items: [matched], nextCursor: null }));
+        const results = await transport.listConversations({ search: '  CNL-99  ' });
+
+        expect(results).toHaveLength(1);
+        expect(results[0]).toMatchObject({ id: 'ORDER-o-99', remoteId: 'conv-match' });
+        expect(backend.last('GetChatV2Conversations').variables.input).toEqual({
+            audience: 'STAFF',
+            filter: 'ALL',
+            limit: 50,
+            search: 'CNL-99',
+        });
+
+        await transport.listConversations({ search: 'x'.repeat(255) });
+        expect(backend.last('GetChatV2Conversations').variables.input?.['search']).toBe('x'.repeat(254));
     });
 
     it('marks done against the latest saved message and refreshes the conversation', async () => {
@@ -1424,6 +1546,7 @@ describe('ChatV2Transport for staff', () => {
 describe('toChatV2Error', () => {
     it.each([
         ['CHAT_V2_DISABLED', '', 'chatUnavailable'],
+        ['CHAT_MIGRATING', '', 'migrating'],
         ['UNAUTHENTICATED', '', 'signedOut'],
         ['FORBIDDEN', 'Order chat starts after payment.', 'orderUnpaid'],
         ['FORBIDDEN', 'That Order is not available in this chat.', 'orderUnavailable'],

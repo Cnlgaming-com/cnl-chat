@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0 - 2026-12-11
+
+- Imported TalkJS history (`LEGACY_FILE` attachments): `ATTACHMENT_FIELDS` now reads `kind`,
+  `fileName`, and `available`. `LEGACY_FILE` attachments render as download-only file chips (with
+  `download` and `rel="noopener noreferrer"`) and never as inline images; unavailable files
+  (`available === false`, null `originalUrl`) are kept and shown as a non-link "File no longer
+  available" chip with the file name. Messages mixing images and legacy files show both.
+- `CHAT_MIGRATING` error handling: added `migrating` to `ChatFailureReason` and
+  `ChatConnectionStatus`, mapped `CHAT_MIGRATING` to `migrating` in `toChatV2Error`, and added
+  "Chat is moving, back in a few minutes." copy (`chatMigrating` / `failureMigrating`). Shown in
+  `ChatBox`, `ChatInbox`, and as a send failure message, with retry always available.
+- Staff direct conversation lookup: `ChatV2Transport.openConversation` now uses
+  `chatV2StaffConversation` for `orderId` (`ORDER`) and `customerId` (`GENERAL`) instead of
+  scanning the inbox, throwing `notStarted` when none exists. `ChatOpenParams` and `ChatBoxProps`
+  gain optional `customerId`.
+- Staff inbox search: `ChatTransport.listConversations(params?: { search?: string })` passes
+  `search` (trimmed, up to 254 chars) to `chatV2Conversations`, falling back to the normal inbox
+  when empty. `ChatInbox` adds a debounced/submit search input ("Order code or email") with clear
+  support for staff.
+
 ## 0.5.1 - 2026-12-10
 
 - A photo that already fits is sent as it is, without decoding or re-encoding it: a JPEG or WebP

@@ -1,7 +1,8 @@
-import type { ChatConversation, ChatMessage, ChatUser } from './chat.type.ts';
+import type { ChatConversation, ChatFailureReason, ChatMessage, ChatUser } from './chat.type.ts';
 
 export interface ChatThreadState {
     status: 'loading' | 'ready' | 'error';
+    loadFailure?: ChatFailureReason;
     messages: ChatMessage[];
     hasMore: boolean;
     isLoadingOlder: boolean;
@@ -14,7 +15,7 @@ export interface ChatThreadState {
 export type ChatThreadAction
     = | { type: 'load-start' }
         | { type: 'load-success'; messages: ChatMessage[]; hasMore: boolean; unreadAnchorId?: string }
-        | { type: 'load-error' }
+        | { type: 'load-error'; reason?: ChatFailureReason }
         | { type: 'older-start' }
         | { type: 'older-success'; messages: ChatMessage[]; hasMore: boolean }
         | { type: 'older-error' }
@@ -56,16 +57,20 @@ function upsertMessage(messages: ChatMessage[], incoming: ChatMessage): ChatMess
 
 export function threadReducer(state: ChatThreadState, action: ChatThreadAction): ChatThreadState {
     switch (action.type) {
-        case 'load-start':
-            return { ...state, status: 'loading' };
+        case 'load-start': {
+            const { loadFailure: _loadFailure, ...rest } = state;
+
+            return { ...rest, status: 'loading' };
+        }
         case 'load-success': {
             // Keep what arrived while loading (live messages, sends started early by drop or paste),
             // but let the loaded copy win for anything the page already has.
             const loadedIds = new Set(action.messages.map(message => message.id));
             const extra = state.messages.filter(message => !loadedIds.has(message.id));
+            const { loadFailure: _loadFailure, ...rest } = state;
 
             return {
-                ...state,
+                ...rest,
                 status: 'ready',
                 messages: extra.reduce(upsertMessage, sortByCreatedAt(action.messages)),
                 hasMore: action.hasMore,
@@ -73,7 +78,11 @@ export function threadReducer(state: ChatThreadState, action: ChatThreadAction):
             };
         }
         case 'load-error':
-            return { ...state, status: 'error' };
+            return {
+                ...state,
+                status: 'error',
+                ...(action.reason ? { loadFailure: action.reason } : {}),
+            };
         case 'older-start':
             return { ...state, isLoadingOlder: true };
         case 'older-success': {

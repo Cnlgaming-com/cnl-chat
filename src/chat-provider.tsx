@@ -189,7 +189,9 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
             })
             .catch((error: unknown) => {
                 if (!cancelled) {
-                    setConnection(getFailureReason(error) === 'chatUnavailable' ? 'unavailable' : 'failed');
+                    const reason = getFailureReason(error);
+
+                    setConnection(reason === 'chatUnavailable' ? 'unavailable' : reason === 'migrating' ? 'migrating' : 'failed');
                 }
             });
 

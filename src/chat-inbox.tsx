@@ -1,13 +1,14 @@
 'use client';
 
 import { Avatar, Badge, Empty, Input, Segmented, Spin, Switch } from 'antd';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import type { ChatConversation, ChatConversationKind } from './chat.type.ts';
+import type { ChatConversation, ChatConversationKind, ChatFailureReason } from './chat.type.ts';
 
 import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
+import { getFailureReason } from './chat-transport.error.ts';
 import { ChatWindow } from './chat-window.tsx';
 import { filterConversations } from './chat.util.ts';
 
@@ -128,13 +129,70 @@ export function ChatInbox({
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
     const [selectedId, setSelectedId] = useState<string | null>(null);
+    const [picked, setPicked] = useState<ChatConversation | null>(null);
     const [filter, setFilter] = useState<InboxFilter>('all');
     const [query, setQuery] = useState('');
-    const visible = useMemo(() => filterConversations(conversations, kind ?? filter, query), [conversations, kind, filter, query]);
-    const selected = conversations.find(conversation => conversation.id === selectedId);
+    const [searchResults, setSearchResults] = useState<ChatConversation[] | null>(null);
+    const [searchFailure, setSearchFailure] = useState<ChatFailureReason | 'unknown' | null>(null);
+    const searchSeqRef = useRef(0);
+    const baseList = searchResults ?? conversations;
+    const visible = useMemo(
+        () => filterConversations(baseList, kind ?? filter, searchResults ? '' : query),
+        [baseList, kind, filter, searchResults, query],
+    );
+    const selected = conversations.find(conversation => conversation.id === selectedId)
+        ?? searchResults?.find(conversation => conversation.id === selectedId)
+        ?? (picked?.id === selectedId ? picked : undefined);
     const meId = me?.id;
     const firstVisibleId = visible[0]?.id;
     const shownRef = useRef<{ id: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ id: null, callback: onConversationSelected });
+
+    const runServerSearch = useCallback((raw: string) => {
+        const trimmed = raw.trim();
+        const seq = ++searchSeqRef.current;
+
+        if (!trimmed) {
+            setSearchResults(null);
+            setSearchFailure(null);
+
+            return;
+        }
+
+        setSearchFailure(null);
+        transport.listConversations({ search: trimmed })
+            .then((results) => {
+                if (searchSeqRef.current === seq) {
+                    setSearchResults(results);
+                    setSearchFailure(null);
+                }
+            })
+            .catch((error: unknown) => {
+                if (searchSeqRef.current === seq) {
+                    setSearchResults([]);
+                    setSearchFailure(getFailureReason(error) ?? 'unknown');
+                }
+            });
+    }, [transport]);
+
+    useEffect(() => {
+        if (openGeneral) {
+            return;
+        }
+        const trimmed = query.trim();
+
+        if (!trimmed) {
+            searchSeqRef.current += 1;
+            // eslint-disable-next-line react-hooks/set-state-in-effect
+            setSearchResults(null);
+            setSearchFailure(null);
+
+            return;
+        }
+
+        const timer = setTimeout(() => runServerSearch(trimmed), 300);
+
+        return () => clearTimeout(timer);
+    }, [openGeneral, query, runServerSearch]);
 
     useEffect(() => {
         shownRef.current.callback = onConversationSelected;
@@ -199,10 +257,12 @@ export function ChatInbox({
         };
     }, [transport, meId, connection, openGeneral]);
 
-    if (connection === 'failed' || connection === 'unavailable') {
+    if (connection === 'failed' || connection === 'unavailable' || connection === 'migrating') {
+        const messageKey = connection === 'unavailable' ? 'chatUnavailable' : connection === 'migrating' ? 'chatMigrating' : 'loadFailed';
+
         return (
             <div style={themeStyle} className={`flex h-full flex-col items-center justify-center gap-3 bg-(--cnl-chat-surface) text-(--cnl-chat-text) ${className}`}>
-                <div className="font-medium">{text(connection === 'unavailable' ? 'chatUnavailable' : 'loadFailed')}</div>
+                <div className="font-medium">{text(messageKey)}</div>
                 <button type="button" onClick={retryConnection} className="cursor-pointer rounded-lg border-none bg-(--cnl-chat-accent) px-6 py-2 font-medium text-white">
                     {text('retry')}
                 </button>
@@ -225,6 +285,17 @@ export function ChatInbox({
                 {isClassic && (
                     <div className="flex shrink-0 flex-col gap-2 border-0 border-b border-solid border-(--cnl-chat-border) bg-(--cnl-chat-composer-bg) px-4 py-3.5">
                         <DesktopAlertSwitch />
+                        {!openGeneral && (
+                            <Input
+                                size="small"
+                                allowClear
+                                aria-label={text('conversationSearchStaff')}
+                                placeholder={text('conversationSearchStaff')}
+                                value={query}
+                                onChange={event => setQuery(event.target.value)}
+                                onPressEnter={() => runServerSearch(query)}
+                            />
+                        )}
                         {!kind && (
                             <Segmented<InboxFilter>
                                 block
@@ -246,10 +317,15 @@ export function ChatInbox({
                         <Input
                             size="small"
                             allowClear
-                            aria-label={text('conversationSearch')}
-                            placeholder={text('conversationSearch')}
+                            aria-label={text(openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
+                            placeholder={text(openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
                             value={query}
                             onChange={event => setQuery(event.target.value)}
+                            onPressEnter={() => {
+                                if (!openGeneral) {
+                                    runServerSearch(query);
+                                }
+                            }}
                         />
                         {!kind && (
                             <Segmented<InboxFilter>
@@ -267,25 +343,42 @@ export function ChatInbox({
                     </div>
                 )}
                 <div className="min-h-0 flex-1 overflow-y-auto">
-                    {visible.length === 0
-                        ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text('conversationEmpty')} />
-                        : visible.map(conversation => (
-                                <ConversationRow
-                                    key={conversation.id}
-                                    conversation={conversation}
-                                    isSelected={conversation.id === selectedId}
-                                    onSelect={() => {
-                                        setSelectedId(conversation.id);
-                                        onSelectConversation?.(conversation);
-                                    }}
-                                />
-                            ))}
+                    {searchFailure === 'migrating'
+                        ? (
+                                <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center text-(--cnl-chat-text)">
+                                    <div className="font-medium">{text('chatMigrating')}</div>
+                                    <button type="button" onClick={() => runServerSearch(query)} className="cursor-pointer rounded-lg border-none bg-(--cnl-chat-accent) px-6 py-2 font-medium text-white">
+                                        {text('retry')}
+                                    </button>
+                                </div>
+                            )
+                        : visible.length === 0
+                            ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text('conversationEmpty')} />
+                            : visible.map(conversation => (
+                                    <ConversationRow
+                                        key={conversation.id}
+                                        conversation={conversation}
+                                        isSelected={conversation.id === selectedId}
+                                        onSelect={() => {
+                                            setSelectedId(conversation.id);
+                                            setPicked(conversation);
+                                            onSelectConversation?.(conversation);
+                                        }}
+                                    />
+                                ))}
                 </div>
             </nav>
 
             <div className={`min-h-0 min-w-0 flex-1 ${isClassic ? 'overflow-hidden rounded-lg border border-solid border-(--cnl-chat-border)' : ''} ${selected ? 'block' : 'hidden md:block'}`}>
                 {selected && (
-                    <ChatWindow key={selected.id} conversation={selected} onBack={() => setSelectedId(null)} />
+                    <ChatWindow
+                        key={selected.id}
+                        conversation={selected}
+                        onBack={() => {
+                            setSelectedId(null);
+                            setPicked(null);
+                        }}
+                    />
                 )}
             </div>
         </div>

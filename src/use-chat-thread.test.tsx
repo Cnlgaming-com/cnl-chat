@@ -363,4 +363,16 @@ describe('useChatThread', () => {
         await waitFor(() => expect(result.current.status).toBe('ready'));
         expect(spy).toHaveBeenCalledTimes(2);
     });
+
+    it('records loadFailure when listMessages rejects with a ChatTransportError', async () => {
+        vi.spyOn(transport, 'listMessages').mockRejectedValueOnce(new ChatTransportError('migrating'));
+        const { result } = renderHook(() => useChatThread(conversation), { wrapper });
+
+        await waitFor(() => expect(result.current.status).toBe('error'));
+        expect(result.current.loadFailure).toBe('migrating');
+
+        act(() => result.current.retryLoad());
+        await waitFor(() => expect(result.current.status).toBe('ready'));
+        expect(result.current.loadFailure).toBeUndefined();
+    });
 });

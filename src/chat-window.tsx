@@ -279,7 +279,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
 
             {thread.status === 'error' && (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
-                    <div className="font-medium">{text('loadFailed')}</div>
+                    <div className="font-medium">{text(thread.loadFailure === 'migrating' ? 'chatMigrating' : 'loadFailed')}</div>
                     <Button type="primary" onClick={thread.retryLoad} className="bg-(--cnl-chat-accent)!">{text('retry')}</Button>
                 </div>
             )}

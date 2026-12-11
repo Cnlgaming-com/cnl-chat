@@ -148,18 +148,23 @@ function ChatImages({ images }: { images: ChatAttachment[] }) {
 
 function ChatFile({ attachment }: { attachment: ChatAttachment }) {
     const { text } = useChatText();
+    const isUnavailable = attachment.available === false || !isSafeAttachmentUrl(attachment.url);
+    const sizeLabel = attachment.size > 0 ? formatFileSize(attachment.size) : '';
+    const subtitle = attachment.available === false
+        ? (sizeLabel ? `${sizeLabel} · ${text('fileUnavailable')}` : text('fileUnavailable'))
+        : formatFileSize(attachment.size);
     const content = (
         <>
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-black/25 text-lg"><FileOutlined /></span>
             <span className="min-w-0">
                 <span className="block truncate font-medium">{attachment.name}</span>
-                <span className="block text-xs opacity-75">{formatFileSize(attachment.size)}</span>
+                <span className="block text-xs opacity-75">{subtitle}</span>
             </span>
         </>
     );
 
-    if (!isSafeAttachmentUrl(attachment.url)) {
-        return <span className="flex items-center gap-2">{content}</span>;
+    if (isUnavailable) {
+        return <span className={`flex items-center gap-2 ${attachment.available === false ? 'opacity-80' : ''}`}>{content}</span>;
     }
 
     return (
@@ -254,12 +259,20 @@ interface ChatMessageContentProps {
 export function ChatMessageContent({ message, query }: ChatMessageContentProps) {
     const { attachment, location, uploadProgress, delivery } = message;
     const isUploading = delivery === 'sending' && uploadProgress !== undefined && uploadProgress < 100;
-    const images = message.attachments?.length ? message.attachments : attachment ? [attachment] : [];
+    const allAttachments = message.attachments?.length ? message.attachments : attachment ? [attachment] : [];
+    const images = message.kind === 'image' ? allAttachments.filter(item => item.kind !== 'file') : [];
+    const files = (message.kind === 'file' || message.kind === 'image')
+        ? allAttachments.filter(item => item.kind === 'file' || (message.kind === 'file' && !item.kind))
+        : [];
 
     return (
         <>
-            {message.kind === 'image' && images.length > 0 && <ChatImages images={images} />}
-            {message.kind === 'file' && attachment && <ChatFile attachment={attachment} />}
+            {images.length > 0 && <ChatImages images={images} />}
+            {files.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                    {files.map(file => <ChatFile key={file.id ?? `${file.name}-${file.url}`} attachment={file} />)}
+                </div>
+            )}
             {message.kind === 'voice' && attachment && <ChatVoice attachment={attachment} />}
             {message.kind === 'location' && location && <ChatLocationCard {...location} />}
             {isUploading && <UploadProgress percent={uploadProgress} />}

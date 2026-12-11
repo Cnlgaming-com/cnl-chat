@@ -151,6 +151,18 @@ describe('threadReducer', () => {
 
         expect(threadReducer(loaded, { type: 'upsert', message: message('b', '2026-11-01T10:00:00Z') }).unreadAnchorId).toBe('a');
     });
+
+    it('stores loadFailure on load-error and clears it on load-start', () => {
+        const failed = threadReducer(createThreadState(), { type: 'load-error', reason: 'migrating' });
+
+        expect(failed.status).toBe('error');
+        expect(failed.loadFailure).toBe('migrating');
+
+        const reloading = threadReducer(failed, { type: 'load-start' });
+
+        expect(reloading.status).toBe('loading');
+        expect(reloading.loadFailure).toBeUndefined();
+    });
 });
 
 describe('upsertConversation', () => {

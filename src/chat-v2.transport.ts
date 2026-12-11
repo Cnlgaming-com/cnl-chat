@@ -29,6 +29,7 @@ import type {
     ChatV2ReplyPreview,
     ChatV2ScopeInput,
     ChatV2Signal,
+    ChatV2StaffConversationInput,
 } from './chat-v2.operations.ts';
 
 import { withMyReaction } from './chat.util.ts';
@@ -46,6 +47,7 @@ import {
     GET_MESSAGES,
     GET_MESSAGES_1C,
     GET_MESSAGES_BY_IDS,
+    GET_STAFF_CONVERSATION,
     INBOX_UPDATES,
     MARK_DONE,
     MARK_READ,
@@ -76,8 +78,6 @@ const EPOCH = new Date(0).toISOString();
 const MAX_PAGE = 50;
 const LIVE_PAGE = 30;
 const INBOX_PAGE = 50;
-/** Staff look for an Order's conversation this many inbox pages deep (newest first). */
-const ORDER_SEARCH_PAGES = 10;
 /** A refetch pages back at most this far looking for the last message it has seen. */
 const CATCH_UP_PAGES = 10;
 /** The backend closes the socket with this when the page's Origin isn't allowed. */
@@ -252,6 +252,8 @@ export function toChatV2Error(code: unknown, message = ''): ChatTransportError {
     switch (String(code ?? '')) {
         case 'CHAT_V2_DISABLED':
             return new ChatTransportError('chatUnavailable', message);
+        case 'CHAT_MIGRATING':
+            return new ChatTransportError('migrating', message);
         case 'UNAUTHENTICATED':
             return new ChatTransportError('signedOut', message);
         case 'FORBIDDEN':
@@ -497,22 +499,62 @@ export class ChatV2Transport implements ChatTransport {
         };
     }
 
-    async listConversations(): Promise<ChatConversation[]> {
+    async listConversations(params?: { search?: string }): Promise<ChatConversation[]> {
+        const search = params?.search?.trim().slice(0, 254);
+
+        if (search && this.isStaff) {
+            const generation = this.generation;
+            const data = await this.request(GET_CONVERSATIONS, {
+                input: { audience: this.audience, filter: 'ALL', limit: INBOX_PAGE, search },
+            });
+            const page = this.unwrap(data.chatV2Conversations);
+
+            return page.items.map((remote) => {
+                const scope = this.scopeForRemote(remote);
+
+                if (generation === this.generation) {
+                    scope.remote = remote;
+                }
+
+                return this.toConversation(scope);
+            });
+        }
+
         return [...this.scopes.values()]
             .filter(scope => !this.isStaff || scope.remoteId)
             .map(scope => this.toConversation(scope));
     }
 
     async openConversation(params: ChatOpenParams): Promise<ChatConversation> {
-        // Staff can't look a conversation up by Order, only find it in the inbox.
-        if (this.isStaff && params.orderId && !params.conversationId) {
-            const remoteId = await this.findOrderConversation(params.orderId);
+        if (this.isStaff && !params.conversationId && (params.orderId || params.customerId)) {
+            const generation = this.generation;
+            const input: ChatV2StaffConversationInput = params.orderId
+                ? { audience: this.audience, channel: 'ORDER', orderId: params.orderId }
+                : { audience: this.audience, channel: 'GENERAL', customerId: params.customerId! };
+            const data = await this.request(GET_STAFF_CONVERSATION, { input });
+            const remote = this.unwrapNullable(data.chatV2StaffConversation);
 
-            if (!remoteId) {
-                throw new ChatTransportError('notStarted', `No conversation yet for Order ${params.orderId}.`);
+            if (!remote) {
+                throw new ChatTransportError('notStarted', params.orderId
+                    ? `No conversation yet for Order ${params.orderId}.`
+                    : `No conversation yet for customer ${params.customerId}.`);
             }
 
-            return this.openConversation({ ...params, conversationId: remoteId });
+            const scope = this.scopeForRemote(remote);
+
+            if (params.orderCode) {
+                scope.orderCode = params.orderCode;
+            }
+            if (generation === this.generation) {
+                scope.remote = remote;
+                this.ensureLive(scope);
+                this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+                if (!this.mediaLoaded && scope.remoteId) {
+                    await this.loadMediaCapabilities(this.scopeInput(scope));
+                }
+            }
+
+            return this.toConversation(scope);
         }
 
         const scope = this.scopeFor(params);
@@ -895,40 +937,6 @@ export class ChatV2Transport implements ChatTransport {
         };
     }
 
-    /** Staff: the backend id of an Order's conversation, looked up in the inbox (newest first). */
-    private async findOrderConversation(orderId: string): Promise<string | undefined> {
-        const known = [...this.scopes.values()].find(scope => scope.orderId === orderId && scope.remoteId);
-
-        if (known) {
-            return known.remoteId;
-        }
-
-        const generation = this.generation;
-        let cursor: string | undefined;
-
-        for (let page = 0; page < ORDER_SEARCH_PAGES; page += 1) {
-            const data = await this.request(GET_CONVERSATIONS, {
-                input: { audience: this.audience, filter: 'ALL', limit: INBOX_PAGE, ...(cursor ? { cursor } : {}) },
-            });
-            const result = this.unwrap(data.chatV2Conversations);
-            const match = result.items.find(item => item.channel === 'ORDER' && item.orderId === orderId);
-
-            if (match) {
-                if (generation === this.generation) {
-                    this.scopeForRemote(match).remote = match;
-                }
-
-                return match.id;
-            }
-            if (!result.nextCursor) {
-                return undefined;
-            }
-            cursor = result.nextCursor;
-        }
-
-        return undefined;
-    }
-
     private emit(event: ChatEvent): void {
         this.listeners.forEach(listener => listener(event));
     }
@@ -1215,6 +1223,21 @@ export class ChatV2Transport implements ChatTransport {
         const attachments = item.attachments.flatMap((attachment): ChatAttachment[] => {
             const url = this.resolveApiUrl(attachment.originalUrl);
 
+            if (attachment.kind === 'LEGACY_FILE') {
+                const available = attachment.available !== false && !!url;
+
+                return [{
+                    id: attachment.id,
+                    kind: 'file',
+                    url: available ? url : '',
+                    name: attachment.fileName || 'File',
+                    size: attachment.byteSize ?? 0,
+                    mimeType: attachment.mime ?? 'application/octet-stream',
+                    available,
+                    isProtected: true,
+                }];
+            }
+
             return url
                 ? [{
                         id: attachment.id,
@@ -1228,15 +1251,19 @@ export class ChatV2Transport implements ChatTransport {
                     }]
                 : [];
         });
+        const hasImages = attachments.some(attachment => attachment.kind !== 'file');
+        const hasFiles = attachments.some(attachment => attachment.kind === 'file');
+        const kind: ChatMessage['kind'] = hasImages ? 'image' : hasFiles ? 'file' : 'text';
 
         return {
             id: item.id,
             conversationId: scope.key,
             senderId: isMine ? me.id : item.authorId,
             senderName: item.authorName ?? (isMine ? me.name : this.peer.name),
-            kind: attachments.length > 0 ? 'image' : 'text',
+            kind,
             text: item.body,
             ...(attachments.length > 0 ? { attachments } : {}),
+            ...(kind === 'file' && attachments.length === 1 ? { attachment: attachments[0] } : {}),
             ...(item.replyTo ? { replyTo: this.toReplyPreview(item.replyTo) } : {}),
             reactions: toReactions(item.reactions),
             createdAt: new Date(item.sentAt).toISOString(),

@@ -16,6 +16,7 @@ export interface ChatBoxProps {
     orderId?: string;
     skipUpdateOrder?: boolean;
     orderCode?: string;
+    customerId?: string;
     autoFocus?: boolean;
     headerActions?: React.ReactNode;
 }
@@ -33,7 +34,7 @@ function DefaultLoginPrompt() {
 }
 
 /** Same props as `ChatSupport`, so moving a surface to the new chat is a one-line swap. */
-export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFocus, headerActions }: ChatBoxProps) {
+export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, customerId, autoFocus, headerActions }: ChatBoxProps) {
     const { transport, me, connection, retryConnection, loginPrompt, appearance } = useChat();
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
@@ -57,6 +58,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
         transport.openConversation({
             ...(orderId ? { orderId } : {}),
             ...(orderCode ? { orderCode } : {}),
+            ...(customerId ? { customerId } : {}),
             ...(skipUpdateOrder ? { skipUpdateOrder } : {}),
         })
             .then((opened) => {
@@ -73,17 +75,20 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, autoFo
         return () => {
             cancelled = true;
         };
-    }, [transport, meId, connection, orderId, orderCode, skipUpdateOrder, openAttempt]);
+    }, [transport, meId, connection, orderId, orderCode, customerId, skipUpdateOrder, openAttempt]);
 
     if (!me) {
         return <div style={themeStyle} className={`${frameClass} w-full ${className ?? ''}`}>{loginPrompt ?? <DefaultLoginPrompt />}</div>;
     }
 
-    if (connection === 'failed' || connection === 'unavailable' || openFailure) {
+    if (connection === 'failed' || connection === 'unavailable' || connection === 'migrating' || openFailure) {
         let message = text('loadFailed');
 
         if (connection === 'unavailable') {
             message = text('chatUnavailable');
+        }
+        else if (connection === 'migrating' || openFailure === 'migrating') {
+            message = text('chatMigrating');
         }
         else if (openFailure === 'notStarted') {
             message = text('failureNotStarted');
