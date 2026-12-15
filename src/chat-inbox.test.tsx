@@ -266,7 +266,7 @@ describe('ChatInbox', () => {
             await screen.findByText('ORD-1');
             expect(screen.queryByText('ORD-2')).toBeNull();
 
-            const box = screen.getByLabelText('Search order, email or name');
+            const box = screen.getByLabelText('Order code or email');
 
             fireEvent.change(box, { target: { value: 'ORD-900' } });
             await screen.findByText('ORD-900');

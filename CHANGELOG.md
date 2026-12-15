@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1 - 2026-12-15
+
+- The staff inbox search box now reads "Order code or email" (`conversationSearchAll`). The backend
+  matches a whole Order code or a customer's full email (any letter case); the start of a code or
+  email, and names, find nothing, so the 0.7.0 wording promised too much. Nothing else changed.
+
 ## 0.7.0 - 2026-12-15
 
 Needs backend release 1D for the new parts. `chatV2Capabilities` turns each one on; a backend

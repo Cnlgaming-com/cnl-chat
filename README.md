@@ -10,13 +10,13 @@ No token needed. Each version is a file on the repository's GitHub Releases, so 
 (pin the exact version, as with any other dependency):
 
 ```sh
-pnpm add "@cnlgaming-com/cnl-chat@https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.7.0/cnlgaming-com-cnl-chat-0.7.0.tgz"
+pnpm add "@cnlgaming-com/cnl-chat@https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.7.1/cnlgaming-com-cnl-chat-0.7.1.tgz"
 ```
 
 The app's `package.json` then reads:
 
 ```json
-"@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.7.0/cnlgaming-com-cnl-chat-0.7.0.tgz"
+"@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.7.1/cnlgaming-com-cnl-chat-0.7.1.tgz"
 ```
 
 The lockfile records the file's checksum, so an install fails rather than taking a changed file. The
