@@ -62,7 +62,7 @@ interface ChatMessageListProps extends ChatMessageHandlers {
 export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget, onBottomChange, ...handlers }: ChatMessageListProps) {
     const { text, locale } = useChatText();
     const isClassic = useChat().appearance === 'classic';
-    const { messages, hasMore, isLoadingOlder, unreadAnchorId, typingUsers, peerLastReadAt, loadOlder } = thread;
+    const { messages, hasMore, isLoadingOlder, unreadAnchorId, typingUsers, peerLastReadAt, peerLastReadSequence, loadOlder } = thread;
     const scrollRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
     const isStuckRef = useRef(true);
@@ -285,6 +285,7 @@ export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget,
                                 isGroupEnd={item.isGroupEnd}
                                 isHighlighted={highlightedId === item.message.id}
                                 peerLastReadAt={peerLastReadAt}
+                                peerLastReadSequence={peerLastReadSequence}
                                 meId={meId}
                                 query={query}
                                 {...handlers}

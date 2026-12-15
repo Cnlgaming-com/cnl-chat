@@ -68,6 +68,8 @@ class FakeBackend {
 
     constructor() {
         this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
+        // Before release 1D, unless a test turns it on.
+        this.on('GetChatV2CapabilitiesFull', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "staffStart" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
             uploadAvailable: true,
             formats: ['JPEG', 'PNG'],
@@ -1248,6 +1250,62 @@ describe('ChatV2Transport', () => {
     });
 });
 
+describe('ChatV2Transport for a customer with release 1D', () => {
+    let backend: FakeBackend;
+    let ws: FakeWs;
+    let events: ChatEvent[];
+    let transport: ChatV2Transport;
+    let unread: { unreadCount: number; unreadCountCapped: boolean; items: Array<Record<string, unknown>> };
+
+    beforeEach(async () => {
+        backend = new FakeBackend();
+        ws = new FakeWs();
+        events = [];
+        unread = { unreadCount: 0, unreadCountCapped: false, items: [] };
+        backend.on('GetChatV2CapabilitiesFull', () => ok('chatV2Capabilities', { reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: false, inboxSearch: false, readReceipts: true, customerUnread: true }));
+        backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', null));
+        backend.on('GetChatV2CustomerUnread', () => ok('chatV2CustomerUnread', unread));
+        transport = new ChatV2Transport({ graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://api.test/graphql', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create, sleep: async () => undefined });
+        transport.subscribe(event => events.push(event));
+        await transport.connect(ME);
+        await flush();
+    });
+
+    afterEach(() => transport.disconnect());
+
+    it('reports unread messages over all chats, also in ones not opened here, and follows live hints', async () => {
+        expect(ws.active[0]?.payload.variables).toEqual({ audience: 'CUSTOMER' });
+        expect(events).toContainEqual({ type: 'unread', unread: { total: 0, isCapped: false, conversations: [] } });
+
+        unread = { unreadCount: 2, unreadCountCapped: false, items: [{ conversationId: 'conv-order', channel: 'ORDER', orderId: 'o-7', orderCode: 'ORD-7', unreadCount: 2 }] };
+        ws.active[0]!.sink.next({ data: { chatV2CustomerInbox: { kind: 'INBOX', conversationId: 'conv-order', sequence: 's1' } } });
+        await flush();
+
+        expect(events).toContainEqual({ type: 'unread', unread: { total: 2, isCapped: false, conversations: [{ remoteId: 'conv-order', kind: 'order', orderId: 'o-7', orderCode: 'ORD-7', unreadCount: 2 }] } });
+    });
+
+    it('goes live in a chat on screen when support writes first', async () => {
+        const key = `GENERAL-${ME.id}`;
+
+        transport.watch(key);
+        await transport.listMessages(key);
+        backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', conversation()));
+        backend.on('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: [remoteMessage('hello', 's1')], nextCursor: null }));
+        unread = { unreadCount: 1, unreadCountCapped: false, items: [{ conversationId: REMOTE_ID, channel: 'GENERAL', orderId: null, orderCode: null, unreadCount: 1 }] };
+        ws.active[0]!.sink.next({ data: { chatV2CustomerInbox: { kind: 'INBOX', conversationId: REMOTE_ID, sequence: 's1' } } });
+        await flush();
+        ws.signal('LISTENER_READY');
+        await flush();
+
+        expect(events).toContainEqual({ type: 'message:new', message: expect.objectContaining({ id: 'hello', conversationId: key }) });
+    });
+
+    it('closes the unread listener on disconnect', () => {
+        transport.disconnect();
+        expect(ws.active).toHaveLength(0);
+    });
+});
+
 describe('ChatV2Transport for staff', () => {
     let backend: FakeBackend;
     let ws: FakeWs;
@@ -1317,12 +1375,28 @@ describe('ChatV2Transport for staff', () => {
         expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: 'GENERAL-conv-new', unreadCount: 1 }) });
     });
 
-    it('puts agent messages on my side and keeps the customer\'s name', async () => {
+    it('shows a teammate\'s message as theirs on my side, and keeps the customer\'s name', async () => {
+        backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+            items: [
+                remoteMessage('m1', 's1'),
+                remoteMessage('m2', 's2', { kind: 'CUSTOMER', authorId: 'cust-1', authorName: null }),
+                remoteMessage('m3', 's3', { authorId: ME.id, authorName: null }),
+                remoteMessage('m4', 's4', { authorId: 'agent-9', authorName: null }),
+            ],
+            nextCursor: null,
+        }));
         await transport.connect(ME);
 
         const { messages } = await transport.listMessages('GENERAL-conv-general');
 
-        expect(messages.map(message => [message.senderId, message.senderName])).toEqual([[ME.id, 'An'], ['cust-1', 'Customer']]);
+        expect(messages.map(message => [message.senderId, message.senderName, message.fromMySide])).toEqual([
+            ['agent-7', 'An', true],
+            ['cust-1', 'Customer', undefined],
+            [ME.id, ME.name, undefined],
+            ['agent-9', 'Agent', true],
+        ]);
+        // A teammate's name never replaces the customer's in the header.
+        expect((await transport.listConversations()).find(item => item.id === 'GENERAL-conv-general')?.participants.map(user => user.name)).toEqual([ME.name, 'Customer']);
         expect(backend.last('GetChatV2Messages').variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general' });
     });
 
@@ -1473,6 +1547,129 @@ describe('ChatV2Transport for staff', () => {
 
         await transport.listConversations({ search: 'x'.repeat(255) });
         expect(backend.last('GetChatV2Conversations').variables.input?.['search']).toBe('x'.repeat(254));
+    });
+
+    describe('with release 1D', () => {
+        const FULL = { reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: true };
+        let started: ReturnType<typeof conversation> | null;
+
+        beforeEach(() => {
+            started = null;
+            backend.on('GetChatV2CapabilitiesFull', () => ok('chatV2Capabilities', FULL));
+            backend.on('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: [], nextCursor: null }));
+            backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: inbox, nextCursor: null }));
+            backend.on('GetChatV2ConversationWithReceipts', ({ variables }) => ok('chatV2Conversation', variables.input?.['orderId']
+                ? started
+                : [...inbox, started].find(item => item?.id === variables.input?.['conversationId']) ?? null));
+            backend.on('OpenChatV2Conversation', () => {
+                started ??= conversation({ id: 'conv-started', channel: 'ORDER', orderId: 'o-new', orderCode: 'ORD-9', customerName: 'Cara', latestMessageSequence: '', lastMessageAt: null, unreadCount: 0 });
+
+                return ok('openChatV2Conversation', started);
+            });
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: 'conv-started', messageId: 'm1', sequence: 's1', sentAt: '2026-12-13T03:00:00.000Z' }));
+        });
+
+        it('opens an Order chat nobody has started without creating it, and leaves it out of the inbox', async () => {
+            await transport.connect(ME);
+
+            const opened = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORD-9' });
+
+            expect(opened).toMatchObject({ id: 'ORDER-o-new', orderCode: 'ORD-9', notStarted: true });
+            expect(opened.remoteId).toBeUndefined();
+            expect(await transport.listMessages(opened.id)).toEqual({ messages: [], hasMore: false });
+            expect(backend.count('OpenChatV2Conversation')).toBe(0);
+            expect((await transport.listConversations()).map(item => item.id)).not.toContain('ORDER-o-new');
+            // Finds it by Order directly instead of paging through the inbox.
+            expect(backend.count('GetChatV2ConversationsWithReceipts')).toBe(1);
+        });
+
+        it('creates the conversation when staff send first, then listens to it', async () => {
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-new' });
+            transport.watch('ORDER-o-new');
+
+            await transport.sendMessage({ clientId: 'local-1', conversationId: 'ORDER-o-new', kind: 'text', text: 'Please log in' });
+
+            expect(backend.last('OpenChatV2Conversation').variables.input).toEqual({ audience: 'STAFF', channel: 'ORDER', orderId: 'o-new' });
+            expect(backend.last('SendChatV2Message').variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-started' });
+            expect(ws.active.some(entry => JSON.stringify(entry.payload.variables).includes('conv-started'))).toBe(true);
+
+            await transport.sendMessage({ clientId: 'local-2', conversationId: 'ORDER-o-new', kind: 'text', text: 'again' });
+            expect(backend.count('OpenChatV2Conversation')).toBe(1);
+        });
+
+        it('creates the conversation before the first upload too', async () => {
+            backend.on('CreateChatV2ImageIntent', () => ok('createChatV2ImageIntent', { id: 'att-1', state: 'UPLOADING' }));
+            backend.on('CompleteChatV2ImageUpload', () => ok('completeChatV2ImageUpload', { id: 'att-1', state: 'READY', originalUrl: '/x' }));
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-new' });
+
+            await transport.uploadAttachment('ORDER-o-new', new File(['x'], 'a.png', { type: 'image/png' }), () => undefined);
+
+            expect(backend.last('CreateChatV2ImageIntent').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-started' });
+        });
+
+        it('explains an unpaid Order on the message, and can retry', async () => {
+            backend.on('OpenChatV2Conversation', () => graphqlError('FORBIDDEN', 'Order chat is available after payment.'));
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-new' });
+
+            const error = await transport.sendMessage({ clientId: 'local-1', conversationId: 'ORDER-o-new', kind: 'text', text: 'x' }).catch((caught: unknown) => caught);
+
+            expect(getFailureReason(error)).toBe('orderUnpaid');
+            expect(backend.count('SendChatV2Message')).toBe(0);
+        });
+
+        it('shows the customer\'s first message in an Order chat that staff have open', async () => {
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-new' });
+            transport.watch('ORDER-o-new');
+            await transport.listMessages('ORDER-o-new');
+
+            inbox = [conversation({ id: 'conv-started', channel: 'ORDER', orderId: 'o-new', unreadCount: 1 }), ...inbox];
+            backend.on('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: [remoteMessage('first', 's1', { kind: 'CUSTOMER', authorId: 'cust-1' })], nextCursor: null }));
+            ws.active[0]!.sink.next({ data: { chatV2Inbox: { kind: 'INBOX', conversationId: 'conv-started', sequence: 's1' } } });
+            await flush();
+            ws.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind: 'LISTENER_READY', conversationId: 'conv-started', sequence: null } } });
+            await flush();
+
+            expect(events).toContainEqual({ type: 'message:new', message: expect.objectContaining({ id: 'first', conversationId: 'ORDER-o-new' }) });
+        });
+
+        it('searches and pages every conversation, with names, and marks them as outside the inbox', async () => {
+            const old = conversation({ id: 'conv-old', channel: 'ORDER', orderId: 'o-old', orderCode: 'ORD-1', customerName: 'Cara', unreadCount: 3 });
+
+            await transport.connect(ME);
+            backend.on('GetChatV2ConversationsWithReceipts', ({ variables }) => ok('chatV2Conversations', variables.input?.['search'] ? { items: [old], nextCursor: 'p2' } : { items: inbox, nextCursor: null }));
+
+            const page = await transport.listConversationPage({ search: ' ORD-1 ', kind: 'order' });
+
+            expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50, channel: 'ORDER', search: 'ORD-1' });
+            expect(page.nextCursor).toBe('p2');
+            expect(page.conversations[0]).toMatchObject({ id: 'ORDER-o-old', title: 'ORD-1', orderCode: 'ORD-1', isOutsideInbox: true });
+            expect(page.conversations[0]?.participants[1]?.name).toBe('Cara');
+            expect((await transport.listConversations()).find(item => item.id === 'GENERAL-conv-general')?.isOutsideInbox).toBeUndefined();
+
+            // A new message brings it back into the inbox, so it may ring again.
+            inbox = [old, ...inbox];
+            ws.active[0]!.sink.next({ data: { chatV2Inbox: { kind: 'INBOX', conversationId: 'conv-old', sequence: 's9' } } });
+            await flush();
+            expect((await transport.listConversations()).find(item => item.id === 'ORDER-o-old')?.isOutsideInbox).toBeUndefined();
+        });
+
+        it('reloads only the conversation on a PEER_READ hint, and reports how far the customer read', async () => {
+            await transport.connect(ME);
+            await flush();
+            transport.watch('GENERAL-conv-general');
+            inbox[0] = conversation({ id: 'conv-general', peerLastReadSequence: 's5' });
+            const reads = backend.count('GetChatV2MessagesWithReactions');
+
+            ws.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind: 'PEER_READ', conversationId: 'conv-general', sequence: 's5' } } });
+            await flush();
+
+            expect(events).toContainEqual(expect.objectContaining({ type: 'read', conversationId: 'GENERAL-conv-general', sequence: 's5' }));
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(reads);
+        });
     });
 
     it('marks done against the latest saved message and refreshes the conversation', async () => {

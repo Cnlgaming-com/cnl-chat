@@ -53,7 +53,8 @@ export interface MockChatTransportOptions {
 
 export interface MockChatTransport extends ChatTransport {
     /** Preview controls. Nothing here is part of the `ChatTransport` contract. */
-    simulateIncoming: (conversationId: string, text?: string) => void;
+    /** `from` defaults to the support account; pass another person to make a group. */
+    simulateIncoming: (conversationId: string, text?: string, from?: ChatUser) => void;
     setFailSends: (shouldFail: boolean) => void;
     setFailConnect: (shouldFail: boolean) => void;
     setConnection: (status: ChatConnectionStatus) => void;
@@ -214,15 +215,15 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
         older.conversation.myLastReadAt = closed.createdAt;
     };
 
-    const simulateIncoming: MockChatTransport['simulateIncoming'] = (conversationId, text) => {
+    const simulateIncoming: MockChatTransport['simulateIncoming'] = (conversationId, text, from = SUPPORT) => {
         const thread = threadOf(conversationId);
         const reply = text ?? AUTO_REPLIES[replyIndex % AUTO_REPLIES.length] ?? '';
         replyIndex += 1;
 
-        emit({ type: 'typing', conversationId, user: SUPPORT, isTyping: true });
+        emit({ type: 'typing', conversationId, user: from, isTyping: true });
         later(() => {
-            emit({ type: 'typing', conversationId, user: SUPPORT, isTyping: false });
-            appendMessage(thread, buildMessage(conversationId, SUPPORT, reply, new Date().toISOString()), true);
+            emit({ type: 'typing', conversationId, user: from, isTyping: false });
+            appendMessage(thread, buildMessage(conversationId, from, reply, new Date().toISOString()), true);
         }, typingMs);
     };
 

@@ -60,11 +60,17 @@ export interface ChatMessageHandlers {
     onJump: (messageId: string) => void;
 }
 
-function DeliveryTicks({ message, isRead }: { message: ChatMessage; isRead: boolean }) {
+/** Ticks on every message from my side (mine or a teammate's), and the word too on the last of each group. */
+function DeliveryStatus({ message, isRead, showLabel, onMine }: { message: ChatMessage; isRead: boolean; showLabel: boolean; onMine: boolean }) {
     const { text } = useChatText();
 
     if (message.delivery === 'sending') {
-        return <ClockCircleOutlined aria-label={text('sendingTick')} className="text-[10px]" />;
+        return (
+            <span className="inline-flex items-center gap-0.5">
+                <ClockCircleOutlined aria-label={text('sendingTick')} className="text-[10px]" />
+                {showLabel && <span aria-hidden>{text('sendingTick')}</span>}
+            </span>
+        );
     }
     if (message.delivery === 'failed') {
         return null;
@@ -74,11 +80,17 @@ function DeliveryTicks({ message, isRead }: { message: ChatMessage; isRead: bool
         <span
             role="img"
             aria-label={text(isRead ? 'readTick' : 'sentTick')}
+            title={text(isRead ? 'readTick' : 'sentTickHint')}
             data-testid={isRead ? 'tick-read' : 'tick-sent'}
-            className={`inline-flex text-[10px] ${isRead ? 'text-(--cnl-chat-accent)' : ''}`}
+            // My bubble can be the accent colour itself (classic), so use a colour made for it. A
+            // teammate's bubble is light, where that colour would fade: bold is enough there.
+            className={`inline-flex items-center gap-0.5 text-[10px] ${isRead ? `font-semibold ${onMine ? 'text-(--cnl-chat-mine-name)' : ''}` : ''}`}
         >
-            <CheckOutlined />
-            {isRead && <CheckOutlined className="-ml-1.5" />}
+            <span className="inline-flex">
+                <CheckOutlined />
+                {isRead && <CheckOutlined className="-ml-1.5" />}
+            </span>
+            {showLabel && <span aria-hidden>{text(isRead ? 'readTick' : 'sentTick')}</span>}
         </span>
     );
 }
@@ -90,6 +102,7 @@ interface ChatMessageBubbleProps extends ChatMessageHandlers {
     isGroupEnd: boolean;
     isHighlighted: boolean;
     peerLastReadAt?: string | undefined;
+    peerLastReadSequence?: string | undefined;
     meId: string;
     query?: string | undefined;
 }
@@ -101,6 +114,7 @@ function ChatMessageBubbleComponent({
     isGroupEnd,
     isHighlighted,
     peerLastReadAt,
+    peerLastReadSequence,
     meId,
     query,
     onReply,
@@ -207,7 +221,7 @@ function ChatMessageBubbleComponent({
                     <div className="mt-0.5 flex items-center justify-end gap-1 text-[10px] leading-none opacity-75">
                         {message.editedAt && !isDeleted && <span>{text('edited')}</span>}
                         <time dateTime={message.createdAt}>{time}</time>
-                        {isMine && !isDeleted && <DeliveryTicks message={message} isRead={isReadByPeer(message, peerLastReadAt)} />}
+                        {(isMine || message.fromMySide) && !isDeleted && <DeliveryStatus message={message} isRead={isReadByPeer(message, peerLastReadAt, peerLastReadSequence)} showLabel={isGroupEnd} onMine={isMine} />}
                     </div>
 
                     {hasToolbar && (

@@ -5,6 +5,7 @@ import type { ChatMessage } from './chat.type.ts';
 import {
     buildTimeline,
     CHAT_MAX_ATTACHMENT_BYTES,
+    chatMembers,
     filterConversations,
     findFirstUnreadId,
     formatDuration,
@@ -31,6 +32,27 @@ function message(id: string, senderId: string, createdAt: string, extra: Partial
         ...extra,
     };
 }
+
+describe('chatMembers', () => {
+    it('lists everyone but me once, in the order they first wrote, with their latest name', () => {
+        const messages = [
+            message('1', 'customer', '2026-12-15T08:00:00Z', { senderName: 'Test Customer' }),
+            message('2', 'me', '2026-12-15T08:01:00Z'),
+            message('3', 'agent-mai', '2026-12-15T08:02:00Z', { senderName: 'Mai' }),
+            message('4', 'customer', '2026-12-15T08:03:00Z', { senderName: 'Test Customer Renamed' }),
+            message('5', 'bot', '2026-12-15T08:04:00Z', { kind: 'system', senderName: 'System' }),
+        ];
+
+        expect(chatMembers(messages, 'me')).toEqual([
+            { id: 'customer', name: 'Test Customer Renamed' },
+            { id: 'agent-mai', name: 'Mai' },
+        ]);
+    });
+
+    it('is empty when only I have written', () => {
+        expect(chatMembers([message('1', 'me', '2026-12-15T08:00:00Z')], 'me')).toEqual([]);
+    });
+});
 
 describe('buildTimeline', () => {
     it('adds a day separator per calendar day', () => {
@@ -91,6 +113,12 @@ describe('findFirstUnreadId', () => {
         expect(findFirstUnreadId(messages, 'me', '2026-11-01T10:30:00Z')).toBe('new');
     });
 
+    it('skips a teammate\'s message too', () => {
+        const withTeammate = [message('teammate', 'agent-9', '2026-11-01T10:45:00Z', { fromMySide: true }), ...messages];
+
+        expect(findFirstUnreadId(withTeammate, 'me', '2026-11-01T10:30:00Z')).toBe('new');
+    });
+
     it('returns nothing once everything is read', () => {
         expect(findFirstUnreadId(messages, 'me', '2026-11-01T13:00:00Z')).toBeUndefined();
     });
@@ -122,6 +150,15 @@ describe('isReadByPeer', () => {
         expect(isReadByPeer(sent, '2026-11-01T10:00:00Z')).toBe(true);
         expect(isReadByPeer(sent, '2026-11-01T09:59:00Z')).toBe(false);
         expect(isReadByPeer(sent)).toBe(false);
+    });
+
+    it('trusts the backend read sequence over time', () => {
+        const saved = { ...sent, sequence: '01B' };
+
+        expect(isReadByPeer(saved, undefined, '01A')).toBe(false);
+        expect(isReadByPeer(saved, undefined, '01B')).toBe(true);
+        expect(isReadByPeer(saved, '2026-11-01T12:00:00Z', '01A')).toBe(false);
+        expect(isReadByPeer(saved, undefined, '')).toBe(false);
     });
 });
 

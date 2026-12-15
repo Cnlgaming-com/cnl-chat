@@ -226,4 +226,78 @@ describe('ChatInbox', () => {
         expect(await screen.findByText('CNL-47120')).toBeTruthy();
         expect(screen.queryByText('Chat is moving, back in a few minutes.')).toBeNull();
     });
+
+    describe('with server search', () => {
+        function chat(index: number, extra: Partial<ChatConversation> = {}): ChatConversation {
+            return { id: `ORDER-${index}`, kind: 'order', title: `ORD-${index}`, participants: [ME, { id: `c${index}`, name: `Customer ${index}` }], unreadCount: 0, updatedAt: new Date(Date.UTC(2026, 10, 1) - index * 1000).toISOString(), ...extra };
+        }
+
+        function withSearch(page: NonNullable<MockChatTransport['listConversationPage']>) {
+            const emitters = new Set<Parameters<MockChatTransport['subscribe']>[0]>();
+            const subscribe = transport.subscribe;
+
+            transport.capabilities = { ...transport.capabilities, conversationSearch: true };
+            transport.listConversations = async () => [chat(1), chat(2, { notStarted: true })];
+            transport.subscribe = (listener) => {
+                const release = subscribe(listener);
+
+                emitters.add(listener);
+
+                return () => {
+                    emitters.delete(listener);
+                    release();
+                };
+            };
+            transport.listConversationPage = vi.fn<typeof page>(async (options) => {
+                const result = await page(options);
+
+                result.conversations.forEach(conversation => emitters.forEach(listener => listener({ type: 'conversation', conversation })));
+
+                return result;
+            });
+
+            return transport.listConversationPage;
+        }
+
+        it('finds an old chat the inbox has not loaded, in the classic look', async () => {
+            const page = withSearch(async ({ search }) => ({ conversations: search ? [chat(900)].filter(item => item.title === search) : [chat(1)] }));
+
+            renderInbox({ kind: 'order' }, 'classic');
+            await screen.findByText('ORD-1');
+            expect(screen.queryByText('ORD-2')).toBeNull();
+
+            const box = screen.getByLabelText('Search order, email or name');
+
+            fireEvent.change(box, { target: { value: 'ORD-900' } });
+            await screen.findByText('ORD-900');
+            expect(screen.queryByText('ORD-1')).toBeNull();
+            expect(page).toHaveBeenLastCalledWith({ search: 'ORD-900', kind: 'order' });
+
+            fireEvent.change(box, { target: { value: 'nothing' } });
+            await screen.findByText('No conversations found.');
+
+            fireEvent.change(box, { target: { value: '' } });
+            await screen.findByText('ORD-1');
+        }, 15_000);
+
+        it('loads the next page, and offers Retry when that fails', async () => {
+            let fail = true;
+
+            withSearch(async ({ cursor }) => {
+                if (cursor && fail) {
+                    fail = false;
+                    throw new Error('busy');
+                }
+
+                return cursor ? { conversations: [chat(51)] } : { conversations: [chat(1)], nextCursor: 'p2' };
+            });
+            renderInbox({ kind: 'order' }, 'classic');
+
+            fireEvent.click(await screen.findByText('Show more'));
+            fireEvent.click(await screen.findByText('Retry'));
+            await screen.findByText('ORD-51');
+            expect(screen.getByText('ORD-1')).toBeTruthy();
+            await waitFor(() => expect(screen.queryByText('Show more')).toBeNull());
+        }, 15_000);
+    });
 });

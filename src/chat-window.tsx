@@ -14,7 +14,7 @@ import { useChat } from './chat-provider.tsx';
 import { ChatSearch } from './chat-search.tsx';
 import { useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
-import { formatFileSize, isInlineImage } from './chat.util.ts';
+import { chatMembers, formatFileSize, isInlineImage } from './chat.util.ts';
 import { useChatThread } from './use-chat-thread.ts';
 
 const HEADER_BUTTON = 'text-(--cnl-chat-header-text)/80! hover:text-(--cnl-chat-header-text)! shrink-0';
@@ -93,6 +93,10 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const lastMessageId = thread.messages.at(-1)?.id;
     const isClassic = appearance === 'classic';
     const peerName = peer?.name ?? conversation.title;
+    // Shown only when more than one other person has written: a one-to-one chat looks as before.
+    const members = useMemo(() => chatMembers(thread.messages, meId), [thread.messages, meId]);
+    const memberNames = members.length > 1 ? members.map(member => member.name).join(', ') : '';
+    const membersLabel = memberNames ? text('chatMembers', { names: `${memberNames}, ${text('chatMembersYou')}` }) : '';
 
     useEffect(() => watchConversation(conversation.id), [watchConversation, conversation.id]);
 
@@ -225,12 +229,18 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                             </Avatar>
                             <div className="min-w-0 flex-1 leading-tight">
                                 <div className="truncate text-[15px] font-semibold">{conversation.title}</div>
-                                {peerName !== conversation.title && (
-                                    <div className="flex items-center gap-1 truncate text-xs">
-                                        {peerName}
-                                        <span className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
-                                    </div>
-                                )}
+                                {memberNames
+                                    ? (
+                                            <Tooltip title={membersLabel}>
+                                                <div aria-label={membersLabel} className="truncate text-xs">{memberNames}</div>
+                                            </Tooltip>
+                                        )
+                                    : peerName !== conversation.title && (
+                                        <div className="flex items-center gap-1 truncate text-xs">
+                                            {peerName}
+                                            <span className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
+                                        </div>
+                                    )}
                             </div>
                             {alertsEnabled && <AlertSettings />}
                             {headerActions}
@@ -247,10 +257,12 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                             </div>
                             <div className="min-w-0 flex-1 leading-tight">
                                 <div className="truncate text-sm font-semibold">{peer?.name ?? conversation.title}</div>
-                                {(capabilities.presence || conversation.orderCode) && (
-                                    <div className="truncate text-xs text-(--cnl-chat-muted)">
-                                        {[capabilities.presence ? text(isPeerOnline ? 'online' : 'offline') : '', conversation.orderCode ?? ''].filter(Boolean).join(' · ')}
-                                    </div>
+                                {(capabilities.presence || conversation.orderCode || memberNames) && (
+                                    <Tooltip title={membersLabel || undefined}>
+                                        <div aria-label={membersLabel || undefined} className="truncate text-xs text-(--cnl-chat-muted)">
+                                            {[capabilities.presence && !memberNames ? text(isPeerOnline ? 'online' : 'offline') : '', conversation.orderCode ?? '', memberNames].filter(Boolean).join(' · ')}
+                                        </div>
+                                    </Tooltip>
                                 )}
                             </div>
                             {capabilities.search && (

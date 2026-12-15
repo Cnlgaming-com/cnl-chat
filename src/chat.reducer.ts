@@ -8,6 +8,7 @@ export interface ChatThreadState {
     isLoadingOlder: boolean;
     typingUsers: ChatUser[];
     peerLastReadAt?: string;
+    peerLastReadSequence?: string;
     /** Frozen when the thread opens, so the divider doesn't move as messages get read. */
     unreadAnchorId?: string;
 }
@@ -24,9 +25,9 @@ export type ChatThreadAction
         | { type: 'resend'; clientId: string }
         | { type: 'remove'; clientId: string }
         | { type: 'typing'; user: ChatUser; isTyping: boolean }
-        | { type: 'read'; readAt: string };
+        | { type: 'read'; readAt?: string; sequence?: string };
 
-export function createThreadState(peerLastReadAt?: string): ChatThreadState {
+export function createThreadState({ peerLastReadAt, peerLastReadSequence }: Pick<ChatConversation, 'peerLastReadAt' | 'peerLastReadSequence'> = {}): ChatThreadState {
     return {
         status: 'loading',
         messages: [],
@@ -34,6 +35,7 @@ export function createThreadState(peerLastReadAt?: string): ChatThreadState {
         isLoadingOlder: false,
         typingUsers: [],
         ...(peerLastReadAt ? { peerLastReadAt } : {}),
+        ...(peerLastReadSequence ? { peerLastReadSequence } : {}),
     };
 }
 
@@ -129,11 +131,22 @@ export function threadReducer(state: ChatThreadState, action: ChatThreadAction):
 
             return { ...state, typingUsers: action.isTyping ? [...others, action.user] : others };
         }
-        case 'read':
-            if (state.peerLastReadAt && Date.parse(state.peerLastReadAt) >= Date.parse(action.readAt)) {
+        case 'read': {
+            // A read mark only moves forward.
+            const { readAt, sequence } = action;
+            const isNewerTime = !!readAt && !(state.peerLastReadAt && Date.parse(state.peerLastReadAt) >= Date.parse(readAt));
+            const isNewerSequence = !!sequence && !(state.peerLastReadSequence && state.peerLastReadSequence >= sequence);
+
+            if (!isNewerTime && !isNewerSequence) {
                 return state;
             }
-            return { ...state, peerLastReadAt: action.readAt };
+
+            return {
+                ...state,
+                ...(isNewerTime ? { peerLastReadAt: readAt } : {}),
+                ...(isNewerSequence ? { peerLastReadSequence: sequence } : {}),
+            };
+        }
         default:
             return state;
     }

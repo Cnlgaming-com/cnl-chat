@@ -10,13 +10,13 @@ No token needed. Each version is a file on the repository's GitHub Releases, so 
 (pin the exact version, as with any other dependency):
 
 ```sh
-pnpm add "@cnlgaming-com/cnl-chat@https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.5.0/cnlgaming-com-cnl-chat-0.5.0.tgz"
+pnpm add "@cnlgaming-com/cnl-chat@https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.7.0/cnlgaming-com-cnl-chat-0.7.0.tgz"
 ```
 
 The app's `package.json` then reads:
 
 ```json
-"@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.5.0/cnlgaming-com-cnl-chat-0.5.0.tgz"
+"@cnlgaming-com/cnl-chat": "https://github.com/Cnlgaming-com/cnl-chat/releases/download/v0.7.0/cnlgaming-com-cnl-chat-0.7.0.tgz"
 ```
 
 The lockfile records the file's checksum, so an install fails rather than taking a changed file. The
@@ -77,8 +77,18 @@ const transport = createChatV2Transport({
 ```
 
 Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps it live with
-`chatV2Inbox`. Staff can't look a conversation up by Order, so `ChatBox orderId` searches the
-inbox (up to 500 conversations deep); with none yet it says the customer hasn't started the chat.
+`chatV2Inbox`. With backend release 1D, `ChatInbox` also searches every conversation (Order code,
+email, name) and pages past the newest 50, and `ChatBox orderId` opens any paid Order's chat: if
+nobody has written yet, the first message or image from staff starts it. On an older backend
+`ChatBox orderId` looks through the inbox (up to 500 conversations deep) and says when the customer
+hasn't started the chat.
+
+Like a TalkJS group of the customer and every support agent, each conversation is shared by all
+agents. My own messages show on my side; a teammate's show under their name with `fromMySide: true`,
+so they never alert or count as unread, and still show whether the customer has read them.
+
+Conversations loaded by search, paging or Order have `isOutsideInbox: true`. Leave them out of alerts
+and unread badges, or opening an old chat looks like a new message.
 
 Staff-only transport methods:
 
@@ -114,6 +124,19 @@ Each conversation carries its backend id (`remoteId`), `orderId`, `done` and `ma
 | `alerts` | `true` | The chat's own message sound and browser notifications. Turn off when the app alerts on its own |
 | `onMessageSent` | none | Called after each message is saved |
 
+### Unread badge (storefront)
+
+`useChat().unread` is the customer's unread messages over all their chats, with the chats they are in;
+`null` when the backend doesn't say. `totalUnread` uses it when present. Put `ChatUnreadOrders` above a
+general chat so that a badge for an Order chat leads to that chat:
+
+```tsx
+const [order, setOrder] = useState<{ orderId: string; orderCode?: string } | null>(null);
+
+<ChatUnreadOrders activeOrderId={order?.orderId} onSelect={setOrder} />
+<ChatBox {...order} />
+```
+
 ### What Chat v2 supports today
 
 Text, private images (JPEG, PNG, WebP), read marks, unread counts and live updates, plus quoted
@@ -126,6 +149,11 @@ reads messages without those fields and keeps both hidden, so the package works 
   image-only one shows "Photo" (or "Photo × n").
 - **Reactions** are set-style (`active: !mine`), shown at once and rolled back if refused; a busy
   backend is asked again with the same value. Reactors are shown by name (tooltip), never by id.
+- **Receipts** (release 1D): my messages show Sent, then Read once the other side's read mark reaches
+  them. For a customer, that is any agent.
+- **Group chats** as in TalkJS: one customer with the whole support team. Every agent sees and
+  answers each chat under their own name. Once more than one other person has written, the header
+  lists them; members come from the loaded messages, and nobody is added or removed by hand.
 - **`MESSAGE_UPDATED`** reloads only the message it names (`chatV2MessagesByIds`), without paging or
   scrolling; a refetch after a lost hint also picks up changed reactions.
 - **Photos** wait in the composer and go out with the next message, with its text, up to the
@@ -141,9 +169,8 @@ reads messages without those fields and keeps both hidden, so the package works 
 Edit, delete, search, typing, presence, voice, location and files stay hidden through
 `transport.capabilities` until the backend adds them. The mock transport turns everything on.
 
-Not built yet for staff: Follow and personal notices. The inbox has no customer names (the API
-doesn't return them), so pass `conversationTitle` if the app can name a conversation. Chat v2 doesn't
-say how far the customer has read, or whether another agent has read a chat.
+Not built yet for staff: Follow and personal notices. Chat v2 doesn't say whether another agent has
+read a chat.
 
 ## Develop
 

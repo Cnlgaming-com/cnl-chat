@@ -7,7 +7,7 @@ import { createContext, use, useCallback, useEffect, useMemo, useRef, useState }
 
 import type { ChatAlertPreferences } from './chat-alert.util.ts';
 import type { ChatTranslate } from './chat-text.ts';
-import type { ChatCapabilities, ChatConnectionStatus, ChatConversation, ChatMessage, ChatTransport, ChatUser } from './chat.type.ts';
+import type { ChatCapabilities, ChatConnectionStatus, ChatConversation, ChatMessage, ChatTransport, ChatUnreadSummary, ChatUser } from './chat.type.ts';
 
 import { DEFAULT_ALERT_PREFERENCES, loadAlertPreferences, playMessageSound, saveAlertPreferences, showDesktopNotification } from './chat-alert.util.ts';
 import { ChatTextContext, createChatText, getMessagePreview } from './chat-text.ts';
@@ -24,6 +24,8 @@ interface ChatContextValue {
     connection: ChatConnectionStatus;
     conversations: ChatConversation[];
     totalUnread: number;
+    /** Unread messages over all my chats. `null` when the backend doesn't say. */
+    unread: ChatUnreadSummary | null;
     isUserOnline: (userId: string) => boolean;
     retryConnection: () => void;
     alertPreferences: ChatAlertPreferences;
@@ -67,7 +69,7 @@ export function useChat(): ChatContextValue {
 /** Chime for messages from others, unless they're already on screen in a visible tab. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function shouldAlert(message: ChatMessage, meId: string | undefined, isWatched: boolean, isPageHidden: boolean): boolean {
-    return message.senderId !== meId && message.kind !== 'system' && (!isWatched || isPageHidden);
+    return message.senderId !== meId && !message.fromMySide && message.kind !== 'system' && (!isWatched || isPageHidden);
 }
 
 export interface ChatProviderProps {
@@ -98,6 +100,7 @@ export interface ChatProviderProps {
 export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, appearance = 'dark', onMessageSent }: ChatProviderProps) {
     const [connection, setConnection] = useState<ChatConnectionStatus>('connecting');
     const [conversations, setConversations] = useState<ChatConversation[]>([]);
+    const [unread, setUnread] = useState<ChatUnreadSummary | null>(null);
     const [onlineUsers, setOnlineUsers] = useState<ReadonlySet<string>>(() => new Set());
     const [alertPreferences, setPreferencesState] = useState<ChatAlertPreferences>(DEFAULT_ALERT_PREFERENCES);
     const [attempt, setAttempt] = useState(0);
@@ -135,6 +138,9 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
                     break;
                 case 'conversation':
                     setConversations(current => upsertConversation(current, event.conversation));
+                    break;
+                case 'unread':
+                    setUnread(event.unread);
                     break;
                 case 'presence':
                     setOnlineUsers((current) => {
@@ -199,6 +205,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
             cancelled = true;
             transport.disconnect();
             setConversations([]);
+            setUnread(null);
         };
     }, [transport, meId, attempt]);
 
@@ -220,7 +227,9 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         me,
         connection,
         conversations,
-        totalUnread: conversations.reduce((total, conversation) => total + conversation.unreadCount, 0),
+        // The summary also counts chats this page has never opened.
+        totalUnread: unread?.total ?? conversations.reduce((total, conversation) => total + conversation.unreadCount, 0),
+        unread,
         isUserOnline: userId => onlineUsers.has(userId),
         retryConnection: () => setAttempt(current => current + 1),
         alertPreferences,
@@ -231,7 +240,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         alertsEnabled: alerts,
         appearance,
         onMessageSent,
-    }), [transport, me, connection, conversations, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, onMessageSent]);
+    }), [transport, me, connection, conversations, unread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, onMessageSent]);
 
     return (
         <ChatContext value={value}>

@@ -1,6 +1,28 @@
-import type { ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage, ChatReaction } from './chat.type.ts';
+import type { ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage, ChatReaction, ChatUser } from './chat.type.ts';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * Everyone but me who has written in the loaded messages, in the order they first wrote, with
+ * the name from their latest message. Several agents answering one customer make a group, as in
+ * TalkJS, where every support agent was a participant.
+ */
+export function chatMembers(messages: readonly ChatMessage[], meId: string): ChatUser[] {
+    const members = new Map<string, ChatUser>();
+
+    for (const message of messages) {
+        if (message.kind === 'system' || message.senderId === meId) {
+            continue;
+        }
+        members.set(message.senderId, {
+            id: message.senderId,
+            name: message.senderName,
+            ...(message.senderAvatarUrl ? { avatarUrl: message.senderAvatarUrl } : {}),
+        });
+    }
+
+    return [...members.values()];
+}
 
 export const CHAT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const CHAT_MAX_TEXT_LENGTH = 4000;
@@ -65,10 +87,15 @@ export function findFirstUnreadId(messages: ChatMessage[], meId: string, lastRea
         ? message.sequence > lastReadSequence
         : Date.parse(message.createdAt) > readAt);
 
-    return messages.find(message => message.senderId !== meId && message.kind !== 'system' && isUnread(message))?.id;
+    return messages.find(message => message.senderId !== meId && !message.fromMySide && message.kind !== 'system' && isUnread(message))?.id;
 }
 
-export function isReadByPeer(message: ChatMessage, peerLastReadAt?: string): boolean {
+/** A backend sequence wins over a timestamp, as in `findFirstUnreadId`. */
+export function isReadByPeer(message: ChatMessage, peerLastReadAt?: string, peerLastReadSequence?: string): boolean {
+    if (message.sequence && peerLastReadSequence) {
+        return message.sequence <= peerLastReadSequence;
+    }
+
     return !!peerLastReadAt && Date.parse(peerLastReadAt) >= Date.parse(message.createdAt);
 }
 

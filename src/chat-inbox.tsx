@@ -1,6 +1,6 @@
 'use client';
 
-import { Avatar, Badge, Empty, Input, Segmented, Spin, Switch } from 'antd';
+import { Avatar, Badge, Button, Empty, Input, Segmented, Spin, Switch } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatConversation, ChatConversationKind, ChatFailureReason } from './chat.type.ts';
@@ -11,6 +11,7 @@ import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
 import { getFailureReason } from './chat-transport.error.ts';
 import { ChatWindow } from './chat-window.tsx';
 import { filterConversations } from './chat.util.ts';
+import { useConversationPages } from './use-conversation-pages.ts';
 
 type InboxFilter = ChatConversationKind | 'all';
 
@@ -135,11 +136,15 @@ export function ChatInbox({
     const [searchResults, setSearchResults] = useState<ChatConversation[] | null>(null);
     const [searchFailure, setSearchFailure] = useState<ChatFailureReason | 'unknown' | null>(null);
     const searchSeqRef = useRef(0);
+    const activeKind = kind ?? filter;
+    // Release 1D: search and page every conversation. Otherwise staff search by Order code or email.
+    const pages = useConversationPages(query, activeKind);
     const baseList = searchResults ?? conversations;
-    const visible = useMemo(
-        () => filterConversations(baseList, kind ?? filter, searchResults ? '' : query),
-        [baseList, kind, filter, searchResults, query],
-    );
+    const visible = useMemo(() => (pages.foundIds
+        ? pages.foundIds.flatMap(id => conversations.find(conversation => conversation.id === id) ?? [])
+        // A chat nobody has written in yet shows only while it is open.
+        : filterConversations(baseList, activeKind, searchResults || pages.canSearch ? '' : query).filter(conversation => !conversation.notStarted || conversation.id === selectedId)
+    ), [conversations, baseList, activeKind, query, searchResults, pages.foundIds, pages.canSearch, selectedId]);
     const selected = conversations.find(conversation => conversation.id === selectedId)
         ?? searchResults?.find(conversation => conversation.id === selectedId)
         ?? (picked?.id === selectedId ? picked : undefined);
@@ -175,7 +180,7 @@ export function ChatInbox({
     }, [transport]);
 
     useEffect(() => {
-        if (openGeneral) {
+        if (openGeneral || pages.canSearch) {
             return;
         }
         const trimmed = query.trim();
@@ -192,7 +197,7 @@ export function ChatInbox({
         const timer = setTimeout(() => runServerSearch(trimmed), 300);
 
         return () => clearTimeout(timer);
-    }, [openGeneral, query, runServerSearch]);
+    }, [openGeneral, pages.canSearch, query, runServerSearch]);
 
     useEffect(() => {
         shownRef.current.callback = onConversationSelected;
@@ -285,15 +290,19 @@ export function ChatInbox({
                 {isClassic && (
                     <div className="flex shrink-0 flex-col gap-2 border-0 border-b border-solid border-(--cnl-chat-border) bg-(--cnl-chat-composer-bg) px-4 py-3.5">
                         <DesktopAlertSwitch />
-                        {!openGeneral && (
+                        {(pages.canSearch || !openGeneral) && (
                             <Input
                                 size="small"
                                 allowClear
-                                aria-label={text('conversationSearchStaff')}
-                                placeholder={text('conversationSearchStaff')}
+                                aria-label={text(pages.canSearch ? 'conversationSearchAll' : 'conversationSearchStaff')}
+                                placeholder={text(pages.canSearch ? 'conversationSearchAll' : 'conversationSearchStaff')}
                                 value={query}
                                 onChange={event => setQuery(event.target.value)}
-                                onPressEnter={() => runServerSearch(query)}
+                                onPressEnter={() => {
+                                    if (!pages.canSearch) {
+                                        runServerSearch(query);
+                                    }
+                                }}
                             />
                         )}
                         {!kind && (
@@ -317,12 +326,12 @@ export function ChatInbox({
                         <Input
                             size="small"
                             allowClear
-                            aria-label={text(openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
-                            placeholder={text(openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
+                            aria-label={text(pages.canSearch ? 'conversationSearchAll' : openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
+                            placeholder={text(pages.canSearch ? 'conversationSearchAll' : openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
                             value={query}
                             onChange={event => setQuery(event.target.value)}
                             onPressEnter={() => {
-                                if (!openGeneral) {
+                                if (!openGeneral && !pages.canSearch) {
                                     runServerSearch(query);
                                 }
                             }}
@@ -342,8 +351,15 @@ export function ChatInbox({
                         )}
                     </div>
                 )}
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                    {searchFailure === 'migrating'
+                <div
+                    className="min-h-0 flex-1 overflow-y-auto"
+                    onScroll={({ currentTarget }) => {
+                        if (currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 120) {
+                            pages.loadMore();
+                        }
+                    }}
+                >
+                    {searchFailure === 'migrating' && !pages.canSearch
                         ? (
                                 <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center text-(--cnl-chat-text)">
                                     <div className="font-medium">{text('chatMigrating')}</div>
@@ -352,20 +368,36 @@ export function ChatInbox({
                                     </button>
                                 </div>
                             )
-                        : visible.length === 0
-                            ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text('conversationEmpty')} />
-                            : visible.map(conversation => (
-                                    <ConversationRow
-                                        key={conversation.id}
-                                        conversation={conversation}
-                                        isSelected={conversation.id === selectedId}
-                                        onSelect={() => {
-                                            setSelectedId(conversation.id);
-                                            setPicked(conversation);
-                                            onSelectConversation?.(conversation);
-                                        }}
-                                    />
-                                ))}
+                        : (
+                                <>
+                                    {visible.length === 0 && pages.status === 'loading' && <div className="flex justify-center p-6"><Spin /></div>}
+                                    {visible.length === 0 && pages.status !== 'loading'
+                                        ? pages.status === 'ready' && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text('conversationEmpty')} />
+                                        : visible.map(conversation => (
+                                                <ConversationRow
+                                                    key={conversation.id}
+                                                    conversation={conversation}
+                                                    isSelected={conversation.id === selectedId}
+                                                    onSelect={() => {
+                                                        setSelectedId(conversation.id);
+                                                        setPicked(conversation);
+                                                        onSelectConversation?.(conversation);
+                                                    }}
+                                                />
+                                            ))}
+                                    {pages.status === 'error' && (
+                                        <div className="flex flex-col items-center gap-1 p-3 text-center text-xs text-(--cnl-chat-muted)">
+                                            {text('genericError')}
+                                            <Button type="link" size="small" onClick={pages.retry}>{text('retry')}</Button>
+                                        </div>
+                                    )}
+                                    {pages.hasMore && visible.length > 0 && pages.status !== 'error' && (
+                                        <div className="flex justify-center p-2">
+                                            <Button type="link" size="small" loading={pages.status === 'loading'} onClick={pages.loadMore}>{text('conversationLoadMore')}</Button>
+                                        </div>
+                                    )}
+                                </>
+                            )}
                 </div>
             </nav>
 

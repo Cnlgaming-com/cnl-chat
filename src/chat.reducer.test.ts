@@ -140,8 +140,15 @@ describe('threadReducer', () => {
         expect(threadReducer(once, { type: 'typing', user, isTyping: true }).typingUsers).toEqual([user]);
     });
 
+    it('moves a read sequence forward only', () => {
+        const state = threadReducer(createThreadState({ peerLastReadSequence: '01B' }), { type: 'read', sequence: '01A' });
+
+        expect(state.peerLastReadSequence).toBe('01B');
+        expect(threadReducer(state, { type: 'read', sequence: '01C' }).peerLastReadSequence).toBe('01C');
+    });
+
     it('never moves a read receipt backwards', () => {
-        const state = threadReducer(createThreadState('2026-11-01T12:00:00Z'), { type: 'read', readAt: '2026-11-01T10:00:00Z' });
+        const state = threadReducer(createThreadState({ peerLastReadAt: '2026-11-01T12:00:00Z' }), { type: 'read', readAt: '2026-11-01T10:00:00Z' });
 
         expect(state.peerLastReadAt).toBe('2026-11-01T12:00:00Z');
     });

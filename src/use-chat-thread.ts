@@ -43,7 +43,7 @@ export function useChatThread(conversation: ChatConversation) {
         sentRef.current = { onMessageSent, conversation };
     }, [onMessageSent, conversation]);
     const meId = me?.id ?? '';
-    const [state, dispatch] = useReducer(threadReducer, conversation.peerLastReadAt, createThreadState);
+    const [state, dispatch] = useReducer(threadReducer, conversation, createThreadState);
     const stateRef = useRef(state);
     const myLastReadRef = useRef({ at: conversation.myLastReadAt, sequence: conversation.myLastReadSequence });
     /** Re-runnable sends, keyed by client id, so a failed message can be retried. */
@@ -114,7 +114,11 @@ export function useChatThread(conversation: ChatConversation) {
                     break;
                 case 'read':
                     if (event.conversationId === conversationId && event.userId !== meId) {
-                        dispatch({ type: 'read', readAt: event.readAt });
+                        dispatch({
+                            type: 'read',
+                            ...(event.readAt ? { readAt: event.readAt } : {}),
+                            ...(event.sequence ? { sequence: event.sequence } : {}),
+                        });
                     }
                     break;
                 default:

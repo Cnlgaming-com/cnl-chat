@@ -55,6 +55,8 @@ export interface ChatCapabilities {
     maxImagePixels?: number;
     /** Images one message may carry. `undefined`: no limit. */
     maxAttachmentsPerMessage?: number;
+    /** Staff: every conversation can be searched and paged (`ChatTransport.listConversationPage`). */
+    conversationSearch?: boolean;
 }
 
 export interface ChatUser {
@@ -118,6 +120,11 @@ export interface ChatMessage {
     senderId: string;
     senderName: string;
     senderAvatarUrl?: string;
+    /**
+     * Someone else on my side wrote it: for staff, a teammate. It shows as theirs, with their name,
+     * but like my own messages it never alerts, marks unread or names the other side.
+     */
+    fromMySide?: boolean;
     kind: ChatMessageKind;
     text: string;
     attachment?: ChatAttachment;
@@ -154,6 +161,15 @@ export interface ChatConversation {
     /** Backend read mark. Preferred over `myLastReadAt` when present. */
     myLastReadSequence?: string;
     peerLastReadAt?: string;
+    /** How far the other side has read. Preferred over `peerLastReadAt` when present. */
+    peerLastReadSequence?: string;
+    /** Staff: nobody has written yet, so inboxes leave it out. */
+    notStarted?: boolean;
+    /**
+     * Staff: loaded by search, paging or its Order, and not among the newest chats. Its unread count
+     * is old news, so don't ring or notify for it. A new message clears this.
+     */
+    isOutsideInbox?: boolean;
     updatedAt: string;
     /** Backend conversation id, once the conversation exists. Staff links and notices use it. */
     remoteId?: string;
@@ -193,12 +209,33 @@ export interface ChatMessagePage {
     hasMore: boolean;
 }
 
+/** Unread messages over all my chats, including ones this client has not opened. */
+export interface ChatUnreadSummary {
+    total: number;
+    /** `total` hit the backend's cap: show it as `99+`. */
+    isCapped: boolean;
+    conversations: Array<{
+        remoteId: string;
+        kind: ChatConversationKind;
+        orderId?: string;
+        orderCode?: string;
+        unreadCount: number;
+    }>;
+}
+
+export interface ChatConversationPage {
+    /** In the backend's order. */
+    conversations: ChatConversation[];
+    nextCursor?: string;
+}
+
 export type ChatEvent
     = | { type: 'message:new'; message: ChatMessage }
         | { type: 'message:updated'; message: ChatMessage }
         | { type: 'conversation'; conversation: ChatConversation }
         | { type: 'typing'; conversationId: string; user: ChatUser; isTyping: boolean }
-        | { type: 'read'; conversationId: string; userId: string; readAt: string }
+        | { type: 'read'; conversationId: string; userId: string; readAt?: string; sequence?: string }
+        | { type: 'unread'; unread: ChatUnreadSummary }
         | { type: 'presence'; userId: string; isOnline: boolean }
         | { type: 'connection'; status: ChatConnectionStatus };
 
@@ -236,6 +273,8 @@ export interface ChatTransport {
     discardAttachment?: (conversationId: string, attachmentId: string) => Promise<void>;
     /** Optional: keep live updates flowing for a conversation while it is on screen. Returns the release. */
     watch?: (conversationId: string) => () => void;
+    /** Optional, with `capabilities.conversationSearch`: search or page through every conversation. */
+    listConversationPage?: (options: { search?: string; kind?: ChatConversationKind; cursor?: string }) => Promise<ChatConversationPage>;
     /** Optional: read a protected attachment with the login cookie. */
     loadAttachment?: (url: string) => Promise<Blob>;
 }

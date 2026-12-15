@@ -159,6 +159,71 @@ describe('ChatBox', () => {
         expect((input as HTMLTextAreaElement).value).toBe('');
     });
 
+    it('shows Sent under my message, then Read once the other side has read it', async () => {
+        const emit = new Set<Parameters<MockChatTransport['subscribe']>[0]>();
+        const subscribe = transport.subscribe;
+        const send = transport.sendMessage;
+
+        transport.subscribe = (listener) => {
+            emit.add(listener);
+
+            return subscribe(listener);
+        };
+        transport.sendMessage = async draft => ({ ...await send(draft), sequence: '01C' });
+        renderBox();
+
+        const input = await waitForComposer();
+
+        await screen.findByText('Hi, how long will delivery take?');
+        fireEvent.change(input, { target: { value: 'receipt please' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+        await screen.findByText('Sent');
+
+        act(() => emit.forEach(listener => listener({ type: 'read', conversationId: 'ORDER-48213', userId: 'peer', sequence: '01B' })));
+        expect(screen.getByText('Sent')).toBeTruthy();
+        act(() => emit.forEach(listener => listener({ type: 'read', conversationId: 'ORDER-48213', userId: 'peer', sequence: '01C' })));
+        await waitFor(() => expect(screen.queryByText('Sent')).toBeNull());
+        expect(screen.getAllByText('Read').length).toBeGreaterThan(0);
+    });
+
+    it('shows a teammate\'s message under their name, with Read once the customer has read it', async () => {
+        const emit = new Set<Parameters<MockChatTransport['subscribe']>[0]>();
+        const subscribe = transport.subscribe;
+        const list = transport.listMessages;
+
+        transport.subscribe = (listener) => {
+            emit.add(listener);
+
+            return subscribe(listener);
+        };
+        transport.listMessages = async (conversationId, params) => {
+            const page = await list(conversationId, params);
+            const teammate = {
+                id: 'teammate-1',
+                conversationId,
+                senderId: 'agent-9',
+                senderName: 'Bao',
+                fromMySide: true,
+                kind: 'text' as const,
+                text: 'Please log in to character X',
+                reactions: [],
+                sequence: '01Z',
+                createdAt: new Date().toISOString(),
+                delivery: 'sent' as const,
+            };
+
+            return { ...page, messages: [...page.messages, teammate] };
+        };
+        renderBox();
+
+        expect(await screen.findByText('Please log in to character X')).toBeTruthy();
+        expect(screen.getByText('Bao')).toBeTruthy();
+        expect(screen.getByText('Sent')).toBeTruthy();
+        act(() => emit.forEach(listener => listener({ type: 'read', conversationId: 'ORDER-48213', userId: 'peer', sequence: '01Z' })));
+        await waitFor(() => expect(screen.queryByText('Sent')).toBeNull());
+        expect(screen.getAllByText('Read').length).toBeGreaterThan(0);
+    });
+
     it('keeps a new line on Shift+Enter', async () => {
         const send = vi.spyOn(transport, 'sendMessage');
 
@@ -212,6 +277,31 @@ describe('ChatBox', () => {
         expect(screen.getByText('Cnlgaming Support is typing…')).toBeTruthy();
         expect(await screen.findByText('on it')).toBeTruthy();
         expect(screen.queryByText('Cnlgaming Support is typing…')).toBeNull();
+    });
+
+    it('lists who is in the chat once a second agent writes', async () => {
+        renderBox();
+        await screen.findByText('Hi, how long will delivery take?');
+        expect(screen.queryByLabelText(/^In this chat/)).toBeNull();
+
+        act(() => transport.simulateIncoming('ORDER-48213', 'I can help too', { id: 'agent-mai', name: 'Mai' }));
+
+        expect(await screen.findByText('I can help too')).toBeTruthy();
+        expect(screen.getByLabelText('In this chat: Cnlgaming Support, Mai, you').textContent).toContain('Cnlgaming Support, Mai');
+    });
+
+    it('lists the members in the classic look instead of the single name', async () => {
+        render(
+            <ChatProvider transport={transport} me={ME} appearance="classic">
+                <ChatBox orderId="48213" orderCode="CNL-48213" />
+            </ChatProvider>,
+        );
+        await screen.findByText('Hi, how long will delivery take?');
+
+        act(() => transport.simulateIncoming('ORDER-48213', 'joining', { id: 'agent-an', name: 'An' }));
+
+        expect(await screen.findByText('joining')).toBeTruthy();
+        expect(screen.getByLabelText('In this chat: Cnlgaming Support, An, you').textContent).toBe('Cnlgaming Support, An');
     });
 
     it('shows the reconnecting banner on a lost connection', async () => {
@@ -536,5 +626,9 @@ describe('shouldAlert', () => {
     it('never alerts for my own or system messages', () => {
         expect(shouldAlert({ ...message, senderId: 'me' }, 'me', false, true)).toBe(false);
         expect(shouldAlert({ ...message, kind: 'system' }, 'me', false, true)).toBe(false);
+    });
+
+    it('never alerts for a teammate\'s message', () => {
+        expect(shouldAlert({ ...message, fromMySide: true }, 'me', false, true)).toBe(false);
     });
 });

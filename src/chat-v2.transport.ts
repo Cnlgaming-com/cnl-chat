@@ -6,6 +6,8 @@ import type {
     ChatAttachment,
     ChatCapabilities,
     ChatConversation,
+    ChatConversationKind,
+    ChatConversationPage,
     ChatEvent,
     ChatEventListener,
     ChatFailureReason,
@@ -21,10 +23,12 @@ import type {
 import type {
     ChatV2Audience,
     ChatV2AuthorKind,
+    ChatV2Capabilities,
     ChatV2Conversation,
     ChatV2DoneResultKind,
     ChatV2Message,
     ChatV2Operation,
+    ChatV2PageInput,
     ChatV2Reaction,
     ChatV2ReplyPreview,
     ChatV2ScopeInput,
@@ -40,9 +44,14 @@ import {
     CONVERSATION_UPDATES_1C,
     CREATE_IMAGE_INTENT,
     DISCARD_IMAGE,
+    CUSTOMER_INBOX_UPDATES,
     GET_CAPABILITIES,
+    GET_CAPABILITIES_1D,
     GET_CONVERSATION,
+    GET_CONVERSATION_1D,
     GET_CONVERSATIONS,
+    GET_CONVERSATIONS_1D,
+    GET_CUSTOMER_UNREAD,
     GET_MEDIA_CAPABILITIES,
     GET_MESSAGES,
     GET_MESSAGES_1C,
@@ -51,6 +60,7 @@ import {
     INBOX_UPDATES,
     MARK_DONE,
     MARK_READ,
+    OPEN_CONVERSATION,
     SEND_MESSAGE,
     SET_REACTION,
 } from './chat-v2.operations.ts';
@@ -74,6 +84,8 @@ import {
  */
 
 const PEER_ID = 'chat-v2-peer';
+/** A teammate's message whose author the server could not name (an account removed since). */
+const TEAMMATE_NAME = 'Agent';
 const EPOCH = new Date(0).toISOString();
 const MAX_PAGE = 50;
 const LIVE_PAGE = 30;
@@ -83,6 +95,10 @@ const CATCH_UP_PAGES = 10;
 /** The backend closes the socket with this when the page's Origin isn't allowed. */
 const ORIGIN_REFUSED = 4403;
 const INBOX_KEY = '__inbox__';
+const CUSTOMER_INBOX_KEY = '__customer_inbox__';
+/** The backend searches from this many characters. */
+const SEARCH_MIN = 2;
+const SEARCH_MAX = 100;
 /** Staff inbox rows: newest messages read per changed conversation, for the preview and the customer's name. */
 const PREVIEW_PAGE = 5;
 const PREVIEW_CONCURRENCY = 4;
@@ -147,6 +163,8 @@ interface Scope {
     /** The other side's name from their newest message seen (the customer, for staff). */
     peerName?: string;
     peerNameSequence?: string;
+    /** Staff: seen among the newest conversations, which is what alerts and badges follow. */
+    inInbox?: boolean;
     /** `latestMessageSequence` the inbox preview was last read at. */
     previewSequence?: string | undefined;
 }
@@ -430,6 +448,10 @@ export class ChatV2Transport implements ChatTransport {
     private mediaLoaded = false;
     /** The backend has release 1C (reply and reactions), so messages are read with those fields. */
     private has1C = false;
+    /** The backend has release 1D: receipts and names on conversations, plus the flags below. */
+    private has1D = false;
+    private staffStart = false;
+    private customerUnread = false;
     /** The latest copy of each message handed to the UI, by id: reactions start from it. */
     private readonly messages = new Map<string, ChatMessage>();
     /** Bumped on every connect and disconnect, so late results from an old session are dropped. */
@@ -477,6 +499,10 @@ export class ChatV2Transport implements ChatTransport {
 
             await this.refreshConversation(general);
             await this.loadMediaCapabilities(this.scopeInput(general));
+            if (this.customerUnread) {
+                void this.refresh(CUSTOMER_INBOX_KEY);
+                this.listen(CUSTOMER_INBOX_KEY, { query: CUSTOMER_INBOX_UPDATES.query, variables: { audience: this.audience } });
+            }
         }
         this.listenToWindow();
         this.emit({ type: 'connection', status: 'connected' });
@@ -521,12 +547,13 @@ export class ChatV2Transport implements ChatTransport {
         }
 
         return [...this.scopes.values()]
-            .filter(scope => !this.isStaff || scope.remoteId)
+            .filter(scope => !this.isStaff || (scope.remoteId && !this.isNotStarted(scope)))
             .map(scope => this.toConversation(scope));
     }
 
     async openConversation(params: ChatOpenParams): Promise<ChatConversation> {
-        if (this.isStaff && !params.conversationId && (params.orderId || params.customerId)) {
+        // Release 1D reads an Order's chat by its Order below, and the first message starts a missing one.
+        if (this.isStaff && !params.conversationId && (params.orderId || params.customerId) && !(this.staffStart && params.orderId)) {
             const generation = this.generation;
             const input: ChatV2StaffConversationInput = params.orderId
                 ? { audience: this.audience, channel: 'ORDER', orderId: params.orderId }
@@ -572,6 +599,11 @@ export class ChatV2Transport implements ChatTransport {
         const scope = this.scopes.get(conversationId);
 
         if (!scope?.remoteId) {
+            // Nothing exists yet, so whatever the other side writes first is new.
+            if (scope) {
+                this.baselined.add(conversationId);
+            }
+
             return { messages: [], hasMore: false };
         }
 
@@ -609,6 +641,8 @@ export class ChatV2Transport implements ChatTransport {
             throw new ChatTransportError('invalidInput', `Chat v2 can't send ${draft.kind} messages.`);
         }
 
+        await this.startForStaff(scope);
+
         // A reply needs an existing conversation; the UI only offers it on a message in one.
         const replyToId = this.has1C && scope.remoteId ? draft.replyToId : undefined;
         const images = draft.attachments ?? (draft.attachment ? [draft.attachment] : []);
@@ -622,7 +656,6 @@ export class ChatV2Transport implements ChatTransport {
             },
         }, { write: true });
         const result = this.unwrap(data.sendChatV2Message);
-        const isFirstMessage = !scope.remoteId;
         const createdAt = new Date(result.sentAt).toISOString();
         const me = this.requireMe();
         const message: ChatMessage = {
@@ -649,11 +682,8 @@ export class ChatV2Transport implements ChatTransport {
         scope.remoteId = result.conversationId;
         scope.lastMessage = message;
         this.knownIds(scope.key).add(message.id);
-        if (isFirstMessage) {
-            // Nothing was listening before the conversation existed.
-            this.baselined.add(scope.key);
-            this.ensureLive(scope);
-        }
+        // Nothing was listening before the conversation existed. Does nothing once it is.
+        this.ensureLive(scope);
         void this.refreshConversation(scope).catch(() => undefined);
 
         return message;
@@ -727,6 +757,9 @@ export class ChatV2Transport implements ChatTransport {
             input: { audience: this.audience, conversationId: scope.remoteId, sequence: upTo.sequence },
         }, { idempotent: true });
         await this.refreshConversation(scope);
+        if (this.customerUnread) {
+            void this.refresh(CUSTOMER_INBOX_KEY);
+        }
     }
 
     /**
@@ -738,6 +771,8 @@ export class ChatV2Transport implements ChatTransport {
      */
     async uploadAttachment(conversationId: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal): Promise<ChatAttachment> {
         const scope = this.requireScope(conversationId);
+
+        await this.startForStaff(scope);
 
         if (signal?.aborted) {
             throw new ChatCancelledError();
@@ -937,6 +972,125 @@ export class ChatV2Transport implements ChatTransport {
         };
     }
 
+    /** Staff: one page of every conversation, newest first, or of those matching `search`. */
+    async listConversationPage({ search, kind, cursor }: { search?: string; kind?: ChatConversationKind; cursor?: string } = {}): Promise<ChatConversationPage> {
+        const term = search?.trim().slice(0, SEARCH_MAX);
+
+        if (!this.capabilities.conversationSearch || (term && term.length < SEARCH_MIN)) {
+            throw new ChatTransportError('invalidInput', 'This search is not available.');
+        }
+
+        const generation = this.generation;
+        const page = await this.fetchConversations({
+            filter: 'ALL',
+            limit: INBOX_PAGE,
+            ...(kind ? { channel: kind === 'order' ? 'ORDER' : 'GENERAL' } : {}),
+            ...(term ? { search: term } : {}),
+            ...(cursor ? { cursor } : {}),
+        });
+
+        if (generation !== this.generation) {
+            return { conversations: [] };
+        }
+
+        const scopes = page.items.map(remote => this.applyRemote(this.scopeForRemote(remote), remote));
+
+        void this.loadPreviews(generation);
+
+        return {
+            conversations: scopes.map(scope => this.toConversation(scope)),
+            ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        };
+    }
+
+    private async fetchConversations(input: Omit<ChatV2PageInput, 'audience'>) {
+        const data = await this.request(this.has1D ? GET_CONVERSATIONS_1D : GET_CONVERSATIONS, { input: { audience: this.audience, ...input } });
+
+        return this.unwrap(data.chatV2Conversations);
+    }
+
+    /** Staff write first: makes the Order's conversation when they send or upload, not when they look. */
+    private async startForStaff(scope: Scope): Promise<void> {
+        if (!this.isStaff || scope.remoteId || !this.staffStart || !scope.orderId) {
+            return;
+        }
+
+        const generation = this.generation;
+        // Get-or-create, so asking a busy backend again is safe.
+        const data = await this.request(OPEN_CONVERSATION, {
+            input: { audience: this.audience, channel: 'ORDER', orderId: scope.orderId },
+        }, { idempotent: true });
+        const remote = this.unwrap(data.openChatV2Conversation);
+
+        if (generation !== this.generation) {
+            throw new ChatTransportError('temporary', 'The chat session changed.');
+        }
+        this.applyRemote(scope, remote);
+    }
+
+    /** Staff: nobody has written in this conversation, or it doesn't exist yet. */
+    private isNotStarted(scope: Scope): boolean {
+        return this.isStaff && !scope.lastMessage && !(scope.remote ? scope.remote.latestMessageSequence : scope.remoteId);
+    }
+
+    /** Takes the backend's copy of a conversation and tells the UI. */
+    private applyRemote(scope: Scope, remote: ChatV2Conversation | null): Scope {
+        const previousRead = scope.remote?.peerLastReadSequence;
+
+        scope.remote = remote;
+        // Opened by id, a conversation only says it belongs to an Order once loaded.
+        if (remote?.channel === 'ORDER' && remote.orderId && !scope.orderId) {
+            scope.kind = 'order';
+            scope.orderId = remote.orderId;
+        }
+        if (remote?.orderCode) {
+            scope.orderCode = remote.orderCode;
+        }
+        if (this.isStaff && remote?.customerName) {
+            scope.peerName = remote.customerName;
+        }
+        if (remote?.id) {
+            scope.remoteId = remote.id;
+            this.ensureLive(scope);
+        }
+        this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+        if (remote?.peerLastReadSequence && isAfter(remote.peerLastReadSequence, previousRead ?? undefined)) {
+            this.emit({ type: 'read', conversationId: scope.key, userId: PEER_ID, sequence: remote.peerLastReadSequence });
+        }
+
+        return scope;
+    }
+
+    /** Customers: unread messages over all chats, and chats that support has started meanwhile. */
+    private async refreshCustomerUnread(generation: number): Promise<void> {
+        const result = this.unwrap((await this.request(GET_CUSTOMER_UNREAD, { input: { audience: this.audience } })).chatV2CustomerUnread);
+
+        if (generation !== this.generation) {
+            return;
+        }
+        this.emit({
+            type: 'unread',
+            unread: {
+                total: result.unreadCount,
+                isCapped: result.unreadCountCapped,
+                conversations: result.items.map(item => ({
+                    remoteId: item.conversationId,
+                    kind: item.channel === 'ORDER' ? 'order' : 'general',
+                    unreadCount: item.unreadCount,
+                    ...(item.orderId ? { orderId: item.orderId } : {}),
+                    ...(item.orderCode ? { orderCode: item.orderCode } : {}),
+                })),
+            },
+        });
+
+        // A chat opened here before it existed isn't live yet: loading it starts that.
+        const started = [...this.scopes.values()].filter(scope => !scope.remoteId && result.items.some(item => (scope.kind === 'order'
+            ? item.orderId === scope.orderId
+            : item.channel === 'GENERAL')));
+
+        await Promise.all(started.map(scope => this.refreshConversation(scope)));
+    }
+
     private emit(event: ChatEvent): void {
         this.listeners.forEach(listener => listener(event));
     }
@@ -950,6 +1104,9 @@ export class ChatV2Transport implements ChatTransport {
         this.refreshing.clear();
         this.mediaLoaded = false;
         this.has1C = false;
+        this.has1D = false;
+        this.staffStart = false;
+        this.customerUnread = false;
         this.messages.clear();
         this.capabilities = { ...CHAT_V2_CAPABILITIES };
     }
@@ -1083,6 +1240,9 @@ export class ChatV2Transport implements ChatTransport {
             ...(remote?.unreadCountCapped ? { unreadCountCapped: true } : {}),
             // An unset read mark comes back as an empty string.
             ...(remote?.lastReadSequence ? { myLastReadSequence: remote.lastReadSequence } : {}),
+            ...(remote?.peerLastReadSequence ? { peerLastReadSequence: remote.peerLastReadSequence } : {}),
+            ...(this.isNotStarted(scope) ? { notStarted: true } : {}),
+            ...(this.isStaff && !scope.inInbox ? { isOutsideInbox: true } : {}),
             updatedAt: remote?.lastMessageAt ? new Date(remote.lastMessageAt).toISOString() : EPOCH,
             ...(scope.remoteId ? { remoteId: scope.remoteId } : {}),
             ...(scope.orderId ? { orderId: scope.orderId } : {}),
@@ -1092,30 +1252,18 @@ export class ChatV2Transport implements ChatTransport {
 
     private async refreshConversation(scope: Scope): Promise<void> {
         const generation = this.generation;
-        const data = await this.request(GET_CONVERSATION, { input: this.scopeInput(scope) });
+        const data = await this.request(this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION, { input: this.scopeInput(scope) });
         const remote = this.unwrapNullable(data.chatV2Conversation);
 
         if (generation !== this.generation) {
             return;
         }
-
-        scope.remote = remote;
-        // Opened by id, a conversation only says it belongs to an Order once loaded.
-        if (remote?.channel === 'ORDER' && remote.orderId && !scope.orderId) {
-            scope.kind = 'order';
-            scope.orderId = remote.orderId;
-        }
-        if (remote?.id && remote.id !== scope.remoteId) {
-            scope.remoteId = remote.id;
-            this.ensureLive(scope);
-        }
-        this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+        this.applyRemote(scope, remote);
     }
 
     /** Staff: the newest page of the shared inbox. */
     private async refreshInbox(generation: number): Promise<void> {
-        const data = await this.request(GET_CONVERSATIONS, { input: { audience: this.audience, filter: 'ALL', limit: INBOX_PAGE } });
-        const page = this.unwrap(data.chatV2Conversations);
+        const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE });
 
         if (generation !== this.generation) {
             return;
@@ -1124,8 +1272,8 @@ export class ChatV2Transport implements ChatTransport {
         page.items.forEach((remote) => {
             const scope = this.scopeForRemote(remote);
 
-            scope.remote = remote;
-            this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+            scope.inInbox = true;
+            this.applyRemote(scope, remote);
         });
         void this.loadPreviews(generation);
     }
@@ -1213,10 +1361,12 @@ export class ChatV2Transport implements ChatTransport {
 
     private toMessage(scope: Scope, item: ChatV2Message): ChatMessage {
         const me = this.requireMe();
-        // My side is every customer message for a customer, and every agent message for staff.
-        const isMine = item.kind === (this.isStaff ? 'AGENT' : 'CUSTOMER');
+        // My side is every customer message for a customer, and every agent message for staff. Staff
+        // share each chat like a TalkJS group, so only my own agent messages are mine.
+        const isMySide = item.kind === (this.isStaff ? 'AGENT' : 'CUSTOMER');
+        const isMine = isMySide && (!this.isStaff || item.authorId === me.id);
 
-        if (!isMine && item.authorName && isAfter(item.sequence, scope.peerNameSequence)) {
+        if (!isMySide && item.authorName && isAfter(item.sequence, scope.peerNameSequence)) {
             scope.peerName = item.authorName;
             scope.peerNameSequence = item.sequence;
         }
@@ -1259,7 +1409,8 @@ export class ChatV2Transport implements ChatTransport {
             id: item.id,
             conversationId: scope.key,
             senderId: isMine ? me.id : item.authorId,
-            senderName: item.authorName ?? (isMine ? me.name : this.peer.name),
+            senderName: item.authorName ?? (isMine ? me.name : isMySide ? TEAMMATE_NAME : this.peer.name),
+            ...(isMySide && !isMine ? { fromMySide: true } : {}),
             kind,
             text: item.body,
             ...(attachments.length > 0 ? { attachments } : {}),
@@ -1350,20 +1501,32 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     /**
-     * Reply and reactions, when the backend has them (release 1C). A backend without the query
-     * rejects it, and its messages are then read without those fields.
+     * What the backend can do. Each release added fields and flags that an older backend rejects, so
+     * this asks for release 1D, then 1C (reply and reactions), then goes without.
      */
     private async loadChatCapabilities(): Promise<void> {
-        try {
-            const data = await this.request(GET_CAPABILITIES, { input: { audience: this.audience } });
-            const result = this.unwrapNullable(data.chatV2Capabilities);
+        let result: ChatV2Capabilities | null;
 
+        this.has1D = false;
+        this.staffStart = false;
+        this.customerUnread = false;
+        try {
+            try {
+                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } })).chatV2Capabilities);
+                this.has1D = true;
+                this.staffStart = this.isStaff && !!result?.staffStart;
+                this.customerUnread = !this.isStaff && !!result?.customerUnread;
+            }
+            catch {
+                result = this.unwrapNullable((await this.request(GET_CAPABILITIES, { input: { audience: this.audience } })).chatV2Capabilities);
+            }
             this.has1C = true;
             this.capabilities = {
                 ...this.capabilities,
                 reply: !!result?.reply,
                 reactions: !!result?.reactions && result.reactionEmojis.length > 0,
                 ...(result?.reactionEmojis.length ? { reactionEmojis: result.reactionEmojis } : {}),
+                conversationSearch: this.isStaff && !!result?.inboxSearch,
             };
         }
         catch {
@@ -1452,6 +1615,16 @@ export class ChatV2Transport implements ChatTransport {
                 // A reaction changed: reload that message only, without paging or scrolling.
                 if (signal?.kind === 'MESSAGE_UPDATED' && signal.messageId) {
                     void this.refreshMessage(key, signal.messageId);
+
+                    return;
+                }
+                // The other side read: only the ticks change.
+                if (signal?.kind === 'PEER_READ') {
+                    const scope = this.scopes.get(key);
+
+                    if (scope) {
+                        void this.refreshConversation(scope).catch(() => undefined);
+                    }
 
                     return;
                 }
@@ -1547,7 +1720,7 @@ export class ChatV2Transport implements ChatTransport {
         try {
             do {
                 state.dirty = false;
-                await (key === INBOX_KEY ? this.refreshInbox(generation) : this.refreshOnce(key, generation));
+                await this.refreshKey(key, generation);
             } while (state.dirty && generation === this.generation);
         }
         catch {
@@ -1555,6 +1728,17 @@ export class ChatV2Transport implements ChatTransport {
         }
         finally {
             state.running = false;
+        }
+    }
+
+    private refreshKey(key: string, generation: number): Promise<void> {
+        switch (key) {
+            case INBOX_KEY:
+                return this.refreshInbox(generation);
+            case CUSTOMER_INBOX_KEY:
+                return this.refreshCustomerUnread(generation);
+            default:
+                return this.refreshOnce(key, generation);
         }
     }
 

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.0 - 2026-12-15
+
+Needs backend release 1D for the new parts. `chatV2Capabilities` turns each one on; a backend
+without it keeps working as with 0.6.0 (its staff lookup and Order code or email search included).
+
+- **Staff write first.** `ChatBox orderId` opens an Order chat that nobody has started. The
+  conversation is created on the first message or image, not on viewing. It also finds an Order's
+  chat directly, however old it is.
+- **Inbox search and paging** for staff (`conversationSearch`): the start of an Order code or email,
+  or part of a name, over every conversation, in both looks, with "Show more" / scrolling past the
+  newest 50. Without release 1D the 0.6.0 search is used. New transport method `listConversationPage`.
+- **Sent and Read** under my messages, in words on the last message of each group and as ticks on
+  all. Read follows the other side live (`peerLastReadSequence`, `PEER_READ`).
+- **Unread messages over all the customer's chats**: `useChat().unread`, also used by `totalUnread`,
+  kept live by `chatV2CustomerInbox`. New component `ChatUnreadOrders` links to the Order chats
+  behind the badge.
+- **Team chats like a TalkJS group** for staff: every agent shares each conversation, and now a
+  teammate's message shows as theirs, under their name and colour, instead of as my own. It stays on
+  our side: no alert, no unread divider, and Sent/Read still shows whether the customer has read it.
+  New `ChatMessage.fromMySide`. When more than one other person has written, the header lists them
+  ("Test Customer, Mai", with "In this chat: …, you" on hover) in both looks; a one-to-one chat
+  looks as before. New helper `chatMembers`.
+- A chat open on screen before it exists now goes live when the other side writes first.
+- Staff rows take the customer's name and Order code from the conversation.
+- Conversations that staff loaded by search, paging or Order carry `isOutsideInbox`. Skip them in
+  alerts and badges: their unread count is old news.
+- Types: `ChatEvent` gains `unread`; on `read`, `readAt` is now optional and `sequence` is new. New
+  copy keys `conversationLoadMore`, `conversationSearchAll`, `sentTickHint`, `unreadOrders`,
+  `unreadOrdersBack`, `chatMembers` and `chatMembersYou`.
 ## 0.6.0 - 2026-12-11
 
 - Imported TalkJS history (`LEGACY_FILE` attachments): `ATTACHMENT_FIELDS` now reads `kind`,

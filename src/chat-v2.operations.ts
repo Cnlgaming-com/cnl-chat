@@ -25,7 +25,7 @@ export type ChatV2Audience = typeof CHAT_V2_AUDIENCE[keyof typeof CHAT_V2_AUDIEN
 export type ChatV2Channel = 'GENERAL' | 'ORDER';
 export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER';
 export type ChatV2SendResultKind = 'CREATED' | 'REPLAYED' | 'CONTENT_REMOVED';
-export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' | 'READ_STATE' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
+export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' | 'READ_STATE' | 'PEER_READ' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
 export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
 export type ChatV2DoneResultKind = 'COMPLETED' | 'REPLAYED' | 'UNCHANGED';
 export type ChatV2ImageFormat = 'JPEG' | 'PNG' | 'WEBP';
@@ -53,6 +53,17 @@ export interface ChatV2StaffConversationInput {
     customerId?: string;
 }
 
+export interface ChatV2PageInput {
+    audience: ChatV2Audience;
+    filter?: ChatV2InboxFilter;
+    limit?: number;
+    cursor?: string;
+    /** Release 1D. */
+    channel?: ChatV2Channel;
+    /** Staff inbox: an Order code or email. Release 1D also matches the start of either, or part of a name. */
+    search?: string;
+}
+
 export interface ChatV2Conversation {
     id: string;
     channel: ChatV2Channel;
@@ -67,6 +78,12 @@ export interface ChatV2Conversation {
     done: boolean;
     doneRevision: number;
     markDoneAvailable: boolean;
+    /** Release 1D: how far the other side has read. Empty when they have read nothing. */
+    peerLastReadSequence?: string | null;
+    /** Release 1D, staff only. */
+    customerName?: string | null;
+    /** Release 1D, staff only. */
+    orderCode?: string | null;
 }
 
 export interface ChatV2Attachment {
@@ -123,6 +140,24 @@ export interface ChatV2Capabilities {
     reply: boolean;
     reactions: boolean;
     reactionEmojis: string[];
+    /** Release 1D. Missing when read with the 1C fields. */
+    staffStart?: boolean;
+    inboxSearch?: boolean;
+    readReceipts?: boolean;
+    customerUnread?: boolean;
+}
+
+/** Release 1D: the customer's unread messages over all their chats. */
+export interface ChatV2CustomerUnread {
+    unreadCount: number;
+    unreadCountCapped: boolean;
+    items: Array<{
+        conversationId: string;
+        channel: ChatV2Channel;
+        orderId?: string | null;
+        orderCode?: string | null;
+        unreadCount: number;
+    }>;
 }
 
 export interface ChatV2Signal {
@@ -134,6 +169,8 @@ export interface ChatV2Signal {
 }
 
 const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision markDoneAvailable';
+/** Release 1D (read receipts, names, staff start, search). A backend without it rejects these fields. */
+const CONVERSATION_FIELDS_1D = `${CONVERSATION_FIELDS} peerLastReadSequence customerName orderCode`;
 const ATTACHMENT_FIELDS = 'id kind fileName available byteSize format width height mime originalUrl';
 const MESSAGE_FIELDS = `id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} }`;
 const REACTION_FIELDS = 'emoji count mine names';
@@ -159,9 +196,45 @@ query GetChatV2StaffConversation($input: Input_ChatV2StaffConversation!) {
   chatV2StaffConversation(input: $input) { success message result { ${CONVERSATION_FIELDS} } }
 }`);
 
+export const GET_CONVERSATION_1D = operation<
+    { chatV2Conversation: ChatV2Response<ChatV2Conversation> },
+    { input: ChatV2ScopeInput }
+>('GetChatV2ConversationWithReceipts', `
+query GetChatV2ConversationWithReceipts($input: Input_ChatV2Scope!) {
+  chatV2Conversation(input: $input) { success message result { ${CONVERSATION_FIELDS_1D} } }
+}`);
+
+/** Staff: the chat of an Order or customer, made when there is none yet. Safe to repeat. */
+export const OPEN_CONVERSATION = operation<
+    { openChatV2Conversation: ChatV2Response<ChatV2Conversation> },
+    { input: { audience: ChatV2Audience; channel: ChatV2Channel; orderId?: string; customerId?: string } }
+>('OpenChatV2Conversation', `
+mutation OpenChatV2Conversation($input: Input_OpenChatV2Conversation!) {
+  openChatV2Conversation(input: $input) { success message result { ${CONVERSATION_FIELDS_1D} } }
+}`);
+
+export const GET_CONVERSATIONS_1D = operation<
+    { chatV2Conversations: ChatV2Response<{ items: ChatV2Conversation[]; nextCursor?: string | null }> },
+    { input: ChatV2PageInput }
+>('GetChatV2ConversationsWithReceipts', `
+query GetChatV2ConversationsWithReceipts($input: Input_ChatV2Page!) {
+  chatV2Conversations(input: $input) { success message result { items { ${CONVERSATION_FIELDS_1D} } nextCursor } }
+}`);
+
+export const GET_CUSTOMER_UNREAD = operation<
+    { chatV2CustomerUnread: ChatV2Response<ChatV2CustomerUnread> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CustomerUnread', `
+query GetChatV2CustomerUnread($input: Input_ChatV2CustomerUnread!) {
+  chatV2CustomerUnread(input: $input) {
+    success message
+    result { unreadCount unreadCountCapped items { conversationId channel orderId orderCode unreadCount } }
+  }
+}`);
+
 export const GET_CONVERSATIONS = operation<
     { chatV2Conversations: ChatV2Response<{ items: ChatV2Conversation[]; nextCursor?: string | null }> },
-    { input: { audience: ChatV2Audience; filter?: ChatV2InboxFilter; limit?: number; cursor?: string; search?: string } }
+    { input: ChatV2PageInput }
 >('GetChatV2Conversations', `
 query GetChatV2Conversations($input: Input_ChatV2Page!) {
   chatV2Conversations(input: $input) { success message result { items { ${CONVERSATION_FIELDS} } nextCursor } }
@@ -201,6 +274,18 @@ export const GET_CAPABILITIES = operation<
 >('GetChatV2Capabilities', `
 query GetChatV2Capabilities($input: Input_ChatV2Capabilities!) {
   chatV2Capabilities(input: $input) { success message result { reply reactions reactionEmojis } }
+}`);
+
+/** The same with release 1D's flags. A 1C backend rejects it, so ask with `GET_CAPABILITIES` next. */
+export const GET_CAPABILITIES_1D = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesFull', `
+query GetChatV2CapabilitiesFull($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread }
+  }
 }`);
 
 /** Set-style: `active` turns my emoji on or off, so repeating it is safe. */
@@ -300,10 +385,25 @@ subscription ChatV2InboxUpdates($audience: E_ChatV2Audience!) {
   chatV2Inbox(audience: $audience) { kind conversationId sequence }
 }`);
 
+/** Customers only: refetch hints over all their chats, for the unread badge (release 1D). */
+export const CUSTOMER_INBOX_UPDATES = operation<
+    { chatV2CustomerInbox: ChatV2Signal },
+    { audience: ChatV2Audience }
+>('ChatV2CustomerInboxUpdates', `
+subscription ChatV2CustomerInboxUpdates($audience: E_ChatV2Audience!) {
+  chatV2CustomerInbox(audience: $audience) { kind conversationId sequence }
+}`);
+
 export const CHAT_V2_OPERATIONS = [
     GET_CONVERSATION,
     GET_STAFF_CONVERSATION,
+    GET_CONVERSATION_1D,
     GET_CONVERSATIONS,
+    GET_CONVERSATIONS_1D,
+    OPEN_CONVERSATION,
+    GET_CUSTOMER_UNREAD,
+    GET_CAPABILITIES_1D,
+    CUSTOMER_INBOX_UPDATES,
     GET_MESSAGES,
     GET_MESSAGES_1C,
     GET_MESSAGES_BY_IDS,
