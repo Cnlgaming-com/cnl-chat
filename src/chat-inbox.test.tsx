@@ -280,6 +280,21 @@ describe('ChatInbox', () => {
             await screen.findByText('ORD-1');
         }, 15_000);
 
+        it.each(['dark', 'classic'] as const)('shows no date for a chat nobody has written in yet (%s)', async (appearance) => {
+            // Search also finds chats with no message; the transport gives them the epoch so they sort last.
+            withSearch(async ({ search }) => ({ conversations: search ? [chat(7, { updatedAt: new Date(0).toISOString() })] : [chat(1)] }));
+
+            renderInbox({ kind: 'order' }, appearance);
+            await screen.findByText('ORD-1');
+            fireEvent.change(screen.getByLabelText('Order code or email'), { target: { value: 'ORD-7' } });
+
+            // The time sits next to the title in both looks. Checking it is empty works in any timezone
+            // and locale (the epoch reads "Jan 1" east of UTC and "Dec 31" west of it).
+            const time = (await screen.findByText('ORD-7')).nextElementSibling;
+
+            expect(time?.textContent).toBe('');
+        }, 15_000);
+
         it('loads the next page, and offers Retry when that fails', async () => {
             let fail = true;
 
