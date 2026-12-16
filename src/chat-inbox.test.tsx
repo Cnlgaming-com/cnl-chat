@@ -280,6 +280,19 @@ describe('ChatInbox', () => {
             await screen.findByText('ORD-1');
         }, 15_000);
 
+        it.each(['dark', 'classic'] as const)('shows no date for a chat nobody has written in yet (%s)', async (appearance) => {
+            // Search also finds chats with no message; the transport gives them the epoch so they sort last.
+            withSearch(async ({ search }) => ({ conversations: search ? [chat(7, { updatedAt: new Date(0).toISOString() })] : [chat(1)] }));
+
+            renderInbox({ kind: 'order' }, appearance);
+            await screen.findByText('ORD-1');
+            fireEvent.change(screen.getByLabelText('Order code or email'), { target: { value: 'ORD-7' } });
+
+            const row = (await screen.findByText('ORD-7')).closest('button');
+
+            expect(row?.textContent).not.toMatch(/Jan|1970/);
+        }, 15_000);
+
         it('loads the next page, and offers Retry when that fails', async () => {
             let fail = true;
 
