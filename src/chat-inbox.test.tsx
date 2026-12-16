@@ -288,9 +288,11 @@ describe('ChatInbox', () => {
             await screen.findByText('ORD-1');
             fireEvent.change(screen.getByLabelText('Order code or email'), { target: { value: 'ORD-7' } });
 
-            const row = (await screen.findByText('ORD-7')).closest('button');
+            // The time sits next to the title in both looks. Checking it is empty works in any timezone
+            // and locale (the epoch reads "Jan 1" east of UTC and "Dec 31" west of it).
+            const time = (await screen.findByText('ORD-7')).nextElementSibling;
 
-            expect(row?.textContent).not.toMatch(/Jan|1970/);
+            expect(time?.textContent).toBe('');
         }, 15_000);
 
         it('loads the next page, and offers Retry when that fails', async () => {

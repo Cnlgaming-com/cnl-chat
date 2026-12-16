@@ -3,8 +3,8 @@
 ## 0.7.2 - 2026-12-16
 
 - The inbox shows no date for a chat nobody has written in yet (an Order chat opened by payment
-  and found by search). It used to show "Jan 1": the transport gives such a chat the epoch so it
-  sorts last, and the row printed that. Nothing else changed.
+  and found by search). It used to show the epoch's date ("Jan 1", or "Dec 31" west of UTC): the
+  transport gives such a chat the epoch so it sorts last, and the row printed that. Nothing else changed.
 
 ## 0.7.1 - 2026-12-15
 
