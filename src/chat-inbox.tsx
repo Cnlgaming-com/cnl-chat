@@ -48,7 +48,10 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
     const { lastMessage, unreadCount } = conversation;
     const updatedAt = new Date(conversation.updatedAt);
     const isToday = updatedAt.toDateString() === new Date().toDateString();
-    const time = new Intl.DateTimeFormat(locale, isToday ? { hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short' }).format(updatedAt);
+    // A chat nobody has written in yet has no time: the transport gives it the epoch only to sort it last.
+    const time = updatedAt.getTime() > 0
+        ? new Intl.DateTimeFormat(locale, isToday ? { hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short' }).format(updatedAt)
+        : '';
 
     if (appearance === 'classic') {
         const peerName = conversation.participants.find(participant => participant.id !== me?.id)?.name ?? conversation.title;
