@@ -17,6 +17,10 @@
   avatar group (customer, agents, viewer when `following`, up to 3 avatars) with a total
   participant count badge when 2 or more participants are present.
 - **Presence indicator.** Presence dots now render only when `capabilities.presence` is true.
+- **Backend changes while open.** After a dropped live connection comes back, the chat checks again
+  what the backend supports before catching up. A query the backend rejects for an unknown field (as
+  after a rollback) triggers the same check and is sent once more without the new fields, instead of
+  failing until the page is reloaded.
 - **Inbox search.** Staff inbox search uses the release 1D query when the backend has it, so results
   keep the customer's name, order code and read receipt instead of dropping them.
 - **Types and options.** Added `ChatMessage.senderRole` (`'staff' | 'customer' | 'system'`),

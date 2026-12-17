@@ -425,6 +425,21 @@ class PassingFailure extends ChatTransportError {
     }
 }
 
+/**
+ * The backend rejected the query itself (a field it doesn't know), as after a rollback to an older
+ * backend. Callers still see a temporary failure; `request` re-checks capabilities and retries once.
+ */
+class SchemaMismatch extends ChatTransportError {
+    constructor(message: string) {
+        super('temporary', message);
+    }
+}
+
+/** The capability probes: a mismatch on one of them is how the fallback learns, never a re-check. */
+function isCapabilityProbe(operation: { name: string }): boolean {
+    return operation.name.startsWith('GetChatV2Capabilities');
+}
+
 function isPassingFailure(error: unknown): boolean {
     return error instanceof PassingFailure;
 }
@@ -461,6 +476,7 @@ export class ChatV2Transport implements ChatTransport {
     private has1C = false;
     /** The backend has release 1D: receipts and names on conversations, plus the flags below. */
     private has1D = false;
+    private capabilityRecheck: Promise<void> | undefined;
     /** The backend advertises `followerNames`, so conversation queries ask for follower fields. */
     private hasFollowerNames = false;
     private staffStart = false;
@@ -1547,6 +1563,15 @@ export class ChatV2Transport implements ChatTransport {
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
      * this asks for `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
+    /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
+    private recheckCapabilities(): Promise<void> {
+        this.capabilityRecheck ??= this.loadChatCapabilities().finally(() => {
+            this.capabilityRecheck = undefined;
+        });
+
+        return this.capabilityRecheck;
+    }
+
     private async loadChatCapabilities(): Promise<void> {
         let result: ChatV2Capabilities | null;
 
@@ -1659,8 +1684,17 @@ export class ChatV2Transport implements ChatTransport {
                 const signal = data ? Object.values(data)[0] : undefined;
 
                 if (signal?.kind === 'LISTENER_READY') {
+                    const recovered = listener.attempt > 0;
+
                     listener.attempt = 0;
                     this.emit({ type: 'connection', status: 'connected' });
+                    // Back after a dropped connection: the backend may have changed meanwhile (a deploy or a
+                    // rollback), so learn what it supports before the catch-up refetch.
+                    if (recovered) {
+                        void this.recheckCapabilities().then(() => this.refresh(key));
+
+                        return;
+                    }
                 }
                 // A reaction changed: reload that message only, without paging or scrolling.
                 if (signal?.kind === 'MESSAGE_UPDATED' && signal.messageId) {
@@ -1897,12 +1931,21 @@ export class ChatV2Transport implements ChatTransport {
         { write = false, idempotent = false }: { write?: boolean; idempotent?: boolean } = {},
     ): Promise<TResult> {
         const isWrite = write || idempotent;
+        let rechecked = false;
 
         for (let attempt = 0; ; attempt++) {
             try {
                 return await this.requestOnce(this.hasFollowerNames ? withFollowerConversationFields(operation) : operation, variables, isWrite);
             }
             catch (error) {
+                // The backend no longer knows a field we asked for (rolled back while open): learn what it
+                // supports now and send this request once more. A rejected query ran nothing, so a write may repeat.
+                if (error instanceof SchemaMismatch && !rechecked && !isCapabilityProbe(operation)) {
+                    rechecked = true;
+                    await this.recheckCapabilities();
+                    attempt -= 1;
+                    continue;
+                }
                 if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
                     throw error;
                 }
@@ -1947,6 +1990,9 @@ export class ChatV2Transport implements ChatTransport {
             // INDETERMINATE_COMMIT: a write whose outcome is unknown. Only idempotent writes repeat it.
             if (code === 'RETRYABLE_DEPENDENCY' || code === 'INDETERMINATE_COMMIT' || code === '503') {
                 throw new PassingFailure(firstError.message ?? 'Chat is busy.');
+            }
+            if (code === 'GRAPHQL_VALIDATION_FAILED') {
+                throw new SchemaMismatch(firstError.message ?? 'Chat request was not understood.');
             }
             throw toChatV2Error(code, firstError.message);
         }

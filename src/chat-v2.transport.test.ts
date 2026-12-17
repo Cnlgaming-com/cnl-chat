@@ -1158,6 +1158,25 @@ describe('ChatV2Transport', () => {
             expect(ws.subscriptions).toHaveLength(2);
         });
 
+        it('checks again what the backend supports once a dropped connection is back', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+            ws.signal('LISTENER_READY');
+            await vi.advanceTimersByTimeAsync(0);
+            const probes = () => backend.calls.filter(call => call.operationName === 'GetChatV2CapabilitiesFollowers').length;
+            const before = probes();
+
+            ws.active[0]!.sink.error([{ message: 'busy', extensions: { code: 'RETRYABLE_DEPENDENCY' } }]);
+            await vi.advanceTimersByTimeAsync(31_000);
+            expect(probes()).toBe(before);
+
+            ws.signal('LISTENER_READY');
+            await vi.advanceTimersByTimeAsync(0);
+
+            expect(probes()).toBe(before + 1);
+        });
+
         it('stops for good when the session is gone', async () => {
             vi.useFakeTimers();
             await transport.connect(ME);
@@ -1976,6 +1995,47 @@ describe('ChatV2Transport for staff', () => {
         conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following'))).toBe(true);
+    });
+
+    it('learns a rolled-back backend from a rejected query and sends it once more without the new fields', async () => {
+        backend.on('GetChatV2CapabilitiesFollowers', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true,
+        }));
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: inbox, nextCursor: null }));
+        await transport.connect(ME);
+
+        // Rolled back to a backend without followerNames while the chat stays open.
+        backend.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
+        backend.on('GetChatV2CapabilitiesFull', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false,
+        }));
+        backend.on('GetChatV2ConversationsWithReceipts', ({ query }) => (query?.includes('followerNames')
+            ? graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Conversation".')
+            : ok('chatV2Conversations', { items: inbox, nextCursor: null })));
+        backend.calls.length = 0;
+
+        const page = await transport.listConversationPage();
+
+        expect(page.conversations.length).toBe(inbox.length);
+        const inboxCalls = backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts');
+        expect(inboxCalls.map(call => call.query?.includes('followerNames'))).toEqual([true, false]);
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName))
+            .toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+
+        // Later queries leave the new fields out from the start.
+        backend.calls.length = 0;
+        await transport.listConversationPage();
+        expect(backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts').map(call => call.query?.includes('followerNames'))).toEqual([false]);
+    });
+
+    it('does not re-check or repeat a request the backend rejects for another reason', async () => {
+        await transport.connect(ME);
+        backend.on('GetChatV2Conversations', () => graphqlError('INVALID_INPUT', 'Search is too short.'));
+        backend.calls.length = 0;
+
+        await expect(transport.listConversations({ search: 'ab' })).rejects.toMatchObject({ reason: 'invalidInput' });
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities'))).toHaveLength(0);
+        expect(backend.calls.filter(call => call.operationName === 'GetChatV2Conversations')).toHaveLength(1);
     });
 
     it('gives inbox conversations their backend id, Order and Done state', async () => {
