@@ -32,8 +32,11 @@ vi.mock('./chat-image.ts', async (importOriginal) => {
 
 const ME = { id: 'me', name: 'Me' };
 
+/** The first bytes of a real JPEG: the composer reads them to check the file is an image. */
+const JPEG_BYTES = new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]);
+
 function photo(name = 'a.jpg') {
-    return new File(['jpeg-bytes'], name, { type: 'image/jpeg' });
+    return new File([JPEG_BYTES], name, { type: 'image/jpeg' });
 }
 
 function uploaded(id: string): ChatAttachment {
@@ -284,6 +287,67 @@ describe('photos in the composer', () => {
 
         expect(refused.map(item => [item.file.name, item.error])).toEqual([['a.gif', 'attachmentUnsupported'], ['b.heic', 'attachmentUnsupported']]);
         expect(result.current.images.map(image => image.name)).toEqual(['c.jpg']);
+    });
+
+    describe('checking what the file really is', () => {
+        const PDF_BYTES = new TextEncoder().encode('%PDF-1.7\n1 0 obj');
+        const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13]);
+        const WEBP_BYTES = new Uint8Array([...Array.from('RIFF', c => c.charCodeAt(0)), 0, 0, 0, 0, ...Array.from('WEBPVP8 ', c => c.charCodeAt(0))]);
+        const GIF_BYTES = new Uint8Array(Array.from('GIF89a......', c => c.charCodeAt(0)));
+        const HEIC_BYTES = new Uint8Array([0, 0, 0, 24, ...Array.from('ftypheic', c => c.charCodeAt(0)), 0, 0, 0, 0]);
+
+        it('refuses a PDF renamed .jpg without uploading it, saying why', async () => {
+            transport.capabilities = CHAT_V2_CAPABILITIES;
+
+            const { result } = await renderThread();
+
+            act(() => void result.current.addImages([new File([PDF_BYTES], 'invoice.jpg', { type: 'image/jpeg' })]));
+            await waitFor(() => expect(result.current.images[0]?.status).toBe('failed'));
+            expect(result.current.images[0]).toMatchObject({ error: 'imageUnsupported' });
+            expect(pending).toHaveLength(0);
+            expect(shrink.calls).toHaveLength(0);
+
+            // Nothing to retry, and Send stays off while it is there.
+            act(() => result.current.retryImage(result.current.images[0]!.key));
+            expect(pending).toHaveLength(0);
+            expect(canSendMessage('hi', result.current.images)).toBe(false);
+        });
+
+        it('still uploads the real JPEG, PNG and WebP the server takes, under any name', async () => {
+            transport.capabilities = CHAT_V2_CAPABILITIES;
+
+            const { result } = await renderThread();
+
+            act(() => void result.current.addImages([
+                new File([PNG_BYTES], 'screenshot.jpg', { type: 'image/jpeg' }),
+                new File([WEBP_BYTES], 'a.webp', { type: 'image/webp' }),
+            ]));
+            await waitFor(() => expect(pending).toHaveLength(2));
+            expect(result.current.images.map(image => image.status)).toEqual(['uploading', 'uploading']);
+        });
+
+        it('lets every real image type through when the server gives no list (GIF, HEIC)', async () => {
+            const { result } = await renderThread();
+
+            act(() => void result.current.addImages([
+                new File([GIF_BYTES], 'a.gif', { type: 'image/gif' }),
+                new File([HEIC_BYTES], 'b.heic', { type: 'image/heic' }),
+                new File([PNG_BYTES], 'c.png', { type: 'image/png' }),
+            ]));
+            await waitFor(() => expect(pending).toHaveLength(3));
+            expect(result.current.images.map(image => image.name)).toEqual(['a.gif', 'b.heic', 'c.png']);
+            expect(result.current.images.filter(image => image.error)).toEqual([]);
+        });
+
+        it('refuses a real GIF named .jpg when the server does not take GIF', async () => {
+            transport.capabilities = CHAT_V2_CAPABILITIES;
+
+            const { result } = await renderThread();
+
+            act(() => void result.current.addImages([new File([GIF_BYTES], 'a.jpg', { type: 'image/jpeg' })]));
+            await waitFor(() => expect(result.current.images[0]?.error).toBe('imageUnsupported'));
+            expect(pending).toHaveLength(0);
+        });
     });
 
     it('shrinks with the server\'s edge and pixel limits', async () => {

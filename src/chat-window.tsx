@@ -8,13 +8,13 @@ import type { ChatComposerHandle } from './chat-composer.tsx';
 import type { ChatJumpTarget } from './chat-message-list.tsx';
 import type { ChatConversation, ChatMessage } from './chat.type.ts';
 
-import { ChatComposer } from './chat-composer.tsx';
+import { ChatComposer, describeImageFailure } from './chat-composer.tsx';
 import { ChatMessageList } from './chat-message-list.tsx';
 import { useChat } from './chat-provider.tsx';
 import { ChatSearch } from './chat-search.tsx';
 import { useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
-import { chatMembers, formatFileSize, isInlineImage } from './chat.util.ts';
+import { attachmentErrorValues, chatMembers, isInlineImage } from './chat.util.ts';
 import { useChatThread } from './use-chat-thread.ts';
 
 const HEADER_BUTTON = 'text-(--cnl-chat-header-text)/80! hover:text-(--cnl-chat-header-text)! shrink-0';
@@ -74,7 +74,8 @@ interface ChatWindowProps {
 
 export function ChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
     const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance } = useChat();
-    const { text } = useChatText();
+    const chatText = useChatText();
+    const { text, locale } = chatText;
     const thread = useChatThread(conversation);
     const { markRead, sendMessage, sendFile, addImages, cancelImage, retryImage, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
     const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
@@ -100,6 +101,28 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
 
     useEffect(() => watchConversation(conversation.id), [watchConversation, conversation.id]);
 
+    // A photo that fails after it was staged (wrong type, too big, upload failed, refused by the
+    // server) says so in a toast, once per failure. A retry that fails again toasts again, because
+    // the photo leaves "failed" while it retries.
+    const toastedFailures = useRef(new Set<string>());
+
+    useEffect(() => {
+        for (const image of thread.images) {
+            if (image.status !== 'failed') {
+                toastedFailures.current.delete(image.key);
+            }
+            else if (!toastedFailures.current.has(image.key)) {
+                toastedFailures.current.add(image.key);
+                notify.error(`${image.name}: ${describeImageFailure(image, chatText, capabilities)}`);
+            }
+        }
+        for (const key of toastedFailures.current) {
+            if (!thread.images.some(image => image.key === key)) {
+                toastedFailures.current.delete(key);
+            }
+        }
+    }, [thread.images, notify, chatText, capabilities]);
+
     const markReadIfVisible = useCallback(() => {
         if (isAtBottomRef.current && document.visibilityState === 'visible') {
             markRead();
@@ -120,7 +143,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const showError = useCallback(() => notify.error(text('genericError')), [notify, text]);
 
     const handleFiles = useCallback((files: File[]) => {
-        const limitValues = { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 1 };
+        const limitValues = attachmentErrorValues(capabilities, locale);
         // Photos wait in the composer and go out with the next message (which carries the quote).
         const photos = capabilities.images ? files.filter(file => isInlineImage(file.type)) : [];
         const others = files.filter(file => !photos.includes(file));
@@ -137,7 +160,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
         if (others.length > 0) {
             setReplyTo(null);
         }
-    }, [addImages, capabilities.images, capabilities.maxAttachmentBytes, capabilities.maxAttachmentsPerMessage, notify, replyTo, sendFile, text]);
+    }, [addImages, capabilities, locale, notify, replyTo, sendFile, text]);
 
     const handleJump = useCallback(async (messageId: string) => {
         if (await ensureLoaded(messageId).catch(() => false)) {

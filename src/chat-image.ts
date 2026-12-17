@@ -375,8 +375,8 @@ function hasTransparency(context: Canvas2D, width: number, height: number): bool
 }
 
 /** The file's first bytes. `FileReader` where `Blob.arrayBuffer` is missing (older browsers). */
-async function readHead(file: Blob): Promise<Uint8Array> {
-    const head = file.slice(0, HEAD_BYTES);
+async function readHead(file: Blob, length = HEAD_BYTES): Promise<Uint8Array> {
+    const head = file.slice(0, length);
 
     if (typeof head.arrayBuffer === 'function') {
         return new Uint8Array(await head.arrayBuffer());
@@ -389,6 +389,68 @@ async function readHead(file: Blob): Promise<Uint8Array> {
         reader.onerror = () => reject(reader.error);
         reader.readAsArrayBuffer(head);
     });
+}
+
+/**
+ * The image type a file really is, from its first bytes (never its name or declared type):
+ * JPEG, PNG, GIF, WebP, HEIC/HEIF, AVIF, BMP, TIFF or ICO. `undefined` for anything else (a PDF
+ * renamed to `.jpg`, text, an unknown container). HEIC and HEIF are both reported as `image/heic`.
+ */
+export function detectImageType(bytes: Uint8Array): string | undefined {
+    const ascii = (start: number, length: number) => String.fromCharCode(...bytes.subarray(start, start + length));
+
+    if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
+        return 'image/jpeg';
+    }
+    if (bytes.length >= 8 && PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) {
+        return 'image/png';
+    }
+    if (bytes.length >= 6 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) {
+        return 'image/gif';
+    }
+    if (bytes.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+        return 'image/webp';
+    }
+    if (bytes.length >= 12 && ascii(4, 4) === 'ftyp') {
+        const brand = ascii(8, 4);
+
+        if (brand === 'avif' || brand === 'avis') {
+            return 'image/avif';
+        }
+        if (['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'heif'].includes(brand)) {
+            return 'image/heic';
+        }
+    }
+    if (bytes.length >= 18 && ascii(0, 2) === 'BM' && [12, 40, 52, 56, 64, 108, 124].includes(bytes[14]! | (bytes[15]! << 8) | (bytes[16]! << 16))) {
+        return 'image/bmp';
+    }
+    if (bytes.length >= 4 && ((bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2A && bytes[3] === 0) || (bytes[0] === 0x4D && bytes[1] === 0x4D && bytes[2] === 0 && bytes[3] === 0x2A))) {
+        return 'image/tiff';
+    }
+    if (bytes.length >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0) {
+        return 'image/x-icon';
+    }
+
+    return undefined;
+}
+
+/** `detectImageType` of a file, reading only its first bytes. */
+export async function readImageType(file: Blob): Promise<string | undefined> {
+    return detectImageType(await readHead(file, 64));
+}
+
+/**
+ * Whether an image of the real type `detected` is on the server's list of types. HEIC and HEIF are
+ * one family. No list: any detected image type is allowed.
+ */
+export function isAllowedImageType(detected: string, allowedTypes: readonly string[] | undefined): boolean {
+    if (!allowedTypes) {
+        return true;
+    }
+
+    const family = (type: string) => (type === 'image/heif' ? 'image/heic' : type);
+
+    return allowedTypes.some(type => family(type) === family(detected));
 }
 
 /** Returns the file to upload: a smaller re-encoded copy, or `file` itself. Never rejects. */

@@ -7,7 +7,7 @@ import { Button, Dropdown, Input, Progress, Tooltip } from 'antd';
 import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 
 import type { ChatText } from './chat-text.ts';
-import type { ChatMessage } from './chat.type.ts';
+import type { ChatCapabilities, ChatMessage } from './chat.type.ts';
 import type { ChatImageDraft } from './use-image-drafts.ts';
 import type { VoiceRecorderError, VoiceRecording } from './use-voice-recorder.ts';
 
@@ -15,7 +15,7 @@ import { ChatEmojiPicker } from './chat-emoji-picker.tsx';
 import { FAILURE_COPY } from './chat-message-bubble.tsx';
 import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
-import { CHAT_MAX_TEXT_LENGTH, formatDuration, formatFileSize } from './chat.util.ts';
+import { attachmentErrorValues, CHAT_MAX_TEXT_LENGTH, formatDuration } from './chat.util.ts';
 import { canSendMessage } from './use-image-drafts.ts';
 import { useVoiceRecorder } from './use-voice-recorder.ts';
 
@@ -48,8 +48,18 @@ interface ChatComposerProps {
     onRetryImage?: (key: string) => void;
 }
 
+/** Why a photo in the tray failed, in words: the same text on its hover and in the toast. */
+export function describeImageFailure(image: Pick<ChatImageDraft, 'error' | 'failureReason'>, { text, locale }: Pick<ChatText, 'locale' | 'text'>, capabilities: Pick<ChatCapabilities, 'imageMimeTypes' | 'maxAttachmentBytes' | 'maxAttachmentsPerMessage'>): string {
+    if (image.error) {
+        return text(image.error, attachmentErrorValues(capabilities, locale));
+    }
+
+    return image.failureReason ? text(FAILURE_COPY[image.failureReason]) : text('imageFailed');
+}
+
 function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; onCancel: (key: string) => void; onRetry: (key: string) => void }) {
-    const { text } = useChatText();
+    const chatText = useChatText();
+    const { text } = chatText;
     const { capabilities } = useChat();
 
     return (
@@ -57,9 +67,7 @@ function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; on
             {images.map((image) => {
                 const isBusy = image.status === 'preparing' || image.status === 'uploading';
                 const isFailed = image.status === 'failed';
-                const failure = image.error
-                    ? text(image.error, { limit: formatFileSize(capabilities.maxAttachmentBytes), count: capabilities.maxAttachmentsPerMessage ?? 1 })
-                    : image.failureReason ? text(FAILURE_COPY[image.failureReason]) : text('imageFailed');
+                const failure = describeImageFailure(image, chatText, capabilities);
                 const closeLabel = text(isBusy ? 'imageCancel' : 'imageRemove');
 
                 return (

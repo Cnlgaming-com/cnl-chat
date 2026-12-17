@@ -1,19 +1,25 @@
 'use client';
 
 import { CloseOutlined, MessageOutlined } from '@ant-design/icons';
-import { Badge, Button } from 'antd';
+import { Button } from 'antd';
 import { useEffect, useState } from 'react';
 
 import { ChatBox } from './chat-box.tsx';
 import { CHAT_FLOATING_PANEL_CLASS, CHAT_PANEL_BODY_CLASS } from './chat-layout.ts';
 import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
+import { ChatUnreadBadge } from './chat-unread-badge.tsx';
 
 /** Floating chat button and panel: the new counterpart of `ChatSupportModal`. */
 export function ChatLauncher() {
     const { totalUnread } = useChat();
     const { text } = useChatText();
     const [isOpen, setIsOpen] = useState(false);
+    const unread = isOpen ? 0 : totalUnread;
+    // The button's name carries the count: the badge number beside it is hidden from screen readers.
+    const label = isOpen
+        ? text('close')
+        : unread === 1 ? text('liveSupportUnreadOne') : unread > 1 ? text('liveSupportUnread', { count: unread }) : text('liveSupport');
 
     // Same event the "24/7 Live Support" button fires today.
     useEffect(() => {
@@ -43,17 +49,17 @@ export function ChatLauncher() {
     return (
         <>
             <div className="fixed right-5.5 bottom-9 z-50">
-                <Badge count={isOpen ? 0 : totalUnread} offset={[-4, 4]}>
+                <ChatUnreadBadge count={unread} offset={[-4, 4]}>
                     <Button
                         type="primary"
                         shape="circle"
-                        aria-label={text(isOpen ? 'close' : 'liveSupport')}
+                        aria-label={label}
                         aria-expanded={isOpen}
                         icon={isOpen ? <CloseOutlined className="text-lg!" /> : <MessageOutlined className="text-xl!" />}
                         onClick={() => setIsOpen(current => !current)}
                         className="size-13! rounded-full! bg-primary-dark! shadow-lg! transition-all duration-200 hover:scale-105! hover:bg-primary-dark/80!"
                     />
-                </Badge>
+                </ChatUnreadBadge>
             </div>
 
             {isOpen && (

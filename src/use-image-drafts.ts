@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChatAttachment, ChatCapabilities, ChatFailureReason, ChatTransport } from './chat.type.ts';
 import type { ChatAttachmentError } from './chat.util.ts';
 
-import { shrinkImage } from './chat-image.ts';
+import { isAllowedImageType, readImageType, shrinkImage } from './chat-image.ts';
 import { getFailureReason, isChatCancelled } from './chat-transport.error.ts';
 import { validateAttachment } from './chat.util.ts';
 
@@ -120,6 +120,21 @@ export function useImageDrafts(transport: ChatTransport, conversationId: string,
         try {
             if (!entry.prepared) {
                 const { maxAttachmentBytes, imageMimeTypes, maxImageEdge, maxImagePixels } = limitsRef.current;
+
+                // The declared type comes from the file name, so look at the real bytes first: a PDF
+                // renamed to .jpg would otherwise go up and come back refused with no reason. A file
+                // that can't be read is let through: the server still checks it.
+                const realType = await readImageType(entry.original).catch(() => null);
+
+                if (signal.aborted) {
+                    return;
+                }
+                if (realType !== null && (!realType || !isAllowedImageType(realType, imageMimeTypes))) {
+                    patch(key, { status: 'failed', error: 'imageUnsupported' });
+
+                    return;
+                }
+
                 const prepared = await shrinkImage(entry.original, {
                     maxBytes: maxAttachmentBytes,
                     allowedTypes: imageMimeTypes,

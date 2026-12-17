@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.4 - 2026-12-17
+
+- **A photo that isn't one says so.** The composer now reads a picked photo's first bytes before
+  uploading it. A PDF (or any file) renamed `.jpg` is no longer uploaded to come back refused with
+  "This message can't be sent."; it fails at once with the new text `imageUnsupported` ("This file
+  type isn't supported. Send a {types} photo."), where `{types}` lists only what the server takes
+  (from `imageMimeTypes`; "JPG, PNG, or WebP" on Chat v2). Real JPEG, PNG, WebP, GIF and HEIC files
+  still go through under any name, so long as the server's list has them.
+- **A toast for every failed photo.** When a staged photo fails (unsupported type, too big, upload
+  failed, refused by the server) the chat shows one toast with the reason, through `notify.error`
+  (AntD `message` by default), once per failure; a retry that fails again toasts again. The hover
+  text on the failed photo is the same reason.
+- **Unread counts for screen readers.** The floating launcher's accessible name includes the count
+  ("Live Support, 6 unread"), and inbox rows and the unread Order chips announce theirs ("6 unread").
+  The badge number itself is hidden from screen readers so it isn't read twice.
+- New texts for hosts to translate: `imageUnsupported` (`{types}`), `liveSupportUnread` (`{count}`),
+  `liveSupportUnreadOne`, `unreadCount` (`{count}`), `unreadCountOne`. `ChatAttachmentError` gains
+  `'imageUnsupported'`; the refusal texts now also receive `{types}`.
+
 ## 0.7.3 - 2026-12-17
 
 - Staff `ChatBox` and `ChatOpenParams` gain optional `customerName` so an admin Order chat with no

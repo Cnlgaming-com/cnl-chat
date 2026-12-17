@@ -13,6 +13,9 @@ import { CHAT_V2_CAPABILITIES } from './chat-v2.transport.ts';
 
 const ME = { id: 'me', name: 'Me' };
 
+/** The first bytes of a real JPEG: the composer reads them to check the file is an image. */
+const JPEG_BYTES = new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01]);
+
 describe('ChatBox', () => {
     let transport: MockChatTransport;
 
@@ -444,7 +447,7 @@ describe('ChatBox with a Phase 1 backend', () => {
 
         const send = () => screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement;
 
-        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File(['x'], 'a.jpg', { type: 'image/jpeg' })] } });
+        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File([JPEG_BYTES], 'a.jpg', { type: 'image/jpeg' })] } });
         expect(await screen.findByRole('status', { name: 'Uploading a.jpg' })).toBeTruthy();
         fireEvent.change(screen.getByRole('textbox', { name: 'Type a message…' }), { target: { value: 'look' } });
         expect(send().disabled).toBe(true);
@@ -454,7 +457,7 @@ describe('ChatBox with a Phase 1 backend', () => {
         await waitFor(() => expect(send().disabled).toBe(false));
 
         // A second photo: Send is off again while it uploads, and cancelling it aborts the upload.
-        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File(['y'], 'b.jpg', { type: 'image/jpeg' })] } });
+        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File([JPEG_BYTES], 'b.jpg', { type: 'image/jpeg' })] } });
         await waitFor(() => expect(uploads).toHaveLength(2));
         expect(send().disabled).toBe(true);
         fireEvent.click(screen.getByRole('button', { name: 'Cancel upload' }));
@@ -471,13 +474,82 @@ describe('ChatBox with a Phase 1 backend', () => {
             .mockResolvedValueOnce({ id: 'att-1', url: 'https://cdn.test/a.jpg', name: 'a.jpg', size: 1, mimeType: 'image/jpeg' });
         await renderPhaseOne();
 
-        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File(['x'], 'a.jpg', { type: 'image/jpeg' })] } });
+        fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File([JPEG_BYTES], 'a.jpg', { type: 'image/jpeg' })] } });
 
         const retry = await screen.findByRole('button', { name: 'Retry upload: Couldn\'t reach chat. Retry in a moment.' });
 
         expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(true);
         fireEvent.click(retry);
         await waitFor(() => expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(false));
+    });
+
+    describe('a photo that fails', () => {
+        const PDF_BYTES = new TextEncoder().encode('%PDF-1.7\n1 0 obj');
+
+        function renderWithNotify() {
+            const notify = { error: vi.fn(), success: vi.fn() };
+
+            URL.createObjectURL = vi.fn(() => 'blob:local');
+            URL.revokeObjectURL = vi.fn();
+            render(
+                <ChatProvider transport={transport} me={ME} notify={notify}>
+                    <ChatBox orderId="48213" orderCode="CNL-48213" />
+                </ChatProvider>,
+            );
+
+            return notify;
+        }
+
+        const UNSUPPORTED = 'This file type isn\'t supported. Send a JPG, PNG, or WebP photo.';
+
+        it('says the file type is not supported, in a toast and on hover, for a PDF renamed .jpg', async () => {
+            const upload = vi.spyOn(transport, 'uploadAttachment');
+            const notify = renderWithNotify();
+
+            await screen.findByText('Hi, how long will delivery take?');
+            fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File([PDF_BYTES], 'invoice.jpg', { type: 'image/jpeg' })] } });
+
+            const failed = await screen.findByRole('alert', { name: UNSUPPORTED });
+
+            expect(upload).not.toHaveBeenCalled();
+            expect(notify.error).toHaveBeenCalledTimes(1);
+            expect(notify.error).toHaveBeenCalledWith(`invoice.jpg: ${UNSUPPORTED}`);
+
+            // Hover shows the same reason, not the generic "can't be sent".
+            fireEvent.mouseEnter(failed);
+            expect((await screen.findAllByText(UNSUPPORTED)).length).toBeGreaterThan(0);
+            expect(screen.queryByText('This message can\'t be sent.')).toBeNull();
+
+            // Re-rendering the composer (typing) doesn't toast it again.
+            fireEvent.change(screen.getByRole('textbox', { name: 'Type a message…' }), { target: { value: 'hello' } });
+            expect(notify.error).toHaveBeenCalledTimes(1);
+        });
+
+        it('toasts a failed upload once, and again when the retry fails again', async () => {
+            vi.spyOn(transport, 'uploadAttachment')
+                .mockRejectedValueOnce(new ChatTransportError('temporary'))
+                .mockRejectedValueOnce(new ChatTransportError('rateLimited'));
+
+            const notify = renderWithNotify();
+
+            await screen.findByText('Hi, how long will delivery take?');
+            fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File([JPEG_BYTES], 'a.jpg', { type: 'image/jpeg' })] } });
+
+            fireEvent.click(await screen.findByRole('button', { name: 'Retry upload: Couldn\'t reach chat. Retry in a moment.' }));
+            await waitFor(() => expect(notify.error).toHaveBeenCalledTimes(2));
+            expect(notify.error).toHaveBeenNthCalledWith(1, 'a.jpg: Couldn\'t reach chat. Retry in a moment.');
+            expect(notify.error).toHaveBeenNthCalledWith(2, 'a.jpg: You\'re sending too fast. Wait a moment, then retry.');
+        });
+
+        it('lists only the types the server takes', async () => {
+            transport.capabilities = { ...CHAT_V2_CAPABILITIES, imageMimeTypes: ['image/jpeg', 'image/png'] };
+
+            const notify = renderWithNotify();
+
+            await screen.findByText('Hi, how long will delivery take?');
+            fireEvent.change(screen.getByTestId('chat-file-input'), { target: { files: [new File([PDF_BYTES], 'x.jpg', { type: 'image/jpeg' })] } });
+            await waitFor(() => expect(notify.error).toHaveBeenCalledWith('x.jpg: This file type isn\'t supported. Send a JPG or PNG photo.'));
+        });
     });
 
     it('shows chat as unavailable when the backend has it off', async () => {

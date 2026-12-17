@@ -162,8 +162,38 @@ export function formatDuration(totalSeconds: number): string {
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-/** Why a file was refused. `attachmentLimit`: the message already has as many photos as it may carry. */
-export type ChatAttachmentError = 'attachmentEmpty' | 'attachmentTooLarge' | 'attachmentBlocked' | 'attachmentUnsupported' | 'attachmentLimit';
+/**
+ * Why a file was refused. `attachmentLimit`: the message already has as many photos as it may carry.
+ * `imageUnsupported`: the file's real content isn't an image type the chat takes (a PDF renamed
+ * `.jpg`), found by reading its first bytes after it was picked.
+ */
+export type ChatAttachmentError = 'attachmentEmpty' | 'attachmentTooLarge' | 'attachmentBlocked' | 'attachmentUnsupported' | 'attachmentLimit' | 'imageUnsupported';
+
+const IMAGE_TYPE_NAMES: Record<string, string> = {
+    'image/jpeg': 'JPG',
+    'image/png': 'PNG',
+    'image/webp': 'WebP',
+    'image/gif': 'GIF',
+    'image/heic': 'HEIC',
+    'image/heif': 'HEIC',
+    'image/avif': 'AVIF',
+};
+
+/** What a photo may be, for people: "JPG, PNG, or WebP" (the list follows the locale). Without a list from the server, the usual four. */
+export function describeImageTypes(imageMimeTypes: readonly string[] | undefined, locale = 'en-US'): string {
+    const names = [...new Set((imageMimeTypes ?? ['image/jpeg', 'image/png', 'image/webp', 'image/gif']).map(type => IMAGE_TYPE_NAMES[type]).filter((name): name is string => !!name))];
+
+    return new Intl.ListFormat(locale, { type: 'disjunction' }).format(names);
+}
+
+/** The values the refusal texts (`ChatAttachmentError` keys) fill in. */
+export function attachmentErrorValues(capabilities: Pick<ChatCapabilities, 'maxAttachmentBytes' | 'maxAttachmentsPerMessage' | 'imageMimeTypes'>, locale?: string) {
+    return {
+        limit: formatFileSize(capabilities.maxAttachmentBytes),
+        count: capabilities.maxAttachmentsPerMessage ?? 1,
+        types: describeImageTypes(capabilities.imageMimeTypes, locale),
+    };
+}
 
 type AttachmentLimits = Pick<ChatCapabilities, 'files' | 'images' | 'imageMimeTypes' | 'maxAttachmentBytes'>;
 
