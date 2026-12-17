@@ -1,11 +1,11 @@
 'use client';
 
 import { LeftOutlined } from '@ant-design/icons';
-import { Badge } from 'antd';
 
 import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
 import { chatThemeStyle } from './chat-theme.ts';
+import { ChatUnreadBadge, UnreadAnnouncement } from './chat-unread-badge.tsx';
 
 export interface ChatUnreadOrdersProps {
     /** The Order whose chat is on screen, when one is. */
@@ -20,7 +20,8 @@ export interface ChatUnreadOrdersProps {
  */
 export function ChatUnreadOrders({ activeOrderId, onSelect }: ChatUnreadOrdersProps) {
     const { unread, appearance } = useChat();
-    const { text } = useChatText();
+    const chatText = useChatText();
+    const { text } = chatText;
     const orders = (unread?.conversations ?? []).flatMap(({ orderId, orderCode, unreadCount }) => (orderId && orderId !== activeOrderId && unreadCount > 0
         ? [{ orderId, unreadCount, ...(orderCode ? { orderCode } : {}) }]
         : []));
@@ -46,7 +47,8 @@ export function ChatUnreadOrders({ activeOrderId, onSelect }: ChatUnreadOrdersPr
             {orders.map(({ orderId, orderCode, unreadCount }) => (
                 <button key={orderId} type="button" onClick={() => onSelect({ orderId, ...(orderCode ? { orderCode } : {}) })} className={button}>
                     {orderCode ?? orderId}
-                    <Badge count={unreadCount} size="small" color="#e0245e" />
+                    <UnreadAnnouncement count={unreadCount} chatText={chatText} />
+                    <ChatUnreadBadge count={unreadCount} size="small" color="#e0245e" />
                 </button>
             ))}
         </nav>

@@ -2,14 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
     canReencode,
+    detectImageType,
     fitSize,
     IMAGE_MAX_EDGE,
     IMAGE_QUALITY,
+    isAllowedImageType,
     isAnimatedImage,
     keepsOriginal,
     outputTypes,
     pickUploadFile,
     PNG_KEEP_BYTES,
+    readImageType,
     readImageHeader,
     shrinkImage,
 } from './chat-image.ts';
@@ -508,5 +511,53 @@ describe('shrinkImage', () => {
         const original = file('not-really-an-image', 'a.heic', 'image/heic');
 
         expect(await shrinkImage(original, { maxBytes: 5 * MB })).toBe(original);
+    });
+});
+
+describe('detectImageType', () => {
+    const pad = (bytes: number[]) => new Uint8Array([...bytes, ...Array.from({ length: 24 }, () => 0)]);
+    const box = (brand: string) => pad([0, 0, 0, 24, ...ascii('ftyp'), ...ascii(brand)]);
+
+    it('names the real type from the first bytes', () => {
+        expect(detectImageType(pad([0xFF, 0xD8, 0xFF, 0xE0]))).toBe('image/jpeg');
+        expect(detectImageType(png())).toBe('image/png');
+        expect(detectImageType(pad(ascii('GIF89a')))).toBe('image/gif');
+        expect(detectImageType(pad(ascii('GIF87a')))).toBe('image/gif');
+        expect(detectImageType(webp('VP8 '))).toBe('image/webp');
+        expect(detectImageType(box('heic'))).toBe('image/heic');
+        expect(detectImageType(box('mif1'))).toBe('image/heic');
+        expect(detectImageType(box('avif'))).toBe('image/avif');
+        expect(detectImageType(pad([0x49, 0x49, 0x2A, 0x00]))).toBe('image/tiff');
+    });
+
+    it('reads the compatible brands of an ftyp box, AVIF before HEIC', () => {
+        const withBrands = (major: string, ...compatible: string[]) => pad([0, 0, 0, 16 + compatible.length * 4, ...ascii('ftyp'), ...ascii(major), 0, 0, 0, 0, ...compatible.flatMap(ascii)]);
+
+        expect(detectImageType(withBrands('miaf'))).toBe('image/heic');
+        expect(detectImageType(withBrands('miaf', 'heic'))).toBe('image/heic');
+        expect(detectImageType(withBrands('mif1', 'avif'))).toBe('image/avif');
+        expect(detectImageType(withBrands('mif1', 'heic', 'avis'))).toBe('image/avif');
+        // Brands past the box's own size don't count.
+        expect(detectImageType(withBrands('mp42', 'isom'))).toBeUndefined();
+    });
+
+    it('finds nothing in a PDF, text or an empty file, whatever the name says', () => {
+        expect(detectImageType(pad(ascii('%PDF-1.7')))).toBeUndefined();
+        expect(detectImageType(pad(ascii('BM is not a bitmap')))).toBeUndefined();
+        expect(detectImageType(new TextEncoder().encode('hello'))).toBeUndefined();
+        expect(detectImageType(new Uint8Array())).toBeUndefined();
+        expect(detectImageType(box('mp42'))).toBeUndefined();
+    });
+
+    it('reads a file\'s own bytes, not its declared type', async () => {
+        expect(await readImageType(new File([new TextEncoder().encode('%PDF-1.7 ...')], 'scan.jpg', { type: 'image/jpeg' }))).toBeUndefined();
+        expect(await readImageType(new File([png() as BlobPart], 'shot.jpg', { type: 'image/jpeg' }))).toBe('image/png');
+    });
+
+    it('checks the real type against the server\'s list, HEIC and HEIF as one', () => {
+        expect(isAllowedImageType('image/png', ['image/jpeg', 'image/png'])).toBe(true);
+        expect(isAllowedImageType('image/gif', ['image/jpeg', 'image/png'])).toBe(false);
+        expect(isAllowedImageType('image/heic', ['image/heif'])).toBe(true);
+        expect(isAllowedImageType('image/gif', undefined)).toBe(true);
     });
 });

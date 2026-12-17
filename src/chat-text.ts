@@ -79,9 +79,15 @@ export const CHAT_COPY = {
     /** Composer photo tray: uploads a failed photo again. */
     imageRetry: 'Retry upload',
     imageUnavailable: 'Image unavailable',
+    /** A photo whose real content isn't an accepted image type. `{types}`: e.g. "JPG, PNG, or WebP". */
+    imageUnsupported: 'This file type isn\'t supported. Send a {types} photo.',
     /** Composer photo tray, for screen readers: a photo still uploading. */
     imageUploading: 'Uploading {name}',
     liveSupport: 'Live Support',
+    /** The launcher button's name while chats are unread. `{count}` is 2 or more. */
+    liveSupportUnread: 'Live Support, {count} unread',
+    /** The same for exactly one unread message. */
+    liveSupportUnreadOne: 'Live Support, 1 unread',
     loadFailed: 'Chat failed to load.',
     loadingOlder: 'Loading earlier messages…',
     locationDenied: 'We couldn\'t get your location. Check your browser permissions.',
@@ -126,6 +132,10 @@ export const CHAT_COPY = {
     sentTickHint: 'Sent, not read yet',
     typingOne: '{name} is typing…',
     typingMany: 'Several people are typing…',
+    /** Read by screen readers on a conversation with unread messages. `{count}` is 2 or more. */
+    unreadCount: '{count} unread',
+    /** The same for exactly one unread message. */
+    unreadCountOne: '1 unread',
     unreadDivider: 'Unread messages',
     unreadOrders: 'Unread order chats',
     unreadOrdersBack: 'Back to general chat',

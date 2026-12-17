@@ -1,6 +1,6 @@
 'use client';
 
-import { Avatar, Badge, Button, Empty, Input, Segmented, Spin, Switch } from 'antd';
+import { Avatar, Button, Empty, Input, Segmented, Spin, Switch } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatConversation, ChatConversationKind, ChatFailureReason } from './chat.type.ts';
@@ -9,6 +9,7 @@ import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
 import { getFailureReason } from './chat-transport.error.ts';
+import { ChatUnreadBadge, UnreadAnnouncement } from './chat-unread-badge.tsx';
 import { ChatWindow } from './chat-window.tsx';
 import { filterConversations } from './chat.util.ts';
 import { useConversationPages } from './use-conversation-pages.ts';
@@ -74,7 +75,8 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
                     </span>
                     <span className="flex items-center justify-between gap-2">
                         <span className={`truncate text-xs ${muted}`}>{lastMessage ? getMessagePreview(lastMessage, chatText) : ''}</span>
-                        <Badge count={unreadCount} size="small" color="#e0245e" />
+                        <UnreadAnnouncement count={unreadCount} chatText={chatText} />
+                        <ChatUnreadBadge count={unreadCount} size="small" color="#e0245e" />
                     </span>
                 </span>
             </button>
@@ -96,7 +98,8 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
                 </span>
                 <span className="flex items-center justify-between gap-2">
                     <span className="truncate text-xs text-(--cnl-chat-muted)">{lastMessage ? getMessagePreview(lastMessage, chatText) : ''}</span>
-                    <Badge count={unreadCount} size="small" color="#047a67" />
+                    <UnreadAnnouncement count={unreadCount} chatText={chatText} />
+                    <ChatUnreadBadge count={unreadCount} size="small" color="#047a67" />
                 </span>
             </span>
         </button>
