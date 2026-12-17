@@ -202,7 +202,8 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
             id: `GENERAL-${me.id}`,
             kind: 'general',
             title: supportTeamName,
-            ...(isStaff ? { followerNames: [AGENT_BAO.name, AGENT_MAI.name] } : {}),
+            followerNames: [AGENT_MAI.name, AGENT_BAO.name],
+            following: isStaff,
         });
         for (let index = 60; index > 0; index -= 1) {
             const fromMe = index % 3 === 0;

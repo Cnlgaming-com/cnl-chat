@@ -1101,38 +1101,157 @@ describe('Order and General chat display', () => {
         t.disconnect();
     });
 
-    it('renders General staff header with followerNames ([], ["A"], ["A", "B"])', async () => {
-        const makeGeneralStaff = (followerNames?: string[]): ChatConversation => ({
-            id: 'GENERAL-cust-1',
+    it.each(['dark', 'classic'] as const)('renders General customer header from followerNames ([], ["B", "A"], 4 names) (%s)', async (appearance) => {
+        const makeGeneralCustomer = (followerNames: string[]): ChatConversation => ({
+            id: 'GENERAL-me',
             kind: 'general',
-            title: 'Jane Doe',
-            participants: [ME, { id: 'cust-1', name: 'Jane Doe' }],
+            title: 'Cnlgaming Support',
+            participants: [ME, { id: 'support', name: 'Cnlgaming Support' }],
+            doneThroughSequence: ULID_1,
+            followerNames,
             unreadCount: 0,
             updatedAt: '2026-12-18T00:00:00.000Z',
-            ...(followerNames ? { followerNames } : {}),
         });
 
-        // Empty followerNames -> no subtitle
-        let t = setupTransport({ isStaff: true, conversation: makeGeneralStaff([]), messages: [] });
-        let view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
-        await screen.findByText('Jane Doe');
+        // followerNames [] with post-Done staff messages loaded -> team avatar + team line
+        let t = setupTransport({
+            isStaff: false,
+            conversation: makeGeneralCustomer([]),
+            messages: [
+                makeMessage('a1', { senderId: 'agent-1', senderName: 'Alice', sequence: ULID_2, text: 'After Done' }),
+            ],
+        });
+        let view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        await screen.findByText('After Done');
         let header = document.querySelector('header')!;
-        expect(header.textContent).toContain('Jane Doe');
+        expect(header.textContent).toContain('CS');
+        expect(header.textContent).toContain('Our support team will reply here');
+        expect(header.textContent).not.toContain('Alice');
+        view.unmount();
+        t.disconnect();
+
+        // ["B", "A"] -> B then A (avatars and names in order)
+        t = setupTransport({
+            isStaff: false,
+            conversation: makeGeneralCustomer(['B', 'A']),
+            messages: [],
+        });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        await screen.findByText('B, A');
+        header = document.querySelector('header')!;
+        expect(Array.from(header.querySelectorAll('.ant-avatar')).map(el => el.textContent)).toEqual(['B', 'A']);
+        expect(screen.getByLabelText('B, A')).toBeTruthy();
+        view.unmount();
+        t.disconnect();
+
+        // 4 names -> 3 avatars + "+1" chip, full list in aria-label
+        t = setupTransport({
+            isStaff: false,
+            conversation: makeGeneralCustomer(['Alice', 'Bob', 'Cara', 'Dan']),
+            messages: [],
+        });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        await screen.findByText('Alice, Bob, Cara +1');
+        header = document.querySelector('header')!;
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(4); // 3 avatars + "+1" chip
+        expect(screen.getByLabelText('Alice, Bob, Cara, Dan')).toBeTruthy();
+        view.unmount();
+        t.disconnect();
+    });
+
+    it.each(['dark', 'classic'] as const)('renders General staff header with customer first, joined agents, participant count badge, and caseStaff fallback (%s)', async (appearance) => {
+        const makeGeneralStaff = (options: { followerNames?: string[]; following?: boolean; doneThroughSequence?: string } = {}): ChatConversation => ({
+            id: 'GENERAL-cust-1',
+            kind: 'general',
+            title: 'Jane',
+            participants: [ME, { id: 'cust-1', name: 'Jane' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+            ...(options.followerNames !== undefined ? { followerNames: options.followerNames } : {}),
+            ...(options.following !== undefined ? { following: options.following } : {}),
+            ...(options.doneThroughSequence !== undefined ? { doneThroughSequence: options.doneThroughSequence } : {}),
+        });
+
+        // followerNames ["A"], following true -> "Jane" then "A", badge 3, no "Following:", no presence dot
+        let t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: ['A'], following: true }), messages: [] });
+        let view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        let titleEl = await screen.findByText('Jane');
+        let header = document.querySelector('header')!;
+        expect(titleEl.nextElementSibling?.textContent).toBe('A');
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('3');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(3);
+        expect(header.textContent).not.toContain('Following:');
+        expect(screen.queryByTestId('chat-presence-dot')).toBeNull();
+        view.unmount();
+        t.disconnect();
+
+        // followerNames ["A"], following false -> "Jane" then "A", badge 2
+        t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: ['A'], following: false }), messages: [] });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        titleEl = await screen.findByText('Jane');
+        header = document.querySelector('header')!;
+        expect(titleEl.nextElementSibling?.textContent).toBe('A');
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('2');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2);
         expect(header.textContent).not.toContain('Following:');
         view.unmount();
         t.disconnect();
 
-        // ["A"] -> "Following: A"
-        t = setupTransport({ isStaff: true, conversation: makeGeneralStaff(['A']), messages: [] });
-        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
-        await screen.findByText('Following: A');
+        // followerNames [], following true -> no agent names, badge 2
+        t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: [], following: true }), messages: [] });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        titleEl = await screen.findByText('Jane');
+        header = document.querySelector('header')!;
+        expect(titleEl.nextElementSibling).toBeNull();
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('2');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2);
+        expect(header.textContent).not.toContain('Following:');
         view.unmount();
         t.disconnect();
 
-        // ["A", "B"] -> "Following: A, B"
-        t = setupTransport({ isStaff: true, conversation: makeGeneralStaff(['A', 'B']), messages: [] });
-        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
-        await screen.findByText('Following: A, B');
+        // followerNames [], following false -> single customer avatar, no badge, no agent names
+        t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: [], following: false }), messages: [] });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        titleEl = await screen.findByText('Jane');
+        header = document.querySelector('header')!;
+        expect(titleEl.nextElementSibling).toBeNull();
+        expect(screen.queryByTestId('chat-participant-count')).toBeNull();
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(1);
+        expect(header.textContent).not.toContain('Following:');
+        view.unmount();
+        t.disconnect();
+
+        // 4 followers + following -> 3 avatars + badge 6, agent names joined with " · "
+        t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: ['A', 'B', 'C', 'D'], following: true }), messages: [] });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        titleEl = await screen.findByText('Jane');
+        header = document.querySelector('header')!;
+        expect(titleEl.nextElementSibling?.textContent).toBe('A · B · C · D');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(3);
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('6');
+        expect(header.textContent).not.toContain('Following:');
+        view.unmount();
+        t.disconnect();
+
+        // undefined followerNames -> caseStaff minus viewer, viewer counted if in caseStaff
+        t = setupTransport({
+            isStaff: true,
+            presence: false,
+            conversation: makeGeneralStaff({ doneThroughSequence: ULID_1 }),
+            messages: [
+                makeMessage('before', { senderId: 'agent-old', senderName: 'Old', sequence: ULID_1, text: 'Before' }),
+                makeMessage('a1', { senderId: 'agent-1', senderName: 'Alice', sequence: ULID_2, text: 'Hi from Alice' }),
+                makeMessage('me1', { senderId: ME.id, senderName: ME.name, sequence: ULID_3, text: 'Hi from Me' }),
+            ],
+        });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
+        await screen.findByText('Hi from Me');
+        titleEl = screen.getByText('Jane');
+        header = document.querySelector('header')!;
+        expect(titleEl.nextElementSibling?.textContent).toBe('Alice');
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('3');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(3);
+        expect(header.textContent).not.toContain('Following:');
         view.unmount();
         t.disconnect();
     });

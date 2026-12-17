@@ -48,6 +48,7 @@ import {
     CUSTOMER_INBOX_UPDATES,
     GET_CAPABILITIES,
     GET_CAPABILITIES_1D,
+    GET_CAPABILITIES_FOLLOWERS,
     GET_CONVERSATION,
     GET_CONVERSATION_1D,
     GET_CONVERSATIONS,
@@ -64,7 +65,7 @@ import {
     OPEN_CONVERSATION,
     SEND_MESSAGE,
     SET_REACTION,
-    withStaffConversationFields,
+    withFollowerConversationFields,
 } from './chat-v2.operations.ts';
 
 /**
@@ -460,6 +461,8 @@ export class ChatV2Transport implements ChatTransport {
     private has1C = false;
     /** The backend has release 1D: receipts and names on conversations, plus the flags below. */
     private has1D = false;
+    /** The backend advertises `followerNames`, so conversation queries ask for follower fields. */
+    private hasFollowerNames = false;
     private staffStart = false;
     private customerUnread = false;
     /** The latest copy of each message handed to the UI, by id: reactions start from it. */
@@ -1121,6 +1124,7 @@ export class ChatV2Transport implements ChatTransport {
         this.mediaLoaded = false;
         this.has1C = false;
         this.has1D = false;
+        this.hasFollowerNames = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.messages.clear();
@@ -1288,7 +1292,8 @@ export class ChatV2Transport implements ChatTransport {
             ...(scope.orderId ? { orderId: scope.orderId } : {}),
             ...(remote ? { done: remote.done, markDoneAvailable: remote.markDoneAvailable } : {}),
             ...(remote?.doneThroughSequence ? { doneThroughSequence: remote.doneThroughSequence } : {}),
-            ...(this.isStaff && remote?.followerNames ? { followerNames: remote.followerNames } : {}),
+            ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
+            ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
         };
     }
 
@@ -1546,17 +1551,24 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
     private async loadChatCapabilities(): Promise<void> {
         let result: ChatV2Capabilities | null;
 
         this.has1D = false;
+        this.hasFollowerNames = false;
         this.staffStart = false;
         this.customerUnread = false;
         try {
             try {
-                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } })).chatV2Capabilities);
+                try {
+                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } })).chatV2Capabilities);
+                    this.hasFollowerNames = !!result?.followerNames;
+                }
+                catch {
+                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } })).chatV2Capabilities);
+                }
                 this.has1D = true;
                 this.staffStart = this.isStaff && !!result?.staffStart;
                 this.customerUnread = !this.isStaff && !!result?.customerUnread;
@@ -1894,7 +1906,7 @@ export class ChatV2Transport implements ChatTransport {
 
         for (let attempt = 0; ; attempt++) {
             try {
-                return await this.requestOnce(this.isStaff ? withStaffConversationFields(operation) : operation, variables, isWrite);
+                return await this.requestOnce(this.hasFollowerNames ? withFollowerConversationFields(operation) : operation, variables, isWrite);
             }
             catch (error) {
                 if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {

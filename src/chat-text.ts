@@ -21,8 +21,6 @@ export const CHAT_COPY = {
     alertsTitle: 'Notification settings',
     attachFile: 'Photo or file',
     attachMenu: 'Attach',
-    /** General chat header (staff side): staff following this conversation. */
-    chatFollowers: 'Following: {names}',
     chatMembers: 'In this chat: {names}',
     chatMembersYou: 'you',
     attachmentBlocked: 'This file type can\'t be sent.',

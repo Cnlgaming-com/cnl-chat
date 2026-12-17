@@ -182,8 +182,14 @@ export interface ChatConversation {
     done?: boolean;
     /** Sequence of the last message covered by the most recent Done. */
     doneThroughSequence?: string;
-    /** Staff: sorted display names of staff following this conversation. Never set for customers. */
+    /**
+     * Joined agents in first-reply order: for staff, followers excluding the viewer; for customers,
+     * names in General chats (`[]` when none) and absent in Order chats. Undefined when the backend
+     * does not supply the field.
+     */
     followerNames?: string[];
+    /** Whether the viewer is following this conversation. */
+    following?: boolean;
     /** Staff: Mark done is available now. */
     markDoneAvailable?: boolean;
 }
