@@ -305,6 +305,7 @@ describe('ChatV2Transport', () => {
         });
 
         it('falls back from followers capabilities to 1D then 1C and omits followerNames/following on older backends', async () => {
+            backend.on('GetChatV2Capabilities', () => ok('chatV2Capabilities', { reply: true, reactions: true, reactionEmojis: ['👍'] }));
             await transport.connect(ME);
 
             await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
@@ -1912,6 +1913,7 @@ describe('ChatV2Transport for staff', () => {
 
     it('asks for followerNames and following on every staff conversation query only when capabilities.followerNames is true', async () => {
         // Without the capability flag: falls back to 1D then 1C, and no query carries followerNames or following.
+        backend.on('GetChatV2Capabilities', () => ok('chatV2Capabilities', { reply: true, reactions: true, reactionEmojis: ['👍'] }));
         await transport.connect(ME);
         await transport.listConversations();
 
