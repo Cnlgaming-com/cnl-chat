@@ -1684,6 +1684,25 @@ describe('ChatV2Transport for staff', () => {
             backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: 'conv-started', messageId: 'm1', sequence: 's1', sentAt: '2026-12-13T03:00:00.000Z' }));
         });
 
+        it('searches with the release 1D query, so results keep the customer name, order code and read receipt', async () => {
+            const matched = conversation({ id: 'conv-match', channel: 'ORDER', orderId: 'o-99', orderCode: 'CNL-99', customerName: 'Dana', peerLastReadSequence: 's3' });
+
+            backend.on('GetChatV2ConversationsWithReceipts', ({ variables }) => ok('chatV2Conversations', {
+                items: variables.input?.['search'] ? [matched] : inbox,
+                nextCursor: null,
+            }));
+            await transport.connect(ME);
+            const callsBefore = backend.count('GetChatV2Conversations');
+
+            const results = await transport.listConversations({ search: 'CNL-99' });
+
+            expect(backend.count('GetChatV2Conversations')).toBe(callsBefore);
+            expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50, search: 'CNL-99' });
+            expect(results).toHaveLength(1);
+            expect(results[0]).toMatchObject({ id: 'ORDER-o-99', remoteId: 'conv-match', orderCode: 'CNL-99' });
+            expect(results[0]?.participants.map(participant => participant.name)).toContain('Dana');
+        });
+
         it('opens an Order chat nobody has started without creating it, and leaves it out of the inbox', async () => {
             await transport.connect(ME);
 

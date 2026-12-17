@@ -17,6 +17,8 @@
   avatar group (customer, agents, viewer when `following`, up to 3 avatars) with a total
   participant count badge when 2 or more participants are present.
 - **Presence indicator.** Presence dots now render only when `capabilities.presence` is true.
+- **Inbox search.** Staff inbox search uses the release 1D query when the backend has it, so results
+  keep the customer's name, order code and read receipt instead of dropping them.
 - **Types and options.** Added `ChatMessage.senderRole` (`'staff' | 'customer' | 'system'`),
   `ChatConversation.doneThroughSequence`, `ChatConversation.followerNames`,
   `ChatConversation.following`, and `supportTeamName` on `ChatProvider` and transport options. New

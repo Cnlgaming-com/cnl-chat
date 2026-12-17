@@ -544,19 +544,13 @@ export class ChatV2Transport implements ChatTransport {
 
         if (search && this.isStaff) {
             const generation = this.generation;
-            const data = await this.request(GET_CONVERSATIONS, {
-                input: { audience: this.audience, filter: 'ALL', limit: INBOX_PAGE, search },
-            });
-            const page = this.unwrap(data.chatV2Conversations);
+            // The same query and bookkeeping as the inbox pages, so results keep the customer's name and order code.
+            const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE, search });
 
             return page.items.map((remote) => {
                 const scope = this.scopeForRemote(remote);
 
-                if (generation === this.generation) {
-                    scope.remote = remote;
-                }
-
-                return this.toConversation(scope);
+                return this.toConversation(generation === this.generation ? this.applyRemote(scope, remote) : scope);
             });
         }
 
