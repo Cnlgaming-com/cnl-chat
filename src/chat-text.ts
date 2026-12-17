@@ -21,6 +21,8 @@ export const CHAT_COPY = {
     alertsTitle: 'Notification settings',
     attachFile: 'Photo or file',
     attachMenu: 'Attach',
+    /** General chat header (staff side): staff following this conversation. */
+    chatFollowers: 'Following: {names}',
     chatMembers: 'In this chat: {names}',
     chatMembersYou: 'you',
     attachmentBlocked: 'This file type can\'t be sent.',
@@ -130,6 +132,8 @@ export const CHAT_COPY = {
     sentTick: 'Sent',
     /** Tooltip on "Sent". */
     sentTickHint: 'Sent, not read yet',
+    /** General chat header (customer side) before any agent has replied in the current case. */
+    supportWillReply: 'Our support team will reply here',
     typingOne: '{name} is typing…',
     typingMany: 'Several people are typing…',
     /** Read by screen readers on a conversation with unread messages. `{count}` is 2 or more. */

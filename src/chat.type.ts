@@ -7,6 +7,8 @@
 
 export type ChatConversationKind = 'order' | 'general';
 
+export type ChatSenderRole = 'staff' | 'customer' | 'system';
+
 export type ChatMessageKind = 'text' | 'image' | 'file' | 'voice' | 'location' | 'system';
 
 export type ChatDeliveryStatus = 'sending' | 'sent' | 'failed';
@@ -120,6 +122,8 @@ export interface ChatMessage {
     senderId: string;
     senderName: string;
     senderAvatarUrl?: string;
+    /** Who sent the message: `'staff'`, `'customer'`, or `'system'`. */
+    senderRole?: ChatSenderRole;
     /**
      * Someone else on my side wrote it: for staff, a teammate. It shows as theirs, with their name,
      * but like my own messages it never alerts, marks unread or names the other side.
@@ -176,6 +180,10 @@ export interface ChatConversation {
     orderId?: string;
     /** Staff: the work in this conversation was marked done, and no customer message came after. */
     done?: boolean;
+    /** Sequence of the last message covered by the most recent Done. */
+    doneThroughSequence?: string;
+    /** Staff: sorted display names of staff following this conversation. Never set for customers. */
+    followerNames?: string[];
     /** Staff: Mark done is available now. */
     markDoneAvailable?: boolean;
 }
@@ -245,6 +253,10 @@ export type ChatEventListener = (event: ChatEvent) => void;
 
 export interface ChatTransport {
     capabilities: ChatCapabilities;
+    /** `true` when the local user is staff (admin); `false` or omitted for customers. */
+    readonly isStaff?: boolean;
+    /** Display name for the support team identity (defaults to `'Cnlgaming Support'`). */
+    readonly supportTeamName?: string;
     connect: (me: ChatUser) => Promise<void>;
     disconnect: () => void;
     /** Returns the unsubscribe function. */

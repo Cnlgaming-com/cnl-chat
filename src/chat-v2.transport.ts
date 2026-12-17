@@ -17,6 +17,7 @@ import type {
     ChatOpenParams,
     ChatReaction,
     ChatReplyPreview,
+    ChatSenderRole,
     ChatTransport,
     ChatUser,
 } from './chat.type.ts';
@@ -36,7 +37,7 @@ import type {
     ChatV2StaffConversationInput,
 } from './chat-v2.operations.ts';
 
-import { withMyReaction } from './chat.util.ts';
+import { DEFAULT_SUPPORT_TEAM_NAME, withMyReaction } from './chat.util.ts';
 import { ChatCancelledError, ChatTransportError, getFailureReason, isChatCancelled } from './chat-transport.error.ts';
 import {
     COMPLETE_IMAGE_UPLOAD,
@@ -249,6 +250,11 @@ export interface ChatV2TransportOptions {
      * customer for staff. Pass translated text. Defaults to `Support` / `Customer`.
      */
     peerName?: string;
+    /**
+     * Support team display name (initials for the team avatar, customer-side Order header subtitle,
+     * and customer General inbox title). Defaults to `'Cnlgaming Support'`.
+     */
+    supportTeamName?: string;
     /** Names a conversation. Return `undefined` for the default: the order code, or `peerName`. */
     conversationTitle?: (info: ChatV2ConversationInfo) => string | undefined;
     fetch?: typeof fetch;
@@ -427,9 +433,10 @@ function jitteredWait(attempt: number): number {
 
 export class ChatV2Transport implements ChatTransport {
     capabilities: ChatCapabilities = { ...CHAT_V2_CAPABILITIES };
+    readonly isStaff: boolean;
+    readonly supportTeamName: string;
 
     private readonly audience: ChatV2Audience;
-    private readonly isStaff: boolean;
     private readonly peer: ChatUser;
     private readonly conversationTitle: ChatV2TransportOptions['conversationTitle'];
     private readonly options: Required<Pick<ChatV2TransportOptions, 'graphqlUrl' | 'graphqlWsUrl' | 'apiOrigin'>>;
@@ -463,6 +470,7 @@ export class ChatV2Transport implements ChatTransport {
     constructor(options: ChatV2TransportOptions) {
         this.audience = options.audience === 'STAFF' ? 'STAFF' : 'CUSTOMER';
         this.isStaff = this.audience === 'STAFF';
+        this.supportTeamName = options.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
         this.peer = { id: PEER_ID, name: options.peerName ?? (this.isStaff ? 'Customer' : 'Support') };
         this.conversationTitle = options.conversationTitle;
         this.options = {
@@ -670,6 +678,7 @@ export class ChatV2Transport implements ChatTransport {
             conversationId: scope.key,
             senderId: me.id,
             senderName: me.name,
+            senderRole: this.isStaff ? 'staff' : 'customer',
             kind: draft.kind,
             text: draft.text,
             ...(draft.attachments
@@ -1248,8 +1257,12 @@ export class ChatV2Transport implements ChatTransport {
             return scope.orderCode ?? scope.orderId ?? '';
         }
 
-        // Staff see each general chat under its customer's name, once a message has told us it.
-        return (this.isStaff ? this.peerNameOf(scope) : undefined) ?? this.peer.name;
+        // Staff see each general chat under its customer's name; customers see the support team name.
+        if (!this.isStaff) {
+            return this.supportTeamName;
+        }
+
+        return this.peerNameOf(scope) ?? this.peer.name;
     }
 
     private toConversation(scope: Scope): ChatConversation {
@@ -1273,6 +1286,8 @@ export class ChatV2Transport implements ChatTransport {
             ...(scope.remoteId ? { remoteId: scope.remoteId } : {}),
             ...(scope.orderId ? { orderId: scope.orderId } : {}),
             ...(remote ? { done: remote.done, markDoneAvailable: remote.markDoneAvailable } : {}),
+            ...(remote?.doneThroughSequence ? { doneThroughSequence: remote.doneThroughSequence } : {}),
+            ...(this.isStaff && remote?.followerNames ? { followerNames: remote.followerNames } : {}),
         };
     }
 
@@ -1391,8 +1406,9 @@ export class ChatV2Transport implements ChatTransport {
         // share each chat like a TalkJS group, so only my own agent messages are mine.
         const isMySide = item.kind === (this.isStaff ? 'AGENT' : 'CUSTOMER');
         const isMine = isMySide && (!this.isStaff || item.authorId === me.id);
+        const senderRole: ChatSenderRole = item.kind === 'AGENT' ? 'staff' : item.kind === 'SYSTEM' ? 'system' : 'customer';
 
-        if (!isMySide && item.authorName && isAfter(item.sequence, scope.peerNameSequence)) {
+        if (!isMySide && item.kind !== 'SYSTEM' && item.authorName && isAfter(item.sequence, scope.peerNameSequence)) {
             scope.peerName = item.authorName;
             scope.peerNameSequence = item.sequence;
         }
@@ -1436,6 +1452,7 @@ export class ChatV2Transport implements ChatTransport {
             conversationId: scope.key,
             senderId: isMine ? me.id : item.authorId,
             senderName: item.authorName ?? (isMine ? me.name : isMySide ? TEAMMATE_NAME : this.peer.name),
+            senderRole,
             ...(isMySide && !isMine ? { fromMySide: true } : {}),
             kind,
             text: item.body,
@@ -1644,8 +1661,8 @@ export class ChatV2Transport implements ChatTransport {
 
                     return;
                 }
-                // The other side read: only the ticks change.
-                if (signal?.kind === 'PEER_READ') {
+                // The other side read, or staff marked Done / changed followers: reload the conversation only.
+                if (signal?.kind === 'PEER_READ' || ((signal?.kind === 'DONE' || signal?.kind === 'FOLLOW') && key !== INBOX_KEY && key !== CUSTOMER_INBOX_KEY)) {
                     const scope = this.scopes.get(key);
 
                     if (scope) {

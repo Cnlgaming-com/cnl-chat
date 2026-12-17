@@ -23,7 +23,7 @@ export const CHAT_V2_AUDIENCE = { CUSTOMER: 'CUSTOMER', STAFF: 'STAFF' } as cons
 export type ChatV2Audience = typeof CHAT_V2_AUDIENCE[keyof typeof CHAT_V2_AUDIENCE];
 
 export type ChatV2Channel = 'GENERAL' | 'ORDER';
-export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER';
+export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER' | 'SYSTEM';
 export type ChatV2SendResultKind = 'CREATED' | 'REPLAYED' | 'CONTENT_REMOVED';
 export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' | 'READ_STATE' | 'PEER_READ' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
 export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
@@ -77,6 +77,10 @@ export interface ChatV2Conversation {
     /** Marked done, and no customer message since. A customer message clears it. */
     done: boolean;
     doneRevision: number;
+    /** Sequence of the last message the most recent Done covered. */
+    doneThroughSequence?: string | null;
+    /** Staff viewers get sorted names of staff following the chat; customers get null. */
+    followerNames?: string[] | null;
     markDoneAvailable: boolean;
     /** Release 1D: how far the other side has read. Empty when they have read nothing. */
     peerLastReadSequence?: string | null;
@@ -168,7 +172,7 @@ export interface ChatV2Signal {
     messageId?: string | null;
 }
 
-const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision markDoneAvailable';
+const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision doneThroughSequence followerNames markDoneAvailable';
 /** Release 1D (read receipts, names, staff start, search). A backend without it rejects these fields. */
 const CONVERSATION_FIELDS_1D = `${CONVERSATION_FIELDS} peerLastReadSequence customerName orderCode`;
 const ATTACHMENT_FIELDS = 'id kind fileName available byteSize format width height mime originalUrl';

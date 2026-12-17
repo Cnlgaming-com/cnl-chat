@@ -13,6 +13,7 @@ import type {
 } from './chat.type.ts';
 
 import { ChatCancelledError } from './chat-transport.error.ts';
+import { DEFAULT_SUPPORT_TEAM_NAME } from './chat.util.ts';
 
 /** The mock supports every feature, so the preview shows the full UI. */
 export const MOCK_CHAT_CAPABILITIES: ChatCapabilities = {
@@ -32,6 +33,8 @@ export const MOCK_CHAT_CAPABILITIES: ChatCapabilities = {
 };
 
 const SUPPORT: ChatUser = { id: 'mock-support', name: 'Cnlgaming Support' };
+const AGENT_MAI: ChatUser = { id: 'mock-agent-mai', name: 'Mai' };
+const AGENT_BAO: ChatUser = { id: 'mock-agent-bao', name: 'Bao' };
 const PAGE_SIZE = 30;
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -49,6 +52,10 @@ export interface MockChatTransportOptions {
     latencyMs?: number;
     typingMs?: number;
     autoReply?: boolean;
+    /** `true` to simulate the staff (admin) side. Defaults to `false` (customer). */
+    isStaff?: boolean;
+    /** Display name for the support team identity. Defaults to `'Cnlgaming Support'`. */
+    supportTeamName?: string;
 }
 
 export interface MockChatTransport extends ChatTransport {
@@ -67,7 +74,9 @@ interface MockThread {
 
 /** In-memory backend for the preview page and tests. Never ships to customers. */
 export function createMockChatTransport(options: MockChatTransportOptions = {}): MockChatTransport {
-    const { latencyMs = 250, typingMs = 1200, autoReply = true } = options;
+    const { latencyMs = 250, typingMs = 1200, autoReply = true, isStaff = false } = options;
+    const supportTeamName = options.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
+    const support: ChatUser = { id: SUPPORT.id, name: supportTeamName };
     const listeners = new Set<ChatEventListener>();
     const threads = new Map<string, MockThread>();
     const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -124,18 +133,32 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
         return message;
     };
 
-    const buildMessage = (conversationId: string, sender: ChatUser, text: string, createdAt: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
-        id: nextId(),
-        conversationId,
-        senderId: sender.id,
-        senderName: sender.name,
-        kind: 'text',
-        text,
-        reactions: [],
-        createdAt,
-        delivery: 'sent',
-        ...extra,
-    });
+    const nextSequence = () => String(sequence).padStart(10, '0');
+
+    const buildMessage = (conversationId: string, sender: ChatUser, text: string, createdAt: string, extra: Partial<ChatMessage> = {}): ChatMessage => {
+        const id = nextId();
+        const role = extra.senderRole
+            ?? (extra.kind === 'system'
+                ? 'system'
+                : sender.id === me.id
+                    ? (isStaff ? 'staff' : 'customer')
+                    : (isStaff ? 'customer' : 'staff'));
+
+        return {
+            id,
+            conversationId,
+            senderId: sender.id,
+            senderName: sender.name,
+            senderRole: role,
+            kind: 'text',
+            text,
+            reactions: [],
+            sequence: nextSequence(),
+            createdAt,
+            delivery: 'sent',
+            ...extra,
+        };
+    };
 
     const replaceMessage = (thread: MockThread, updated: ChatMessage): ChatMessage => {
         thread.messages = thread.messages.map(item => (item.id === updated.id ? updated : item));
@@ -162,7 +185,7 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
     const createThread = (conversation: Omit<ChatConversation, 'participants' | 'unreadCount' | 'updatedAt'>): MockThread => {
         const thread: MockThread = {
-            conversation: { ...conversation, participants: [me, SUPPORT], unreadCount: 0, updatedAt: new Date().toISOString() },
+            conversation: { ...conversation, participants: [me, support], unreadCount: 0, updatedAt: new Date().toISOString() },
             messages: [],
         };
         threads.set(conversation.id, thread);
@@ -175,15 +198,26 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
         const now = Date.now();
         const stamp = (offsetMs: number) => new Date(now - offsetMs).toISOString();
 
-        const general = createThread({ id: `GENERAL-${me.id}`, kind: 'general', title: SUPPORT.name });
+        const general = createThread({
+            id: `GENERAL-${me.id}`,
+            kind: 'general',
+            title: supportTeamName,
+            ...(isStaff ? { followerNames: [AGENT_BAO.name, AGENT_MAI.name] } : {}),
+        });
         for (let index = 60; index > 0; index -= 1) {
             const fromMe = index % 3 === 0;
+            const sender = fromMe ? me : (index === 2 ? AGENT_MAI : index === 1 ? AGENT_BAO : support);
             general.messages.push(buildMessage(
                 general.conversation.id,
-                fromMe ? me : SUPPORT,
+                sender,
                 fromMe ? `Earlier question number ${61 - index}` : `Earlier answer number ${61 - index}, see https://cnlgaming.com/en/topup`,
                 stamp((index + 2) * 6 * HOUR_MS),
+                { senderRole: fromMe ? (isStaff ? 'staff' : 'customer') : 'staff' },
             ));
+        }
+        const doneThrough = general.messages.at(-3)?.sequence;
+        if (doneThrough) {
+            general.conversation.doneThroughSequence = doneThrough;
         }
         general.conversation.lastMessage = general.messages.at(-1)!;
         general.conversation.updatedAt = stamp(3 * HOUR_MS);
@@ -192,14 +226,18 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
         const order = createThread({ id: 'ORDER-48213', kind: 'order', title: 'CNL-48213', orderCode: 'CNL-48213' });
         const question = buildMessage(order.conversation.id, me, 'Hi, how long will delivery take?', stamp(50 * 60 * 1000));
-        const answer = buildMessage(order.conversation.id, SUPPORT, 'About 15 minutes. I\'ll message you when it\'s done.', stamp(48 * 60 * 1000), {
+        const answer = buildMessage(order.conversation.id, AGENT_MAI, 'About 15 minutes. I\'ll message you when it\'s done.', stamp(48 * 60 * 1000), {
+            senderRole: 'staff',
             reactions: [{ emoji: '👍', userIds: [me.id] }],
         });
-        const proof = buildMessage(order.conversation.id, SUPPORT, '', stamp(9 * 60 * 1000), {
+        const proof = buildMessage(order.conversation.id, AGENT_MAI, '', stamp(9 * 60 * 1000), {
+            senderRole: 'staff',
             kind: 'image',
             attachment: { url: SAMPLE_IMAGE, name: 'delivery.svg', size: 48210, mimeType: 'image/png' },
         });
-        const done = buildMessage(order.conversation.id, SUPPORT, 'Your order is delivered. Here is the receipt.', stamp(8 * 60 * 1000));
+        const done = buildMessage(order.conversation.id, AGENT_MAI, 'Your order is delivered. Here is the receipt.', stamp(8 * 60 * 1000), {
+            senderRole: 'staff',
+        });
         order.messages.push(question, answer, proof, done);
         order.conversation.lastMessage = done;
         order.conversation.updatedAt = done.createdAt;
@@ -208,14 +246,16 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
         order.conversation.unreadCount = 2;
 
         const older = createThread({ id: 'ORDER-47120', kind: 'order', title: 'CNL-47120', orderCode: 'CNL-47120' });
-        const closed = buildMessage(older.conversation.id, SUPPORT, 'Thanks for shopping with us!', stamp(72 * HOUR_MS));
+        const closed = buildMessage(older.conversation.id, AGENT_BAO, 'Thanks for shopping with us!', stamp(72 * HOUR_MS), {
+            senderRole: 'staff',
+        });
         older.messages.push(closed);
         older.conversation.lastMessage = closed;
         older.conversation.updatedAt = closed.createdAt;
         older.conversation.myLastReadAt = closed.createdAt;
     };
 
-    const simulateIncoming: MockChatTransport['simulateIncoming'] = (conversationId, text, from = SUPPORT) => {
+    const simulateIncoming: MockChatTransport['simulateIncoming'] = (conversationId, text, from = support) => {
         const thread = threadOf(conversationId);
         const reply = text ?? AUTO_REPLIES[replyIndex % AUTO_REPLIES.length] ?? '';
         replyIndex += 1;
@@ -229,6 +269,8 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
     return {
         capabilities: MOCK_CHAT_CAPABILITIES,
+        isStaff,
+        supportTeamName,
         async connect(user) {
             // Reconnecting must keep the conversation, like a real backend would.
             if (threads.size === 0 || me.id !== user.id) {
@@ -277,7 +319,7 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
             return createThread(params.orderId
                 ? { id, kind: 'order', title: code, orderCode: code }
-                : { id, kind: 'general', title: SUPPORT.name }).conversation;
+                : { id, kind: 'general', title: supportTeamName }).conversation;
         }),
         listMessages: (conversationId, { beforeId, limit = PAGE_SIZE } = {}) => respond(() => {
             const { messages } = threadOf(conversationId);

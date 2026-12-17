@@ -158,21 +158,26 @@ describe('ChatBox', () => {
     });
 
     it('updates the header when the transport sends a newer copy of the open conversation', async () => {
+        const staffTransport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false, isStaff: true });
         const listeners: ChatEventListener[] = [];
-        const subscribe = transport.subscribe.bind(transport);
-        vi.spyOn(transport, 'subscribe').mockImplementation((listener) => {
+        const subscribe = staffTransport.subscribe.bind(staffTransport);
+        vi.spyOn(staffTransport, 'subscribe').mockImplementation((listener) => {
             listeners.push(listener);
             return subscribe(listener);
         });
         let opened: ChatConversation | undefined;
-        const open = transport.openConversation.bind(transport);
-        vi.spyOn(transport, 'openConversation').mockImplementation(async (params) => {
+        const open = staffTransport.openConversation.bind(staffTransport);
+        vi.spyOn(staffTransport, 'openConversation').mockImplementation(async (params) => {
             const conversation = await open(params);
             opened = { ...conversation, participants: [ME, { id: 'peer', name: 'Customer' }] };
             return opened;
         });
 
-        renderBox(ME, { orderId: '48213', orderCode: 'ORDER-20260910-0001' });
+        render(
+            <ChatProvider transport={staffTransport} me={ME}>
+                <ChatBox orderId="48213" orderCode="ORDER-20260910-0001" />
+            </ChatProvider>,
+        );
         await waitForComposer();
         expect(screen.getAllByText('Customer').length).toBeGreaterThan(0);
 
@@ -189,6 +194,7 @@ describe('ChatBox', () => {
             }
         });
         expect(screen.queryByText('Someone Else')).toBeNull();
+        staffTransport.disconnect();
     });
 
     it('renders history with the welcome copy and an order header', async () => {
@@ -332,29 +338,17 @@ describe('ChatBox', () => {
         expect(screen.queryByText('Cnlgaming Support is typing…')).toBeNull();
     });
 
-    it('lists who is in the chat once a second agent writes', async () => {
+    it('keeps the Order header showing order code and supportTeamName even when multiple agents write', async () => {
         renderBox();
         await screen.findByText('Hi, how long will delivery take?');
-        expect(screen.queryByLabelText(/^In this chat/)).toBeNull();
 
         act(() => transport.simulateIncoming('ORDER-48213', 'I can help too', { id: 'agent-mai', name: 'Mai' }));
 
         expect(await screen.findByText('I can help too')).toBeTruthy();
-        expect(screen.getByLabelText('In this chat: Cnlgaming Support, Mai, you').textContent).toContain('Cnlgaming Support, Mai');
-    });
-
-    it('lists the members in the classic look instead of the single name', async () => {
-        render(
-            <ChatProvider transport={transport} me={ME} appearance="classic">
-                <ChatBox orderId="48213" orderCode="CNL-48213" />
-            </ChatProvider>,
-        );
-        await screen.findByText('Hi, how long will delivery take?');
-
-        act(() => transport.simulateIncoming('ORDER-48213', 'joining', { id: 'agent-an', name: 'An' }));
-
-        expect(await screen.findByText('joining')).toBeTruthy();
-        expect(screen.getByLabelText('In this chat: Cnlgaming Support, An, you').textContent).toBe('Cnlgaming Support, An');
+        expect(screen.queryByLabelText(/^In this chat/)).toBeNull();
+        const header = document.querySelector('header')!;
+        expect(header.textContent).toContain('CNL-48213');
+        expect(header.textContent).toContain('Cnlgaming Support');
     });
 
     it('shows the reconnecting banner on a lost connection', async () => {
@@ -752,5 +746,488 @@ describe('shouldAlert', () => {
 
     it('never alerts for a teammate\'s message', () => {
         expect(shouldAlert({ ...message, fromMySide: true }, 'me', false, true)).toBe(false);
+    });
+});
+
+describe('Order and General chat display', () => {
+    const ULID_1 = '01J00000000000000000000001';
+    const ULID_2 = '01J00000000000000000000002';
+    const ULID_3 = '01J00000000000000000000003';
+    const ULID_4 = '01J00000000000000000000004';
+    const ULID_5 = '01J00000000000000000000005';
+    const ULID_6 = '01J00000000000000000000006';
+
+    beforeEach(() => {
+        window.matchMedia ??= vi.fn().mockImplementation(() => ({
+            matches: false,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+        }));
+        globalThis.ResizeObserver ??= class {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+    });
+
+    afterEach(() => {
+        cleanup();
+    });
+
+    function makeMessage(id: string, extra: Partial<ChatMessage> = {}): ChatMessage {
+        return {
+            id,
+            conversationId: 'GENERAL-me',
+            senderId: 'agent-1',
+            senderName: 'Alice',
+            senderRole: 'staff',
+            kind: 'text',
+            text: `msg-${id}`,
+            reactions: [],
+            createdAt: '2026-12-18T00:00:00.000Z',
+            delivery: 'sent',
+            ...extra,
+        };
+    }
+
+    function setupTransport(options: {
+        isStaff?: boolean;
+        supportTeamName?: string;
+        presence?: boolean;
+        conversation: ChatConversation;
+        messages: ChatMessage[];
+    }) {
+        const t = createMockChatTransport({
+            latencyMs: 0,
+            typingMs: 0,
+            autoReply: false,
+            ...(options.isStaff ? { isStaff: true } : {}),
+            ...(options.supportTeamName ? { supportTeamName: options.supportTeamName } : {}),
+        });
+        t.capabilities = { ...t.capabilities, presence: options.presence ?? false };
+        vi.spyOn(t, 'openConversation').mockResolvedValue(options.conversation);
+        vi.spyOn(t, 'listMessages').mockResolvedValue({ messages: options.messages, hasMore: false });
+
+        return t;
+    }
+
+    it('renders team avatar ("CS", ignoring own avatar URL) with real name for staff messages in Order chats on both sides, while customer messages and optimistic messages follow role rules', async () => {
+        const orderConv: ChatConversation = {
+            id: 'ORDER-1',
+            kind: 'order',
+            title: 'CNL-100',
+            orderCode: 'CNL-100',
+            participants: [ME, { id: 'cust-1', name: 'Customer Jane' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        const staffMsg = makeMessage('m-staff', {
+            conversationId: 'ORDER-1',
+            senderId: 'agent-mai',
+            senderName: 'Mai',
+            senderAvatarUrl: 'https://cdn.test/mai.png',
+            senderRole: 'staff',
+            text: 'Working on your order',
+        });
+        const customerMsg = makeMessage('m-cust', {
+            conversationId: 'ORDER-1',
+            senderId: 'cust-1',
+            senderName: 'Customer Jane',
+            senderAvatarUrl: 'https://cdn.test/jane.png',
+            senderRole: 'customer',
+            text: 'Thanks!',
+        });
+        const optimisticWithoutRole = makeMessage('m-opt', {
+            conversationId: 'ORDER-1',
+            senderId: ME.id,
+            senderName: ME.name,
+            senderAvatarUrl: 'https://cdn.test/me.png',
+            text: 'Optimistic message',
+        });
+        delete optimisticWithoutRole.senderRole;
+
+        // Customer side (classic shows avatars for both sides)
+        const customerTransport = setupTransport({
+            isStaff: false,
+            conversation: { ...orderConv, participants: [ME, { id: 'support', name: 'Cnlgaming Support' }] },
+            messages: [staffMsg, customerMsg, optimisticWithoutRole],
+        });
+        const { unmount } = render(
+            <ChatProvider transport={customerTransport} me={ME} appearance="classic">
+                <ChatBox orderId="1" orderCode="CNL-100" />
+            </ChatProvider>,
+        );
+        await screen.findByText('Working on your order');
+
+        const staffBubble = document.querySelector('[data-message-id="m-staff"]')!;
+        expect(staffBubble.textContent).toContain('Mai');
+        expect(staffBubble.textContent).toContain('CS');
+        expect(staffBubble.querySelector('img[src="https://cdn.test/mai.png"]')).toBeNull();
+
+        const custBubble = document.querySelector('[data-message-id="m-cust"]')!;
+        expect(custBubble.querySelector('img[src="https://cdn.test/jane.png"]')).toBeTruthy();
+
+        const optCustomerBubble = document.querySelector('[data-message-id="m-opt"]')!;
+        expect(optCustomerBubble.querySelector('img[src="https://cdn.test/me.png"]')).toBeTruthy();
+
+        unmount();
+        customerTransport.disconnect();
+
+        // Staff side (classic shows avatars for both sides; optimistic message from staff uses team avatar)
+        const staffTransport = setupTransport({
+            isStaff: true,
+            conversation: orderConv,
+            messages: [staffMsg, customerMsg, optimisticWithoutRole],
+        });
+        render(
+            <ChatProvider transport={staffTransport} me={ME} appearance="classic">
+                <ChatBox orderId="1" orderCode="CNL-100" />
+            </ChatProvider>,
+        );
+        await screen.findByText('Working on your order');
+
+        const staffSideAgentBubble = document.querySelector('[data-message-id="m-staff"]')!;
+        expect(staffSideAgentBubble.textContent).toContain('Mai');
+        expect(staffSideAgentBubble.textContent).toContain('CS');
+        expect(staffSideAgentBubble.querySelector('img[src="https://cdn.test/mai.png"]')).toBeNull();
+
+        const staffSideCustBubble = document.querySelector('[data-message-id="m-cust"]')!;
+        expect(staffSideCustBubble.querySelector('img[src="https://cdn.test/jane.png"]')).toBeTruthy();
+
+        const optStaffBubble = document.querySelector('[data-message-id="m-opt"]')!;
+        expect(optStaffBubble.textContent).toContain('CS');
+        expect(optStaffBubble.querySelector('img[src="https://cdn.test/me.png"]')).toBeNull();
+
+        staffTransport.disconnect();
+    });
+
+    it('keeps each agent\'s own avatar and name in General chats', async () => {
+        const generalConv: ChatConversation = {
+            id: 'GENERAL-me',
+            kind: 'general',
+            title: 'Cnlgaming Support',
+            participants: [ME, { id: 'support', name: 'Cnlgaming Support' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        const t = setupTransport({
+            isStaff: false,
+            conversation: generalConv,
+            messages: [
+                makeMessage('m-1', {
+                    senderId: 'agent-mai',
+                    senderName: 'Mai',
+                    senderAvatarUrl: 'https://cdn.test/mai.png',
+                    senderRole: 'staff',
+                    sequence: ULID_1,
+                    text: 'Hello from general',
+                }),
+            ],
+        });
+
+        render(
+            <ChatProvider transport={t} me={ME} appearance="classic">
+                <ChatBox />
+            </ChatProvider>,
+        );
+        await screen.findByText('Hello from general');
+
+        const bubble = document.querySelector('[data-message-id="m-1"]')!;
+        expect(bubble.textContent).toContain('Mai');
+        expect(bubble.querySelector('img[src="https://cdn.test/mai.png"]')).toBeTruthy();
+        t.disconnect();
+    });
+
+    it.each(['dark', 'classic'] as const)('renders Order header for customer (order code + supportTeamName) and staff (order code + customer name only) in %s', async (appearance) => {
+        const orderConv: ChatConversation = {
+            id: 'ORDER-2',
+            kind: 'order',
+            title: 'CNL-200',
+            orderCode: 'CNL-200',
+            participants: [ME, { id: 'cust-1', name: 'Jane Doe' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        const messages = [
+            makeMessage('m1', { conversationId: 'ORDER-2', senderId: 'cust-1', senderName: 'Jane Doe', senderRole: 'customer', text: 'Hi' }),
+            makeMessage('m2', { conversationId: 'ORDER-2', senderId: 'agent-1', senderName: 'Alice', senderRole: 'staff', text: 'Hello' }),
+            makeMessage('m3', { conversationId: 'ORDER-2', senderId: 'agent-2', senderName: 'Bob', senderRole: 'staff', text: 'Helping too' }),
+        ];
+
+        const customerTransport = setupTransport({ isStaff: false, conversation: orderConv, messages });
+        const { unmount } = render(
+            <ChatProvider transport={customerTransport} me={ME} appearance={appearance}>
+                <ChatBox orderId="2" orderCode="CNL-200" />
+            </ChatProvider>,
+        );
+        await screen.findByText('Helping too');
+        let header = document.querySelector('header')!;
+        expect(header.textContent).toContain('CNL-200');
+        expect(header.textContent).toContain('Cnlgaming Support');
+        expect(header.textContent).not.toContain('Jane Doe');
+        unmount();
+        customerTransport.disconnect();
+
+        const staffTransport = setupTransport({ isStaff: true, conversation: orderConv, messages });
+        render(
+            <ChatProvider transport={staffTransport} me={ME} appearance={appearance}>
+                <ChatBox orderId="2" orderCode="CNL-200" />
+            </ChatProvider>,
+        );
+        await screen.findByText('Helping too');
+        header = document.querySelector('header')!;
+        expect(header.textContent).toContain('CNL-200');
+        expect(header.textContent).toContain('Jane Doe');
+        expect(header.textContent).not.toContain('Alice');
+        expect(header.textContent).not.toContain('Bob');
+        staffTransport.disconnect();
+    });
+
+    it('renders General customer header for 0, 1, 3, and 4 staff since Done', async () => {
+        const baseConv: ChatConversation = {
+            id: 'GENERAL-me',
+            kind: 'general',
+            title: 'Cnlgaming Support',
+            participants: [ME, { id: 'support', name: 'Cnlgaming Support' }],
+            doneThroughSequence: ULID_1,
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+
+        // 0 staff since Done (only before Done)
+        let t = setupTransport({
+            isStaff: false,
+            conversation: baseConv,
+            messages: [
+                makeMessage('before', { senderId: 'agent-old', senderName: 'Old Agent', sequence: ULID_1, text: 'Old reply' }),
+            ],
+        });
+        let view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Old reply');
+        let header = document.querySelector('header')!;
+        expect(header.textContent).toContain('CS');
+        expect(header.textContent).toContain('Our support team will reply here');
+        expect(header.textContent).not.toContain('Old Agent');
+        view.unmount();
+        t.disconnect();
+
+        // 1 staff since Done
+        t = setupTransport({
+            isStaff: false,
+            conversation: baseConv,
+            messages: [
+                makeMessage('a1', { senderId: 'agent-1', senderName: 'Alice', sequence: ULID_2, text: 'Hi 1' }),
+            ],
+        });
+        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Hi 1');
+        header = document.querySelector('header')!;
+        expect(header.textContent).toContain('AL');
+        expect(header.textContent).toContain('Alice');
+        expect(header.textContent).not.toContain('Cnlgaming Support');
+        view.unmount();
+        t.disconnect();
+
+        // 3 staff since Done
+        t = setupTransport({
+            isStaff: false,
+            conversation: baseConv,
+            messages: [
+                makeMessage('a1', { senderId: 'agent-1', senderName: 'Alice', sequence: ULID_2, text: 'Hi 1' }),
+                makeMessage('a2', { senderId: 'agent-2', senderName: 'Bob', sequence: ULID_3, text: 'Hi 2' }),
+                makeMessage('a3', { senderId: 'agent-3', senderName: 'Cara', sequence: ULID_4, text: 'Hi 3' }),
+            ],
+        });
+        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Hi 3');
+        header = document.querySelector('header')!;
+        expect(header.textContent).toContain('Alice, Bob, Cara');
+        expect(header.textContent).not.toContain('+1');
+        view.unmount();
+        t.disconnect();
+
+        // 4 staff since Done
+        t = setupTransport({
+            isStaff: false,
+            conversation: baseConv,
+            messages: [
+                makeMessage('a1', { senderId: 'agent-1', senderName: 'Alice', sequence: ULID_2, text: 'Hi 1' }),
+                makeMessage('a2', { senderId: 'agent-2', senderName: 'Bob', sequence: ULID_3, text: 'Hi 2' }),
+                makeMessage('a3', { senderId: 'agent-3', senderName: 'Cara', sequence: ULID_4, text: 'Hi 3' }),
+                makeMessage('a4', { senderId: 'agent-4', senderName: 'Dan', sequence: ULID_5, text: 'Hi 4' }),
+            ],
+        });
+        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Hi 4');
+        header = document.querySelector('header')!;
+        expect(header.textContent).toContain('Alice, Bob, Cara +1');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(4); // 3 avatars + "+1" chip
+        expect(screen.getByLabelText('Alice, Bob, Cara, Dan')).toBeTruthy();
+        view.unmount();
+        t.disconnect();
+    });
+
+    it('handles absent doneThroughSequence, imported agentless support messages, and duplicate replies in General customer header', async () => {
+        const convNoDone: ChatConversation = {
+            id: 'GENERAL-me',
+            kind: 'general',
+            title: 'Cnlgaming Support',
+            participants: [ME, { id: 'support', name: 'Cnlgaming Support' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        const t = setupTransport({
+            isStaff: false,
+            conversation: convNoDone,
+            messages: [
+                makeMessage('imp', { senderId: 'legacy-bot', senderName: 'Cnlgaming Support', sequence: ULID_1, text: 'Imported' }),
+                makeMessage('m1', { senderId: 'agent-1', senderName: 'Alice', sequence: ULID_2, text: 'First' }),
+                makeMessage('m2', { senderId: 'agent-1', senderName: 'Alice', sequence: ULID_3, text: 'Second' }),
+                makeMessage('m3', { senderId: 'agent-2', senderName: 'Bob', sequence: ULID_4, text: 'Third' }),
+                makeMessage('m4', { senderId: 'agent-3', senderName: 'Cara', text: 'No seq yet' }),
+            ],
+        });
+
+        render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('No seq yet');
+
+        const header = document.querySelector('header')!;
+        expect(header.textContent).toContain('Alice, Bob, Cara');
+        expect(header.textContent).not.toContain('Cnlgaming Support');
+        expect(screen.getByLabelText('Alice, Bob, Cara')).toBeTruthy();
+        t.disconnect();
+    });
+
+    it('renders General staff header with followerNames ([], ["A"], ["A", "B"])', async () => {
+        const makeGeneralStaff = (followerNames?: string[]): ChatConversation => ({
+            id: 'GENERAL-cust-1',
+            kind: 'general',
+            title: 'Jane Doe',
+            participants: [ME, { id: 'cust-1', name: 'Jane Doe' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+            ...(followerNames ? { followerNames } : {}),
+        });
+
+        // Empty followerNames -> no subtitle
+        let t = setupTransport({ isStaff: true, conversation: makeGeneralStaff([]), messages: [] });
+        let view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Jane Doe');
+        let header = document.querySelector('header')!;
+        expect(header.textContent).toContain('Jane Doe');
+        expect(header.textContent).not.toContain('Following:');
+        view.unmount();
+        t.disconnect();
+
+        // ["A"] -> "Following: A"
+        t = setupTransport({ isStaff: true, conversation: makeGeneralStaff(['A']), messages: [] });
+        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Following: A');
+        view.unmount();
+        t.disconnect();
+
+        // ["A", "B"] -> "Following: A, B"
+        t = setupTransport({ isStaff: true, conversation: makeGeneralStaff(['A', 'B']), messages: [] });
+        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Following: A, B');
+        view.unmount();
+        t.disconnect();
+    });
+
+    it('uses custom supportTeamName "Acme Help" initials "AH" on Order staff messages and empty General header', async () => {
+        const orderConv: ChatConversation = {
+            id: 'ORDER-3',
+            kind: 'order',
+            title: 'CNL-300',
+            orderCode: 'CNL-300',
+            participants: [ME, { id: 'support', name: 'Support' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        let t = setupTransport({
+            isStaff: false,
+            supportTeamName: 'Acme Help',
+            conversation: orderConv,
+            messages: [
+                makeMessage('m1', { conversationId: 'ORDER-3', senderId: 'agent-1', senderName: 'Alice', senderRole: 'staff', text: 'Order update' }),
+            ],
+        });
+        let view = render(<ChatProvider transport={t} me={ME}><ChatBox orderId="3" orderCode="CNL-300" /></ChatProvider>);
+        await screen.findByText('Order update');
+        const bubble = document.querySelector('[data-message-id="m1"]')!;
+        expect(bubble.textContent).toContain('AH');
+        expect(bubble.textContent).toContain('Alice');
+        expect(document.querySelector('header')!.textContent).toContain('Acme Help');
+        view.unmount();
+        t.disconnect();
+
+        const generalConv: ChatConversation = {
+            id: 'GENERAL-me',
+            kind: 'general',
+            title: 'Acme Help',
+            participants: [ME, { id: 'support', name: 'Acme Help' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        t = setupTransport({ isStaff: false, supportTeamName: 'Acme Help', conversation: generalConv, messages: [] });
+        view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('Our support team will reply here');
+        expect(document.querySelector('header')!.textContent).toContain('AH');
+        view.unmount();
+        t.disconnect();
+    });
+
+    it.each(['dark', 'classic'] as const)('renders presence dot only when capabilities.presence is true (%s)', async (appearance) => {
+        const orderConv: ChatConversation = {
+            id: 'ORDER-4',
+            kind: 'order',
+            title: 'CNL-400',
+            orderCode: 'CNL-400',
+            participants: [ME, { id: 'support', name: 'Cnlgaming Support' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+
+        let t = setupTransport({ isStaff: false, presence: false, conversation: orderConv, messages: [] });
+        let view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox orderId="4" orderCode="CNL-400" /></ChatProvider>);
+        await screen.findByText('CNL-400');
+        expect(screen.queryByTestId('chat-presence-dot')).toBeNull();
+        view.unmount();
+        t.disconnect();
+
+        t = setupTransport({ isStaff: false, presence: true, conversation: orderConv, messages: [] });
+        view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox orderId="4" orderCode="CNL-400" /></ChatProvider>);
+        await screen.findByText('CNL-400');
+        expect(screen.getByTestId('chat-presence-dot')).toBeTruthy();
+        view.unmount();
+        t.disconnect();
+    });
+
+    it('keeps ULID_6 unused-free by verifying string comparison order in General header', async () => {
+        const generalConv: ChatConversation = {
+            id: 'GENERAL-me',
+            kind: 'general',
+            title: 'Cnlgaming Support',
+            participants: [ME],
+            doneThroughSequence: ULID_5,
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        const t = setupTransport({
+            isStaff: false,
+            conversation: generalConv,
+            messages: [
+                makeMessage('m5', { senderId: 'agent-5', senderName: 'Eve', sequence: ULID_5, text: 'At Done' }),
+                makeMessage('m6', { senderId: 'agent-6', senderName: 'Fay', sequence: ULID_6, text: 'After Done' }),
+            ],
+        });
+        render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
+        await screen.findByText('After Done');
+        const header = document.querySelector('header')!;
+        expect(header.textContent).toContain('Fay');
+        expect(header.textContent).not.toContain('Eve');
+        t.disconnect();
     });
 });

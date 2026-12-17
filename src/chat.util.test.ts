@@ -4,6 +4,7 @@ import type { ChatMessage } from './chat.type.ts';
 
 import {
     buildTimeline,
+    caseStaff,
     CHAT_MAX_ATTACHMENT_BYTES,
     chatMembers,
     filterConversations,
@@ -51,6 +52,66 @@ describe('chatMembers', () => {
 
     it('is empty when only I have written', () => {
         expect(chatMembers([message('1', 'me', '2026-12-15T08:00:00Z')], 'me')).toEqual([]);
+    });
+});
+
+describe('caseStaff', () => {
+    const ULID_1 = '01J00000000000000000000001';
+    const ULID_2 = '01J00000000000000000000002';
+    const ULID_3 = '01J00000000000000000000003';
+    const ULID_4 = '01J00000000000000000000004';
+    const ULID_5 = '01J00000000000000000000005';
+
+    it('includes only staff messages strictly after doneThroughSequence, deduplicated in order of first reply after Done', () => {
+        const messages = [
+            message('1', 'agent-a', '2026-12-15T08:00:00Z', { senderName: 'Alice', senderRole: 'staff', sequence: ULID_1 }),
+            message('2', 'agent-b', '2026-12-15T08:01:00Z', { senderName: 'Bob', senderRole: 'staff', sequence: ULID_2 }),
+            message('3', 'cust-1', '2026-12-15T08:02:00Z', { senderName: 'Customer', senderRole: 'customer', sequence: ULID_3 }),
+            message('4', 'agent-c', '2026-12-15T08:03:00Z', { senderName: 'Cara', senderRole: 'staff', sequence: ULID_4, senderAvatarUrl: 'https://img/c.png' }),
+            message('5', 'agent-a', '2026-12-15T08:04:00Z', { senderName: 'Alice', senderRole: 'staff', sequence: ULID_5 }),
+            message('6', 'agent-c', '2026-12-15T08:05:00Z', { senderName: 'Cara', senderRole: 'staff', sequence: '01J00000000000000000000006' }),
+        ];
+
+        // Done covers ULID_2: Alice (ULID_1) and Bob (ULID_2) before/at Done are excluded;
+        // Cara replied first after Done, then Alice, then Cara again (deduped).
+        expect(caseStaff(messages, ULID_2, 'Cnlgaming Support')).toEqual([
+            { id: 'agent-c', name: 'Cara', avatarUrl: 'https://img/c.png' },
+            { id: 'agent-a', name: 'Alice' },
+        ]);
+    });
+
+    it('returns all loaded staff when doneThroughSequence is absent', () => {
+        const messages = [
+            message('1', 'agent-a', '2026-12-15T08:00:00Z', { senderName: 'Alice', senderRole: 'staff', sequence: ULID_1 }),
+            message('2', 'agent-b', '2026-12-15T08:01:00Z', { senderName: 'Bob', senderRole: 'staff', sequence: ULID_2 }),
+        ];
+
+        expect(caseStaff(messages, undefined, 'Cnlgaming Support')).toEqual([
+            { id: 'agent-a', name: 'Alice' },
+            { id: 'agent-b', name: 'Bob' },
+        ]);
+    });
+
+    it('counts a staff message with no sequence yet as after Done', () => {
+        const messages = [
+            message('1', 'agent-a', '2026-12-15T08:00:00Z', { senderName: 'Alice', senderRole: 'staff', sequence: ULID_1 }),
+            message('2', 'agent-b', '2026-12-15T08:01:00Z', { senderName: 'Bob', senderRole: 'staff' }),
+        ];
+
+        expect(caseStaff(messages, ULID_5, 'Cnlgaming Support')).toEqual([
+            { id: 'agent-b', name: 'Bob' },
+        ]);
+    });
+
+    it('skips empty names, imported agentless support messages, customer and system messages', () => {
+        const messages = [
+            message('1', 'legacy-1', '2026-12-15T08:00:00Z', { senderName: 'Cnlgaming Support', senderRole: 'staff', sequence: ULID_3 }),
+            message('2', 'legacy-2', '2026-12-15T08:01:00Z', { senderName: '   ', senderRole: 'staff', sequence: ULID_4 }),
+            message('3', 'sys-1', '2026-12-15T08:02:00Z', { senderName: 'System', senderRole: 'system', kind: 'system', sequence: ULID_5 }),
+            message('4', 'cust-1', '2026-12-15T08:03:00Z', { senderName: 'Customer', senderRole: 'customer', sequence: '01J00000000000000000000006' }),
+        ];
+
+        expect(caseStaff(messages, ULID_1, 'Cnlgaming Support')).toEqual([]);
     });
 });
 

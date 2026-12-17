@@ -5,7 +5,7 @@ import { Avatar, Button, Dropdown, Tooltip } from 'antd';
 import { memo } from 'react';
 
 import type { ChatCopyKey } from './chat-text.ts';
-import type { ChatFailureReason, ChatMessage } from './chat.type.ts';
+import type { ChatConversationKind, ChatFailureReason, ChatMessage } from './chat.type.ts';
 
 import { CHAT_QUICK_REACTIONS, ChatEmojiPicker } from './chat-emoji-picker.tsx';
 import { ChatMessageContent } from './chat-message-content.tsx';
@@ -41,10 +41,10 @@ function formatStamp(createdAt: string, locale: string, isClassic: boolean): str
     return new Intl.DateTimeFormat(locale, isClassic && !isToday ? { month: 'short', day: 'numeric' } : { hour: '2-digit', minute: '2-digit' }).format(value);
 }
 
-function ClassicAvatar({ message }: { message: ChatMessage }) {
+function ClassicAvatar({ name, src }: { name: string; src?: string | undefined }) {
     return (
-        <Avatar size={36} src={message.senderAvatarUrl} style={{ backgroundColor: personColor(message.senderName) }} className="text-sm!">
-            {initials(message.senderName)}
+        <Avatar size={36} src={src} style={{ backgroundColor: personColor(name) }} className="text-sm!">
+            {initials(name)}
         </Avatar>
     );
 }
@@ -97,6 +97,7 @@ function DeliveryStatus({ message, isRead, showLabel, onMine }: { message: ChatM
 
 interface ChatMessageBubbleProps extends ChatMessageHandlers {
     message: ChatMessage;
+    conversationKind: ChatConversationKind;
     isMine: boolean;
     isGroupStart: boolean;
     isGroupEnd: boolean;
@@ -109,6 +110,7 @@ interface ChatMessageBubbleProps extends ChatMessageHandlers {
 
 function ChatMessageBubbleComponent({
     message,
+    conversationKind,
     isMine,
     isGroupStart,
     isGroupEnd,
@@ -128,13 +130,22 @@ function ChatMessageBubbleComponent({
 }: ChatMessageBubbleProps) {
     const chatText = useChatText();
     const { text, locale } = chatText;
-    const { capabilities, appearance } = useChat();
+    const { capabilities, appearance, isStaff, supportTeamName } = useChat();
     const isClassic = appearance === 'classic';
     const isDeleted = !!message.deletedAt;
     const isSent = message.delivery === 'sent';
     const canAct = isSent && !isDeleted;
     const time = formatStamp(message.createdAt, locale, isClassic);
     const showName = isGroupStart && (isClassic || !isMine);
+    const effectiveRole = message.senderRole
+        ?? (message.kind === 'system'
+            ? 'system'
+            : (isMine || message.fromMySide)
+                ? (isStaff ? 'staff' : 'customer')
+                : (isStaff ? 'customer' : 'staff'));
+    const useTeamAvatar = conversationKind === 'order' && effectiveRole === 'staff';
+    const avatarName = useTeamAvatar ? supportTeamName : message.senderName;
+    const avatarSrc = useTeamAvatar ? undefined : message.senderAvatarUrl;
 
     const moreItems = [
         ...(message.text ? [{ key: 'copy', label: text('actionCopy'), onClick: () => onCopy(message) }] : []),
@@ -153,13 +164,18 @@ function ChatMessageBubbleComponent({
             className={`flex gap-2 ${isClassic ? 'px-4' : 'px-3'} ${isMine ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : (isClassic ? 'mt-1.5' : 'mt-0.5')}`}
         >
             {isClassic && !isMine && (
-                <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar message={message} />}</div>
+                <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar name={avatarName} src={avatarSrc} />}</div>
             )}
             {!isClassic && !isMine && (
                 <div className="w-7 shrink-0">
                     {isGroupEnd && (
-                        <Avatar size={28} src={message.senderAvatarUrl} className="bg-(--cnl-chat-avatar-bg)! text-xs!">
-                            {message.senderName.charAt(0).toUpperCase()}
+                        <Avatar
+                            size={28}
+                            src={avatarSrc}
+                            style={useTeamAvatar ? { backgroundColor: personColor(avatarName) } : undefined}
+                            className={useTeamAvatar ? 'text-xs!' : 'bg-(--cnl-chat-avatar-bg)! text-xs!'}
+                        >
+                            {useTeamAvatar ? initials(avatarName) : message.senderName.charAt(0).toUpperCase()}
                         </Avatar>
                     )}
                 </div>
@@ -303,7 +319,7 @@ function ChatMessageBubbleComponent({
             </div>
 
             {isClassic && isMine && (
-                <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar message={message} />}</div>
+                <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar name={avatarName} src={avatarSrc} />}</div>
             )}
         </div>
     );

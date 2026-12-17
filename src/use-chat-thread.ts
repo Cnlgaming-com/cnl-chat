@@ -34,7 +34,7 @@ function toReplyPreview(message: ChatMessage): ChatReplyPreview {
 }
 
 export function useChatThread(conversation: ChatConversation) {
-    const { transport, me, capabilities, onMessageSent } = useChat();
+    const { transport, me, capabilities, onMessageSent, isStaff } = useChat();
     const conversationId = conversation.id;
     // Read when a send finishes, so a slow send reports to the latest callback and conversation.
     const sentRef = useRef({ onMessageSent, conversation });
@@ -188,12 +188,13 @@ export function useChatThread(conversation: ChatConversation) {
         conversationId,
         senderId: meId,
         senderName: me?.name ?? '',
+        senderRole: isStaff ? 'staff' : 'customer',
         ...(me?.avatarUrl ? { senderAvatarUrl: me.avatarUrl } : {}),
         reactions: [],
         createdAt: new Date().toISOString(),
         delivery: 'sending',
         ...draft,
-    }), [conversationId, meId, me]);
+    }), [conversationId, meId, me, isStaff]);
 
     const baseDraft = useCallback((clientId: string, replyTo?: ChatMessage): Pick<ChatMessageDraft, 'clientId' | 'conversationId' | 'replyToId'> => ({
         clientId,

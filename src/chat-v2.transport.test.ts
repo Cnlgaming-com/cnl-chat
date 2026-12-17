@@ -318,6 +318,20 @@ describe('ChatV2Transport', () => {
             expect(general).toMatchObject({ unreadCount: 100, unreadCountCapped: true, myLastReadSequence: '01M6J7ZHW00000000000000001' });
         });
 
+        it('maps doneThroughSequence, omits followerNames, and names General chat supportTeamName on the customer side', async () => {
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation({
+                doneThroughSequence: '01M6J7ZHW00000000000000005',
+                followerNames: ['Leaked Agent'],
+            })));
+            await transport.connect(ME);
+
+            const [general] = await transport.listConversations();
+
+            expect(general?.title).toBe('Cnlgaming Support');
+            expect(general?.doneThroughSequence).toBe('01M6J7ZHW00000000000000005');
+            expect(general?.followerNames).toBeUndefined();
+        });
+
         it('has no history before the first message', async () => {
             await transport.connect(ME);
 
@@ -1844,6 +1858,56 @@ describe('ChatV2Transport for staff', () => {
         const list = await transport.listConversations();
 
         expect(list.map(item => item.title)).toEqual(['Chat conv-general', 'o-7']);
+    });
+
+    it('maps senderRole, doneThroughSequence, and followerNames, and refreshes on DONE and FOLLOW signals', async () => {
+        inbox[0] = conversation({
+            id: 'conv-general',
+            channel: 'GENERAL',
+            doneThroughSequence: '01J00000000000000000000001',
+            followerNames: ['Alice'],
+        });
+        backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+            items: [
+                remoteMessage('m1', '01J00000000000000000000001', { kind: 'CUSTOMER', authorName: 'Jane' }),
+                remoteMessage('m2', '01J00000000000000000000002', { kind: 'AGENT', authorName: 'Alice' }),
+                remoteMessage('m3', '01J00000000000000000000003', { kind: 'SYSTEM', authorName: 'System' }),
+            ],
+            nextCursor: null,
+        }));
+        await transport.connect(ME);
+
+        const [general] = await transport.listConversations();
+        expect(general).toMatchObject({
+            doneThroughSequence: '01J00000000000000000000001',
+            followerNames: ['Alice'],
+        });
+
+        const { messages } = await transport.listMessages('GENERAL-conv-general');
+        expect(messages.map(item => item.senderRole)).toEqual(['customer', 'staff', 'system']);
+
+        const observed: ChatEvent[] = [];
+        transport.subscribe(event => observed.push(event));
+        const release = transport.watch('GENERAL-conv-general');
+
+        inbox[0] = conversation({
+            id: 'conv-general',
+            channel: 'GENERAL',
+            doneThroughSequence: '01J00000000000000000000003',
+            followerNames: ['Alice', 'Bob'],
+        });
+        ws.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind: 'FOLLOW', conversationId: 'conv-general' } } });
+        await flush();
+
+        expect(observed).toContainEqual({
+            type: 'conversation',
+            conversation: expect.objectContaining({
+                id: 'GENERAL-conv-general',
+                doneThroughSequence: '01J00000000000000000000003',
+                followerNames: ['Alice', 'Bob'],
+            }),
+        });
+        release();
     });
 });
 

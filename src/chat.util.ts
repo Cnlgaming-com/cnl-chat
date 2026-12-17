@@ -2,6 +2,48 @@ import type { ChatCapabilities, ChatConversation, ChatConversationKind, ChatMess
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
+/** Default display name for the support team identity. */
+export const DEFAULT_SUPPORT_TEAM_NAME = 'Cnlgaming Support';
+
+/**
+ * Staff who replied in the current case (after `doneThroughSequence`, or all loaded staff messages
+ * when `doneThroughSequence` is absent). A message with no sequence yet counts as after Done.
+ * De-duplicated by `senderId` in order of first reply after Done; skips empty names and imported
+ * agentless support messages whose name equals `supportTeamName`.
+ */
+export function caseStaff(
+    messages: readonly ChatMessage[],
+    doneThroughSequence: string | undefined,
+    supportTeamName: string = DEFAULT_SUPPORT_TEAM_NAME,
+): ChatUser[] {
+    const teamName = supportTeamName.trim();
+    const staff = new Map<string, ChatUser>();
+
+    for (const message of messages) {
+        if (message.kind === 'system' || message.senderRole !== 'staff') {
+            continue;
+        }
+        if (doneThroughSequence && message.sequence && message.sequence <= doneThroughSequence) {
+            continue;
+        }
+
+        const name = message.senderName.trim();
+
+        if (!name || name === teamName) {
+            continue;
+        }
+        if (!staff.has(message.senderId)) {
+            staff.set(message.senderId, {
+                id: message.senderId,
+                name,
+                ...(message.senderAvatarUrl ? { avatarUrl: message.senderAvatarUrl } : {}),
+            });
+        }
+    }
+
+    return [...staff.values()];
+}
+
 /**
  * Everyone but me who has written in the loaded messages, in the order they first wrote, with
  * the name from their latest message. Several agents answering one customer make a group, as in

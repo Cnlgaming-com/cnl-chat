@@ -14,7 +14,7 @@ import { useChat } from './chat-provider.tsx';
 import { ChatSearch } from './chat-search.tsx';
 import { useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
-import { attachmentErrorValues, chatMembers, isInlineImage } from './chat.util.ts';
+import { attachmentErrorValues, caseStaff, isInlineImage } from './chat.util.ts';
 import { useChatThread } from './use-chat-thread.ts';
 
 const HEADER_BUTTON = 'text-(--cnl-chat-header-text)/80! hover:text-(--cnl-chat-header-text)! shrink-0';
@@ -73,7 +73,7 @@ interface ChatWindowProps {
 }
 
 export function ChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
-    const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance } = useChat();
+    const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance, isStaff, supportTeamName } = useChat();
     const chatText = useChatText();
     const { text, locale } = chatText;
     const thread = useChatThread(conversation);
@@ -93,11 +93,27 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const isPeerOnline = conversation.participants.some(participant => participant.id !== meId && isUserOnline(participant.id));
     const lastMessageId = thread.messages.at(-1)?.id;
     const isClassic = appearance === 'classic';
-    const peerName = peer?.name ?? conversation.title;
-    // Shown only when more than one other person has written: a one-to-one chat looks as before.
-    const members = useMemo(() => chatMembers(thread.messages, meId), [thread.messages, meId]);
-    const memberNames = members.length > 1 ? members.map(member => member.name).join(', ') : '';
-    const membersLabel = memberNames ? text('chatMembers', { names: `${memberNames}, ${text('chatMembersYou')}` }) : '';
+    const isOrder = conversation.kind === 'order';
+    const isGeneralCustomer = conversation.kind === 'general' && !isStaff;
+    const isGeneralStaff = conversation.kind === 'general' && isStaff;
+    const orderTitle = conversation.orderCode ?? conversation.title;
+    const customerName = peer?.name ?? '';
+    const activeStaff = useMemo(
+        () => (isGeneralCustomer ? caseStaff(thread.messages, conversation.doneThroughSequence, supportTeamName) : []),
+        [isGeneralCustomer, thread.messages, conversation.doneThroughSequence, supportTeamName],
+    );
+    const visibleStaff = activeStaff.slice(0, 3);
+    const staffOverflow = Math.max(0, activeStaff.length - visibleStaff.length);
+    const fullStaffNames = activeStaff.map(member => member.name).join(', ');
+    const staffNamesSummary = visibleStaff.map(member => member.name).join(', ') + (staffOverflow > 0 ? ` +${staffOverflow}` : '');
+    const followers = isGeneralStaff ? (conversation.followerNames ?? []).map(name => name.trim()).filter(Boolean) : [];
+    const followersText = followers.length > 0 ? text('chatFollowers', { names: followers.join(', ') }) : '';
+    const headerTitle = isOrder ? orderTitle : (customerName || conversation.title);
+    const headerSubtitle = isOrder
+        ? (isStaff ? customerName : supportTeamName)
+        : followersText;
+    const headerAvatarName = isOrder && !isStaff ? supportTeamName : (customerName || headerTitle);
+    const headerAvatarSrc = isOrder && !isStaff ? undefined : peer?.avatarUrl;
 
     useEffect(() => watchConversation(conversation.id), [watchConversation, conversation.id]);
 
@@ -247,24 +263,67 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                             {onBack && (
                                 <Button type="text" size="small" aria-label={text('back')} icon={<LeftOutlined />} onClick={onBack} className={`${HEADER_BUTTON} md:hidden!`} />
                             )}
-                            <Avatar size={36} src={peer?.avatarUrl} style={{ backgroundColor: personColor(peerName) }} className="shrink-0 border-2! border-solid! border-white! text-sm!">
-                                {initials(peerName)}
-                            </Avatar>
-                            <div className="min-w-0 flex-1 leading-tight">
-                                <div className="truncate text-[15px] font-semibold">{conversation.title}</div>
-                                {memberNames
+                            {isGeneralCustomer
+                                ? activeStaff.length > 0
                                     ? (
-                                            <Tooltip title={membersLabel}>
-                                                <div aria-label={membersLabel} className="truncate text-xs">{memberNames}</div>
-                                            </Tooltip>
+                                            <>
+                                                <div className="flex shrink-0 items-center -space-x-2">
+                                                    {visibleStaff.map(member => (
+                                                        <Avatar
+                                                            key={member.id}
+                                                            size={32}
+                                                            src={member.avatarUrl}
+                                                            style={{ backgroundColor: personColor(member.name) }}
+                                                            className="shrink-0 border-2! border-solid! border-white! text-xs!"
+                                                        >
+                                                            {initials(member.name)}
+                                                        </Avatar>
+                                                    ))}
+                                                    {staffOverflow > 0 && (
+                                                        <Avatar size={32} className="shrink-0 border-2! border-solid! border-white! bg-(--cnl-chat-avatar-bg)! text-xs!">
+                                                            +{staffOverflow}
+                                                        </Avatar>
+                                                    )}
+                                                </div>
+                                                <Tooltip title={fullStaffNames}>
+                                                    <div aria-label={fullStaffNames} className="min-w-0 flex-1 truncate text-sm font-semibold">
+                                                        {staffNamesSummary}
+                                                    </div>
+                                                </Tooltip>
+                                            </>
                                         )
-                                    : peerName !== conversation.title && (
-                                        <div className="flex items-center gap-1 truncate text-xs">
-                                            {peerName}
-                                            <span className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
-                                        </div>
+                                    : (
+                                            <>
+                                                <Avatar size={36} style={{ backgroundColor: personColor(supportTeamName) }} className="shrink-0 border-2! border-solid! border-white! text-sm!">
+                                                    {initials(supportTeamName)}
+                                                </Avatar>
+                                                <div className="min-w-0 flex-1 truncate text-sm font-medium">{text('supportWillReply')}</div>
+                                            </>
+                                        )
+                                : (
+                                        <>
+                                            <Avatar size={36} src={headerAvatarSrc} style={{ backgroundColor: personColor(headerAvatarName) }} className="shrink-0 border-2! border-solid! border-white! text-sm!">
+                                                {initials(headerAvatarName)}
+                                            </Avatar>
+                                            <div className="min-w-0 flex-1 leading-tight">
+                                                <div className="truncate text-[15px] font-semibold">{headerTitle}</div>
+                                                {headerSubtitle
+                                                    ? (
+                                                            <div className="flex items-center gap-1 truncate text-xs">
+                                                                {headerSubtitle}
+                                                                {capabilities.presence && (
+                                                                    <span data-testid="chat-presence-dot" className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
+                                                                )}
+                                                            </div>
+                                                        )
+                                                    : capabilities.presence && (
+                                                        <div className="flex items-center gap-1 truncate text-xs">
+                                                            <span data-testid="chat-presence-dot" className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
+                                                        </div>
+                                                    )}
+                                            </div>
+                                        </>
                                     )}
-                            </div>
                             {alertsEnabled && <AlertSettings />}
                             {headerActions}
                         </header>
@@ -274,20 +333,71 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                             {onBack && (
                                 <Button type="text" size="small" aria-label={text('back')} icon={<LeftOutlined />} onClick={onBack} className={`${HEADER_BUTTON} md:hidden!`} />
                             )}
-                            <div className="relative shrink-0">
-                                <Avatar size={32} src={peer?.avatarUrl} className="bg-(--cnl-chat-avatar-bg)!">{(peer?.name ?? conversation.title).charAt(0).toUpperCase()}</Avatar>
-                                {isPeerOnline && <span className="absolute right-0 bottom-0 size-2.5 rounded-full border-2 border-solid border-(--cnl-chat-header-bg) bg-green-400" />}
-                            </div>
-                            <div className="min-w-0 flex-1 leading-tight">
-                                <div className="truncate text-sm font-semibold">{peer?.name ?? conversation.title}</div>
-                                {(capabilities.presence || conversation.orderCode || memberNames) && (
-                                    <Tooltip title={membersLabel || undefined}>
-                                        <div aria-label={membersLabel || undefined} className="truncate text-xs text-(--cnl-chat-muted)">
-                                            {[capabilities.presence && !memberNames ? text(isPeerOnline ? 'online' : 'offline') : '', conversation.orderCode ?? '', memberNames].filter(Boolean).join(' · ')}
-                                        </div>
-                                    </Tooltip>
-                                )}
-                            </div>
+                            {isGeneralCustomer
+                                ? activeStaff.length > 0
+                                    ? (
+                                            <>
+                                                <div className="flex shrink-0 items-center -space-x-2">
+                                                    {visibleStaff.map(member => (
+                                                        <Avatar
+                                                            key={member.id}
+                                                            size={28}
+                                                            src={member.avatarUrl}
+                                                            style={{ backgroundColor: personColor(member.name) }}
+                                                            className="shrink-0 border-2! border-solid! border-(--cnl-chat-header-bg)! text-[11px]!"
+                                                        >
+                                                            {initials(member.name)}
+                                                        </Avatar>
+                                                    ))}
+                                                    {staffOverflow > 0 && (
+                                                        <Avatar size={28} className="shrink-0 border-2! border-solid! border-(--cnl-chat-header-bg)! bg-(--cnl-chat-avatar-bg)! text-[11px]!">
+                                                            +{staffOverflow}
+                                                        </Avatar>
+                                                    )}
+                                                </div>
+                                                <Tooltip title={fullStaffNames}>
+                                                    <div aria-label={fullStaffNames} className="min-w-0 flex-1 truncate text-sm font-semibold">
+                                                        {staffNamesSummary}
+                                                    </div>
+                                                </Tooltip>
+                                            </>
+                                        )
+                                    : (
+                                            <>
+                                                <Avatar size={32} style={{ backgroundColor: personColor(supportTeamName) }} className="shrink-0 text-xs!">
+                                                    {initials(supportTeamName)}
+                                                </Avatar>
+                                                <div className="min-w-0 flex-1 truncate text-sm text-(--cnl-chat-muted)">{text('supportWillReply')}</div>
+                                            </>
+                                        )
+                                : (
+                                        <>
+                                            <div className="relative shrink-0">
+                                                <Avatar
+                                                    size={32}
+                                                    src={headerAvatarSrc}
+                                                    style={isOrder && !isStaff ? { backgroundColor: personColor(supportTeamName) } : undefined}
+                                                    className={isOrder && !isStaff ? 'text-xs!' : 'bg-(--cnl-chat-avatar-bg)!'}
+                                                >
+                                                    {isOrder && !isStaff ? initials(supportTeamName) : headerAvatarName.charAt(0).toUpperCase()}
+                                                </Avatar>
+                                                {capabilities.presence && (
+                                                    <span
+                                                        data-testid="chat-presence-dot"
+                                                        className={`absolute right-0 bottom-0 size-2.5 rounded-full border-2 border-solid border-(--cnl-chat-header-bg) ${isPeerOnline ? 'bg-green-400' : 'bg-gray-400'}`}
+                                                    />
+                                                )}
+                                            </div>
+                                            <div className="min-w-0 flex-1 leading-tight">
+                                                <div className="truncate text-sm font-semibold">{headerTitle}</div>
+                                                {(headerSubtitle || capabilities.presence) && (
+                                                    <div className="truncate text-xs text-(--cnl-chat-muted)">
+                                                        {[headerSubtitle, capabilities.presence ? text(isPeerOnline ? 'online' : 'offline') : ''].filter(Boolean).join(' · ')}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </>
+                                    )}
                             {capabilities.search && (
                                 <Tooltip title={text('searchOpen')}>
                                     <Button type="text" size="small" aria-label={text('searchOpen')} aria-pressed={isSearching} icon={<SearchOutlined />} onClick={() => (isSearching ? closeSearch() : setIsSearching(true))} className={HEADER_BUTTON} />
@@ -322,6 +432,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
             {thread.status === 'ready' && (
                 <ChatMessageList
                     thread={thread}
+                    conversationKind={conversation.kind}
                     meId={meId}
                     welcomeLines={welcomeLines}
                     query={query}

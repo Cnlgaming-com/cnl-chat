@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.5 - 2026-12-18
+
+- **Order chat display.** Staff messages in Order conversations now show the team avatar
+  (initials of `supportTeamName`, default `"CS"` for `"Cnlgaming Support"`, ignoring individual
+  avatar URLs) alongside each agent's real `senderName`, on both the customer and staff sides.
+  Customer Order headers show the order code with `supportTeamName` as subtitle; staff Order
+  headers show the order code with the customer's name only.
+- **General chat display.** Customer General headers no longer show a team title; they show
+  stacked avatars (up to 3, then a `+N` chip) before the names of staff who replied since the
+  most recent Done (`sequence > doneThroughSequence`), or the team avatar with
+  `"Our support team will reply here"` (`supportWillReply`) when none have replied yet. Staff
+  General headers show the customer's name with `"Following: {names}"` (`chatFollowers`) from
+  `followerNames`, hiding the subtitle when empty or missing.
+- **Presence indicator.** Presence dots now render only when `capabilities.presence` is true.
+- **Types and options.** Added `ChatMessage.senderRole` (`'staff' | 'customer' | 'system'`),
+  `ChatConversation.doneThroughSequence`, `ChatConversation.followerNames`, and `supportTeamName`
+  on `ChatProvider` and transport options. New copy keys: `chatFollowers` (`{names}`) and
+  `supportWillReply`.
+
 ## 0.7.4 - 2026-12-17
 
 - **A photo that isn't one says so.** The composer now reads a picked photo's first bytes before
