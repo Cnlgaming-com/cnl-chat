@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MockChatTransport } from './chat-mock.transport.ts';
-import type { ChatAttachment, ChatMessage } from './chat.type.ts';
+import type { ChatAttachment, ChatConversation, ChatEventListener, ChatMessage } from './chat.type.ts';
 
 import { ChatBox } from './chat-box.tsx';
 import { ChatMessageContent } from './chat-message-content.tsx';
@@ -136,6 +136,56 @@ describe('ChatBox', () => {
         await waitForComposer();
 
         expect(open).toHaveBeenCalledWith({ orderId: '48213', orderCode: 'CNL-48213', skipUpdateOrder: true });
+    });
+
+    it('passes customerName through when opening the conversation, and omits it when empty', async () => {
+        const open = vi.spyOn(transport, 'openConversation');
+
+        const { rerender } = renderBox(ME, { orderId: '48213', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+        await waitForComposer();
+
+        expect(open).toHaveBeenCalledWith({ orderId: '48213', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+
+        rerender(
+            <ChatProvider transport={transport} me={ME}>
+                <ChatBox orderId="48213" orderCode="ORDER-20260910-0001" customerName="" />
+            </ChatProvider>,
+        );
+        await waitFor(() => expect(open).toHaveBeenCalledWith({ orderId: '48213', orderCode: 'ORDER-20260910-0001' }));
+    });
+
+    it('updates the header when the transport sends a newer copy of the open conversation', async () => {
+        const listeners: ChatEventListener[] = [];
+        const subscribe = transport.subscribe.bind(transport);
+        vi.spyOn(transport, 'subscribe').mockImplementation((listener) => {
+            listeners.push(listener);
+            return subscribe(listener);
+        });
+        let opened: ChatConversation | undefined;
+        const open = transport.openConversation.bind(transport);
+        vi.spyOn(transport, 'openConversation').mockImplementation(async (params) => {
+            const conversation = await open(params);
+            opened = { ...conversation, participants: [ME, { id: 'peer', name: 'Customer' }] };
+            return opened;
+        });
+
+        renderBox(ME, { orderId: '48213', orderCode: 'ORDER-20260910-0001' });
+        await waitForComposer();
+        expect(screen.getAllByText('Customer').length).toBeGreaterThan(0);
+
+        act(() => {
+            for (const listener of listeners) {
+                listener({ type: 'conversation', conversation: { ...opened!, participants: [ME, { id: 'peer', name: 'Cara' }] } });
+            }
+        });
+        expect((await screen.findAllByText('Cara')).length).toBeGreaterThan(0);
+
+        act(() => {
+            for (const listener of listeners) {
+                listener({ type: 'conversation', conversation: { ...opened!, id: 'ORDER-other', participants: [ME, { id: 'peer', name: 'Someone Else' }] } });
+            }
+        });
+        expect(screen.queryByText('Someone Else')).toBeNull();
     });
 
     it('renders history with the welcome copy and an order header', async () => {

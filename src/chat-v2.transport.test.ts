@@ -301,6 +301,14 @@ describe('ChatV2Transport', () => {
             expect(backend.last('GetChatV2Conversation').variables.input).toEqual({ audience: 'CUSTOMER', channel: 'ORDER', orderId: 'o-9' });
         });
 
+        it('ignores customerName for a customer transport', async () => {
+            await transport.connect(ME);
+
+            const opened = await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9', customerName: 'LeKy' });
+
+            expect(opened.participants[1]?.name).toBe('Support');
+        });
+
         it('carries the backend read mark and capped unread count', async () => {
             backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation({ unreadCount: 100, unreadCountCapped: true })));
             await transport.connect(ME);
@@ -1498,6 +1506,19 @@ describe('ChatV2Transport for staff', () => {
         expect(backend.count('GetChatV2Conversations')).toBe(inboxCallsBefore);
     });
 
+    it('uses customerName on chatV2StaffConversation only when the server has none', async () => {
+        backend.on('GetChatV2StaffConversation', ({ variables }) => ok('chatV2StaffConversation', variables.input?.['orderId'] === 'o-named'
+            ? conversation({ id: 'conv-named', channel: 'ORDER', orderId: 'o-named', customerName: 'Server Name' })
+            : conversation({ id: 'conv-unnamed', channel: 'ORDER', orderId: 'o-unnamed' })));
+        await transport.connect(ME);
+
+        const unnamed = await transport.openConversation({ orderId: 'o-unnamed', orderCode: 'ORD-1', customerName: 'LeKy' });
+        const named = await transport.openConversation({ orderId: 'o-named', orderCode: 'ORD-2', customerName: 'LeKy' });
+
+        expect(unnamed.participants[1]?.name).toBe('LeKy');
+        expect(named.participants[1]?.name).toBe('Server Name');
+    });
+
     it('opens a customer general chat via chatV2StaffConversation with channel GENERAL', async () => {
         const generalChat = conversation({ id: 'conv-cust-42', channel: 'GENERAL' });
 
@@ -1583,6 +1604,80 @@ describe('ChatV2Transport for staff', () => {
             expect(backend.count('GetChatV2ConversationsWithReceipts')).toBe(1);
         });
 
+        it('uses customerName as the peer name for an unstarted Order chat, and keeps the orderCode as title', async () => {
+            await transport.connect(ME);
+
+            const opened = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+
+            expect(opened.title).toBe('ORDER-20260910-0001');
+            expect(opened.participants[1]?.name).toBe('LeKy');
+        });
+
+        it('falls back to Customer when customerName is omitted or empty on an unstarted Order chat', async () => {
+            await transport.connect(ME);
+
+            const omitted = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001' });
+            const empty = await transport.openConversation({ orderId: 'o-empty', orderCode: 'ORDER-20260910-0002', customerName: '' });
+
+            expect(omitted.participants[1]?.name).toBe('Customer');
+            expect(empty.participants[1]?.name).toBe('Customer');
+        });
+
+        it('trims customerName and treats a blank one as not given', async () => {
+            await transport.connect(ME);
+
+            const padded = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: '  LeKy  ' });
+            const blank = await transport.openConversation({ orderId: 'o-blank', orderCode: 'ORDER-20260910-0003', customerName: '   ' });
+
+            expect(padded.participants[1]?.name).toBe('LeKy');
+            expect(blank.participants[1]?.name).toBe('Customer');
+        });
+
+        it('keeps the prop when the server supplies a blank customerName', async () => {
+            await transport.connect(ME);
+
+            started = conversation({ id: 'conv-started', channel: 'ORDER', orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: '  ' });
+            const opened = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+
+            expect(opened.participants[1]?.name).toBe('LeKy');
+        });
+
+        it('uses the latest customerName on each open, and falls back to Customer when it is cleared', async () => {
+            await transport.connect(ME);
+
+            const first = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+            const renamed = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'Le Ky' });
+            const cleared = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: '' });
+
+            expect(first.participants[1]?.name).toBe('LeKy');
+            expect(renamed.participants[1]?.name).toBe('Le Ky');
+            expect(cleared.participants[1]?.name).toBe('Customer');
+        });
+
+        it('keeps the server customerName when a later open passes a different or no prop', async () => {
+            await transport.connect(ME);
+
+            started = conversation({ id: 'conv-started', channel: 'ORDER', orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'Server Name' });
+            const other = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+            const none = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001' });
+
+            expect(other.participants[1]?.name).toBe('Server Name');
+            expect(none.participants[1]?.name).toBe('Server Name');
+        });
+
+        it('prefers server customerName over the prop once the server supplies one', async () => {
+            await transport.connect(ME);
+
+            const unstarted = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+
+            expect(unstarted.participants[1]?.name).toBe('LeKy');
+
+            started = conversation({ id: 'conv-started', channel: 'ORDER', orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'Server Name' });
+            const reopened = await transport.openConversation({ orderId: 'o-new', orderCode: 'ORDER-20260910-0001', customerName: 'LeKy' });
+
+            expect(reopened.participants[1]?.name).toBe('Server Name');
+        });
+
         it('creates the conversation when staff send first, then listens to it', async () => {
             await transport.connect(ME);
             await transport.openConversation({ orderId: 'o-new' });
@@ -1634,6 +1729,18 @@ describe('ChatV2Transport for staff', () => {
             await flush();
 
             expect(events).toContainEqual({ type: 'message:new', message: expect.objectContaining({ id: 'first', conversationId: 'ORDER-o-new' }) });
+        });
+
+        it('never sends search text under 3 characters (the backend minimum)', async () => {
+            await transport.connect(ME);
+            backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: [], nextCursor: null }));
+            const before = backend.count('GetChatV2ConversationsWithReceipts');
+
+            await expect(transport.listConversationPage({ search: ' ab ' })).rejects.toMatchObject({ reason: 'invalidInput' });
+            expect(backend.count('GetChatV2ConversationsWithReceipts')).toBe(before);
+
+            await transport.listConversationPage({ search: 'abc' });
+            expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input?.['search']).toBe('abc');
         });
 
         it('searches and pages every conversation, with names, and marks them as outside the inbox', async () => {

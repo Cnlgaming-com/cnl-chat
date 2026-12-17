@@ -97,7 +97,7 @@ const ORIGIN_REFUSED = 4403;
 const INBOX_KEY = '__inbox__';
 const CUSTOMER_INBOX_KEY = '__customer_inbox__';
 /** The backend searches from this many characters. */
-const SEARCH_MIN = 2;
+const SEARCH_MIN = 3;
 const SEARCH_MAX = 100;
 /** Staff inbox rows: newest messages read per changed conversation, for the preview and the customer's name. */
 const PREVIEW_PAGE = 5;
@@ -163,6 +163,8 @@ interface Scope {
     /** The other side's name from their newest message seen (the customer, for staff). */
     peerName?: string;
     peerNameSequence?: string;
+    /** Staff: the caller's `customerName`, shown only until the server names the customer. Replaced on every open. */
+    givenPeerName?: string;
     /** Staff: seen among the newest conversations, which is what alerts and badges follow. */
     inInbox?: boolean;
     /** `latestMessageSequence` the inbox preview was last read at. */
@@ -571,6 +573,10 @@ export class ChatV2Transport implements ChatTransport {
 
             if (params.orderCode) {
                 scope.orderCode = params.orderCode;
+            }
+            this.setGivenPeerName(scope, params);
+            if (remote.customerName?.trim()) {
+                scope.peerName = remote.customerName.trim();
             }
             if (generation === this.generation) {
                 scope.remote = remote;
@@ -1046,8 +1052,8 @@ export class ChatV2Transport implements ChatTransport {
         if (remote?.orderCode) {
             scope.orderCode = remote.orderCode;
         }
-        if (this.isStaff && remote?.customerName) {
-            scope.peerName = remote.customerName;
+        if (this.isStaff && remote?.customerName?.trim()) {
+            scope.peerName = remote.customerName.trim();
         }
         if (remote?.id) {
             scope.remoteId = remote.id;
@@ -1137,12 +1143,14 @@ export class ChatV2Transport implements ChatTransport {
                 if (params.orderCode) {
                     existing.orderCode = params.orderCode;
                 }
+                this.setGivenPeerName(existing, params);
 
                 return existing;
             }
 
             const scope: Scope = { key: `GENERAL-${params.conversationId}`, kind: 'general', remoteId: params.conversationId };
 
+            this.setGivenPeerName(scope, params);
             this.scopes.set(scope.key, scope);
 
             return scope;
@@ -1161,8 +1169,26 @@ export class ChatV2Transport implements ChatTransport {
         if (params.orderCode) {
             scope.orderCode = params.orderCode;
         }
+        this.setGivenPeerName(scope, params);
 
         return scope;
+    }
+
+    /** Staff: keeps the latest caller-supplied name apart from server names, so a changed or cleared prop takes effect. */
+    private setGivenPeerName(scope: Scope, params: ChatOpenParams): void {
+        const given = this.isStaff ? params.customerName?.trim() : undefined;
+
+        if (given) {
+            scope.givenPeerName = given;
+        }
+        else {
+            delete scope.givenPeerName;
+        }
+    }
+
+    /** The customer's name for staff: the server's when known, else the caller's. */
+    private peerNameOf(scope: Scope): string | undefined {
+        return scope.peerName ?? scope.givenPeerName;
     }
 
     /** Files a staff inbox row under its UI id: the Order for Order chats, the conversation otherwise. */
@@ -1223,7 +1249,7 @@ export class ChatV2Transport implements ChatTransport {
         }
 
         // Staff see each general chat under its customer's name, once a message has told us it.
-        return (this.isStaff ? scope.peerName : undefined) ?? this.peer.name;
+        return (this.isStaff ? this.peerNameOf(scope) : undefined) ?? this.peer.name;
     }
 
     private toConversation(scope: Scope): ChatConversation {
@@ -1234,7 +1260,7 @@ export class ChatV2Transport implements ChatTransport {
             kind: scope.kind,
             title: this.titleFor(scope),
             ...(scope.orderCode ? { orderCode: scope.orderCode } : {}),
-            participants: [this.requireMe(), scope.peerName ? { ...this.peer, name: scope.peerName } : this.peer],
+            participants: [this.requireMe(), this.peerNameOf(scope) ? { ...this.peer, name: this.peerNameOf(scope)! } : this.peer],
             ...(scope.lastMessage ? { lastMessage: scope.lastMessage } : {}),
             unreadCount: remote?.unreadCount ?? 0,
             ...(remote?.unreadCountCapped ? { unreadCountCapped: true } : {}),

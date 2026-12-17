@@ -185,6 +185,8 @@ export interface ChatOpenParams {
     conversationId?: string;
     orderId?: string;
     orderCode?: string;
+    /** Staff: customer's display name until the server supplies one. Ignored for customers. */
+    customerName?: string;
     /** Staff: opens a customer's general conversation by their user id. */
     customerId?: string;
     /** Mirrors `ChatSupport`: don't stamp the conversation id back onto the order or profile. */

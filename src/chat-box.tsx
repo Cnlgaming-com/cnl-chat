@@ -16,6 +16,8 @@ export interface ChatBoxProps {
     orderId?: string;
     skipUpdateOrder?: boolean;
     orderCode?: string;
+    /** Staff: customer's display name until the server supplies one. Ignored for customers. */
+    customerName?: string;
     customerId?: string;
     autoFocus?: boolean;
     headerActions?: React.ReactNode;
@@ -34,7 +36,7 @@ function DefaultLoginPrompt() {
 }
 
 /** Same props as `ChatSupport`, so moving a surface to the new chat is a one-line swap. */
-export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, customerId, autoFocus, headerActions }: ChatBoxProps) {
+export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, customerName, customerId, autoFocus, headerActions }: ChatBoxProps) {
     const { transport, me, connection, retryConnection, loginPrompt, appearance } = useChat();
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
@@ -58,6 +60,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
         transport.openConversation({
             ...(orderId ? { orderId } : {}),
             ...(orderCode ? { orderCode } : {}),
+            ...(customerName?.trim() ? { customerName: customerName.trim() } : {}),
             ...(customerId ? { customerId } : {}),
             ...(skipUpdateOrder ? { skipUpdateOrder } : {}),
         })
@@ -75,7 +78,14 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
         return () => {
             cancelled = true;
         };
-    }, [transport, meId, connection, orderId, orderCode, customerId, skipUpdateOrder, openAttempt]);
+    }, [transport, meId, connection, orderId, orderCode, customerName, customerId, skipUpdateOrder, openAttempt]);
+
+    // Keep the header current: a chat that starts on the first message gets the server's name and code.
+    useEffect(() => transport.subscribe((event) => {
+        if (event.type === 'conversation') {
+            setConversation(current => (current?.id === event.conversation.id ? event.conversation : current));
+        }
+    }), [transport]);
 
     if (!me) {
         return <div style={themeStyle} className={`${frameClass} w-full ${className ?? ''}`}>{loginPrompt ?? <DefaultLoginPrompt />}</div>;

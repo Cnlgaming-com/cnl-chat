@@ -8,7 +8,7 @@ import { useChat } from './chat-provider.tsx';
 
 const SEARCH_DELAY_MS = 300;
 /** The backend searches from this many characters. */
-const SEARCH_MIN = 2;
+const SEARCH_MIN = 3;
 
 interface PageState {
     /** What `ids` answer; a different request makes them stale. */

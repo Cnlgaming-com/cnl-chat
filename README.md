@@ -72,13 +72,14 @@ const transport = createChatV2Transport({
 
 <ChatProvider transport={transport} me={{ id: admin.id, name: admin.name }} alerts={false}>
     <ChatInbox openGeneral={false} kind="order" selectFirst focusConversationId={fromLink} />
-    <ChatBox orderId={order.id} />
+    <ChatBox orderId={order.id} orderCode={order.code} customerName={order.customerName} />
 </ChatProvider>
 ```
 
 Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps it live with
-`chatV2Inbox`. With backend release 1D, `ChatInbox` also searches every conversation (Order code,
-email, name) and pages past the newest 50, and `ChatBox orderId` opens any paid Order's chat: if
+`chatV2Inbox`. With backend release 1D, `ChatInbox` also searches every conversation (part of an
+Order code or email, any letter case, from 3 characters) and pages past the newest 50, and
+`ChatBox orderId` opens any paid or refunded Order's chat: if
 nobody has written yet, the first message or image from staff starts it. On an older backend
 `ChatBox orderId` looks through the inbox (up to 500 conversations deep) and says when the customer
 hasn't started the chat.

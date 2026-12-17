@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.3 - 2026-12-17
+
+- Staff `ChatBox` and `ChatOpenParams` gain optional `customerName` so an admin Order chat with no
+  messages yet shows the customer's name (header subtitle, avatar initials, participants) instead of
+  falling back to "Customer". Once the server supplies a `customerName`, the server value wins;
+  empty strings are treated as unset, and customer (non-staff) transports ignore it. Each open uses
+  the latest prop, so a changed or cleared name takes effect (server names still win).
+- `ChatBox` follows updates to its open conversation, so when staff start a chat with the first
+  message the header picks up the server's customer name without a reload.
+- The inbox search waits for 3 characters, matching the backend (which now finds part of an Order
+  code or email, any letter case); 1–2 characters keep the full inbox instead of an empty result.
+
 ## 0.7.2 - 2026-12-16
 
 - The inbox shows no date for a chat nobody has written in yet (an Order chat opened by payment
