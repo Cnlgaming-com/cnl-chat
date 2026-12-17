@@ -5,7 +5,7 @@ import { Spin } from 'antd';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatMessageHandlers } from './chat-message-bubble.tsx';
-import type { ChatMessage } from './chat.type.ts';
+import type { ChatConversationKind, ChatMessage } from './chat.type.ts';
 import type { ChatThread } from './use-chat-thread.ts';
 
 import { ChatMessageBubble } from './chat-message-bubble.tsx';
@@ -52,6 +52,7 @@ export interface ChatJumpTarget {
 
 interface ChatMessageListProps extends ChatMessageHandlers {
     thread: ChatThread;
+    conversationKind: ChatConversationKind;
     meId: string;
     welcomeLines: string[];
     query?: string | undefined;
@@ -59,7 +60,7 @@ interface ChatMessageListProps extends ChatMessageHandlers {
     onBottomChange: (isAtBottom: boolean) => void;
 }
 
-export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget, onBottomChange, ...handlers }: ChatMessageListProps) {
+export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, query, jumpTarget, onBottomChange, ...handlers }: ChatMessageListProps) {
     const { text, locale } = useChatText();
     const isClassic = useChat().appearance === 'classic';
     const { messages, hasMore, isLoadingOlder, unreadAnchorId, typingUsers, peerLastReadAt, peerLastReadSequence, loadOlder } = thread;
@@ -280,6 +281,7 @@ export function ChatMessageList({ thread, meId, welcomeLines, query, jumpTarget,
                             <ChatMessageBubble
                                 key={item.key}
                                 message={item.message}
+                                conversationKind={conversationKind}
                                 isMine={item.message.senderId === meId}
                                 isGroupStart={item.isGroupStart}
                                 isGroupEnd={item.isGroupEnd}

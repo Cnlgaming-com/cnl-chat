@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.5 - 2026-12-18
+
+- **Order chat display.** Staff messages in Order conversations now show the team avatar
+  (initials of `supportTeamName`, default `"CS"` for `"Cnlgaming Support"`, ignoring individual
+  avatar URLs) alongside each agent's real `senderName`, on both the customer and staff sides.
+  Customer Order headers show the order code with `supportTeamName` as subtitle; staff Order
+  headers show the order code with the customer's name only.
+- **General chat display.** Customer General headers no longer show a team title; when the backend
+  supplies `followerNames` (gated by `chatV2Capabilities.followerNames`), they show stacked avatars
+  (up to 3, then a `+N` chip) and names of those followers in first-reply order, or the team avatar
+  with `"Our support team will reply here"` (`supportWillReply`) when `followerNames` is empty;
+  when `followerNames` is absent, they fall back to staff who replied since the most recent Done
+  (`sequence > doneThroughSequence`). Staff General headers show the customer's name first with
+  joined agents (excluding the viewer) separated by `" · "` (hidden when none), and a stacked
+  avatar group (customer, agents, viewer when `following`, up to 3 avatars) with a total
+  participant count badge when 2 or more participants are present.
+- **Presence indicator.** Presence dots now render only when `capabilities.presence` is true.
+- **Backend changes while open.** After a dropped live connection comes back, the chat checks again
+  what the backend supports before catching up. A query the backend rejects for an unknown field (as
+  after a rollback) triggers the same check and is sent once more without the new fields, instead of
+  failing until the page is reloaded.
+- **Inbox search.** Staff inbox search uses the release 1D query when the backend has it, so results
+  keep the customer's name, order code and read receipt instead of dropping them.
+- **Types and options.** Added `ChatMessage.senderRole` (`'staff' | 'customer' | 'system'`),
+  `ChatConversation.doneThroughSequence`, `ChatConversation.followerNames`,
+  `ChatConversation.following`, and `supportTeamName` on `ChatProvider` and transport options. New
+  copy key: `supportWillReply`.
+
 ## 0.7.4 - 2026-12-17
 
 - **A photo that isn't one says so.** The composer now reads a picked photo's first bytes before

@@ -17,6 +17,7 @@ import type {
     ChatOpenParams,
     ChatReaction,
     ChatReplyPreview,
+    ChatSenderRole,
     ChatTransport,
     ChatUser,
 } from './chat.type.ts';
@@ -36,7 +37,7 @@ import type {
     ChatV2StaffConversationInput,
 } from './chat-v2.operations.ts';
 
-import { withMyReaction } from './chat.util.ts';
+import { DEFAULT_SUPPORT_TEAM_NAME, withMyReaction } from './chat.util.ts';
 import { ChatCancelledError, ChatTransportError, getFailureReason, isChatCancelled } from './chat-transport.error.ts';
 import {
     COMPLETE_IMAGE_UPLOAD,
@@ -47,6 +48,7 @@ import {
     CUSTOMER_INBOX_UPDATES,
     GET_CAPABILITIES,
     GET_CAPABILITIES_1D,
+    GET_CAPABILITIES_FOLLOWERS,
     GET_CONVERSATION,
     GET_CONVERSATION_1D,
     GET_CONVERSATIONS,
@@ -63,6 +65,7 @@ import {
     OPEN_CONVERSATION,
     SEND_MESSAGE,
     SET_REACTION,
+    withFollowerConversationFields,
 } from './chat-v2.operations.ts';
 
 /**
@@ -249,6 +252,11 @@ export interface ChatV2TransportOptions {
      * customer for staff. Pass translated text. Defaults to `Support` / `Customer`.
      */
     peerName?: string;
+    /**
+     * Support team display name (initials for the team avatar, customer-side Order header subtitle,
+     * and customer General inbox title). Defaults to `'Cnlgaming Support'`.
+     */
+    supportTeamName?: string;
     /** Names a conversation. Return `undefined` for the default: the order code, or `peerName`. */
     conversationTitle?: (info: ChatV2ConversationInfo) => string | undefined;
     fetch?: typeof fetch;
@@ -417,6 +425,21 @@ class PassingFailure extends ChatTransportError {
     }
 }
 
+/**
+ * The backend rejected the query itself (a field it doesn't know), as after a rollback to an older
+ * backend. Callers still see a temporary failure; `request` re-checks capabilities and retries once.
+ */
+class SchemaMismatch extends ChatTransportError {
+    constructor(message: string) {
+        super('temporary', message);
+    }
+}
+
+/** The capability probes: a mismatch on one of them is how the fallback learns, never a re-check. */
+function isCapabilityProbe(operation: { name: string }): boolean {
+    return operation.name.startsWith('GetChatV2Capabilities');
+}
+
 function isPassingFailure(error: unknown): boolean {
     return error instanceof PassingFailure;
 }
@@ -427,9 +450,10 @@ function jitteredWait(attempt: number): number {
 
 export class ChatV2Transport implements ChatTransport {
     capabilities: ChatCapabilities = { ...CHAT_V2_CAPABILITIES };
+    readonly isStaff: boolean;
+    readonly supportTeamName: string;
 
     private readonly audience: ChatV2Audience;
-    private readonly isStaff: boolean;
     private readonly peer: ChatUser;
     private readonly conversationTitle: ChatV2TransportOptions['conversationTitle'];
     private readonly options: Required<Pick<ChatV2TransportOptions, 'graphqlUrl' | 'graphqlWsUrl' | 'apiOrigin'>>;
@@ -452,6 +476,9 @@ export class ChatV2Transport implements ChatTransport {
     private has1C = false;
     /** The backend has release 1D: receipts and names on conversations, plus the flags below. */
     private has1D = false;
+    private capabilityRecheck: Promise<void> | undefined;
+    /** The backend advertises `followerNames`, so conversation queries ask for follower fields. */
+    private hasFollowerNames = false;
     private staffStart = false;
     private customerUnread = false;
     /** The latest copy of each message handed to the UI, by id: reactions start from it. */
@@ -463,6 +490,7 @@ export class ChatV2Transport implements ChatTransport {
     constructor(options: ChatV2TransportOptions) {
         this.audience = options.audience === 'STAFF' ? 'STAFF' : 'CUSTOMER';
         this.isStaff = this.audience === 'STAFF';
+        this.supportTeamName = options.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
         this.peer = { id: PEER_ID, name: options.peerName ?? (this.isStaff ? 'Customer' : 'Support') };
         this.conversationTitle = options.conversationTitle;
         this.options = {
@@ -532,19 +560,13 @@ export class ChatV2Transport implements ChatTransport {
 
         if (search && this.isStaff) {
             const generation = this.generation;
-            const data = await this.request(GET_CONVERSATIONS, {
-                input: { audience: this.audience, filter: 'ALL', limit: INBOX_PAGE, search },
-            });
-            const page = this.unwrap(data.chatV2Conversations);
+            // The same query and bookkeeping as the inbox pages, so results keep the customer's name and order code.
+            const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE, search });
 
             return page.items.map((remote) => {
                 const scope = this.scopeForRemote(remote);
 
-                if (generation === this.generation) {
-                    scope.remote = remote;
-                }
-
-                return this.toConversation(scope);
+                return this.toConversation(generation === this.generation ? this.applyRemote(scope, remote) : scope);
             });
         }
 
@@ -670,6 +692,7 @@ export class ChatV2Transport implements ChatTransport {
             conversationId: scope.key,
             senderId: me.id,
             senderName: me.name,
+            senderRole: this.isStaff ? 'staff' : 'customer',
             kind: draft.kind,
             text: draft.text,
             ...(draft.attachments
@@ -1111,6 +1134,7 @@ export class ChatV2Transport implements ChatTransport {
         this.mediaLoaded = false;
         this.has1C = false;
         this.has1D = false;
+        this.hasFollowerNames = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.messages.clear();
@@ -1248,8 +1272,12 @@ export class ChatV2Transport implements ChatTransport {
             return scope.orderCode ?? scope.orderId ?? '';
         }
 
-        // Staff see each general chat under its customer's name, once a message has told us it.
-        return (this.isStaff ? this.peerNameOf(scope) : undefined) ?? this.peer.name;
+        // Staff see each general chat under its customer's name; customers see the support team name.
+        if (!this.isStaff) {
+            return this.supportTeamName;
+        }
+
+        return this.peerNameOf(scope) ?? this.peer.name;
     }
 
     private toConversation(scope: Scope): ChatConversation {
@@ -1273,6 +1301,9 @@ export class ChatV2Transport implements ChatTransport {
             ...(scope.remoteId ? { remoteId: scope.remoteId } : {}),
             ...(scope.orderId ? { orderId: scope.orderId } : {}),
             ...(remote ? { done: remote.done, markDoneAvailable: remote.markDoneAvailable } : {}),
+            ...(remote?.doneThroughSequence ? { doneThroughSequence: remote.doneThroughSequence } : {}),
+            ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
+            ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
         };
     }
 
@@ -1391,8 +1422,9 @@ export class ChatV2Transport implements ChatTransport {
         // share each chat like a TalkJS group, so only my own agent messages are mine.
         const isMySide = item.kind === (this.isStaff ? 'AGENT' : 'CUSTOMER');
         const isMine = isMySide && (!this.isStaff || item.authorId === me.id);
+        const senderRole: ChatSenderRole = item.kind === 'AGENT' ? 'staff' : item.kind === 'SYSTEM' ? 'system' : 'customer';
 
-        if (!isMySide && item.authorName && isAfter(item.sequence, scope.peerNameSequence)) {
+        if (!isMySide && item.kind !== 'SYSTEM' && item.authorName && isAfter(item.sequence, scope.peerNameSequence)) {
             scope.peerName = item.authorName;
             scope.peerNameSequence = item.sequence;
         }
@@ -1436,6 +1468,7 @@ export class ChatV2Transport implements ChatTransport {
             conversationId: scope.key,
             senderId: isMine ? me.id : item.authorId,
             senderName: item.authorName ?? (isMine ? me.name : isMySide ? TEAMMATE_NAME : this.peer.name),
+            senderRole,
             ...(isMySide && !isMine ? { fromMySide: true } : {}),
             kind,
             text: item.body,
@@ -1528,17 +1561,33 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
+    /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
+    private recheckCapabilities(): Promise<void> {
+        this.capabilityRecheck ??= this.loadChatCapabilities().finally(() => {
+            this.capabilityRecheck = undefined;
+        });
+
+        return this.capabilityRecheck;
+    }
+
     private async loadChatCapabilities(): Promise<void> {
         let result: ChatV2Capabilities | null;
 
         this.has1D = false;
+        this.hasFollowerNames = false;
         this.staffStart = false;
         this.customerUnread = false;
         try {
             try {
-                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } })).chatV2Capabilities);
+                try {
+                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } })).chatV2Capabilities);
+                    this.hasFollowerNames = !!result?.followerNames;
+                }
+                catch {
+                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } })).chatV2Capabilities);
+                }
                 this.has1D = true;
                 this.staffStart = this.isStaff && !!result?.staffStart;
                 this.customerUnread = !this.isStaff && !!result?.customerUnread;
@@ -1635,8 +1684,17 @@ export class ChatV2Transport implements ChatTransport {
                 const signal = data ? Object.values(data)[0] : undefined;
 
                 if (signal?.kind === 'LISTENER_READY') {
+                    const recovered = listener.attempt > 0;
+
                     listener.attempt = 0;
                     this.emit({ type: 'connection', status: 'connected' });
+                    // Back after a dropped connection: the backend may have changed meanwhile (a deploy or a
+                    // rollback), so learn what it supports before the catch-up refetch.
+                    if (recovered) {
+                        void this.recheckCapabilities().then(() => this.refresh(key));
+
+                        return;
+                    }
                 }
                 // A reaction changed: reload that message only, without paging or scrolling.
                 if (signal?.kind === 'MESSAGE_UPDATED' && signal.messageId) {
@@ -1644,7 +1702,7 @@ export class ChatV2Transport implements ChatTransport {
 
                     return;
                 }
-                // The other side read: only the ticks change.
+                // The other side read: reload the conversation only. DONE and FOLLOW take the full refresh below.
                 if (signal?.kind === 'PEER_READ') {
                     const scope = this.scopes.get(key);
 
@@ -1873,12 +1931,21 @@ export class ChatV2Transport implements ChatTransport {
         { write = false, idempotent = false }: { write?: boolean; idempotent?: boolean } = {},
     ): Promise<TResult> {
         const isWrite = write || idempotent;
+        let rechecked = false;
 
         for (let attempt = 0; ; attempt++) {
             try {
-                return await this.requestOnce(operation, variables, isWrite);
+                return await this.requestOnce(this.hasFollowerNames ? withFollowerConversationFields(operation) : operation, variables, isWrite);
             }
             catch (error) {
+                // The backend no longer knows a field we asked for (rolled back while open): learn what it
+                // supports now and send this request once more. A rejected query ran nothing, so a write may repeat.
+                if (error instanceof SchemaMismatch && !rechecked && !isCapabilityProbe(operation)) {
+                    rechecked = true;
+                    await this.recheckCapabilities();
+                    attempt -= 1;
+                    continue;
+                }
                 if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
                     throw error;
                 }
@@ -1923,6 +1990,9 @@ export class ChatV2Transport implements ChatTransport {
             // INDETERMINATE_COMMIT: a write whose outcome is unknown. Only idempotent writes repeat it.
             if (code === 'RETRYABLE_DEPENDENCY' || code === 'INDETERMINATE_COMMIT' || code === '503') {
                 throw new PassingFailure(firstError.message ?? 'Chat is busy.');
+            }
+            if (code === 'GRAPHQL_VALIDATION_FAILED') {
+                throw new SchemaMismatch(firstError.message ?? 'Chat request was not understood.');
             }
             throw toChatV2Error(code, firstError.message);
         }

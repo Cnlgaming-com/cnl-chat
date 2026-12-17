@@ -45,8 +45,10 @@ function DesktopAlertSwitch() {
 function ConversationRow({ conversation, isSelected, onSelect }: { conversation: ChatConversation; isSelected: boolean; onSelect: () => void }) {
     const chatText = useChatText();
     const { locale } = chatText;
-    const { me, appearance } = useChat();
+    const { me, appearance, isStaff, supportTeamName } = useChat();
     const { lastMessage, unreadCount } = conversation;
+    const isCustomerGeneral = !isStaff && conversation.kind === 'general';
+    const displayTitle = isCustomerGeneral ? supportTeamName : conversation.title;
     const updatedAt = new Date(conversation.updatedAt);
     const isToday = updatedAt.toDateString() === new Date().toDateString();
     // A chat nobody has written in yet has no time: the transport gives it the epoch only to sort it last.
@@ -55,7 +57,9 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
         : '';
 
     if (appearance === 'classic') {
-        const peerName = conversation.participants.find(participant => participant.id !== me?.id)?.name ?? conversation.title;
+        const peerName = isCustomerGeneral
+            ? supportTeamName
+            : (conversation.participants.find(participant => participant.id !== me?.id)?.name ?? displayTitle);
         const muted = isSelected ? 'text-(--cnl-chat-row-selected-text)/85' : 'text-(--cnl-chat-muted)';
 
         return (
@@ -70,7 +74,7 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
                 </Avatar>
                 <span className="min-w-0 flex-1">
                     <span className="flex items-baseline justify-between gap-2">
-                        <span className={`truncate text-[13px] ${unreadCount > 0 ? 'font-bold' : 'font-semibold'}`}>{conversation.title}</span>
+                        <span className={`truncate text-[13px] ${unreadCount > 0 ? 'font-bold' : 'font-semibold'}`}>{displayTitle}</span>
                         <span className={`shrink-0 text-[11px] ${muted}`}>{time}</span>
                     </span>
                     <span className="flex items-center justify-between gap-2">
@@ -90,10 +94,16 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
             onClick={onSelect}
             className={`flex w-full cursor-pointer items-center gap-2.5 border-0 border-b border-solid border-(--cnl-chat-border) px-3 py-2.5 text-left text-(--cnl-chat-text) hover:bg-(--cnl-chat-row-hover) ${isSelected ? 'bg-(--cnl-chat-row-selected-bg)' : 'bg-transparent'}`}
         >
-            <Avatar size={36} className="shrink-0 bg-(--cnl-chat-avatar-bg)!">{conversation.title.charAt(0).toUpperCase()}</Avatar>
+            <Avatar
+                size={36}
+                {...(isCustomerGeneral ? { style: { backgroundColor: personColor(supportTeamName) } } : {})}
+                className={`shrink-0 ${isCustomerGeneral ? 'text-xs!' : 'bg-(--cnl-chat-avatar-bg)!'}`}
+            >
+                {isCustomerGeneral ? initials(supportTeamName) : displayTitle.charAt(0).toUpperCase()}
+            </Avatar>
             <span className="min-w-0 flex-1">
                 <span className="flex items-baseline justify-between gap-2">
-                    <span className={`truncate text-sm ${unreadCount > 0 ? 'font-semibold' : 'font-medium'}`}>{conversation.title}</span>
+                    <span className={`truncate text-sm ${unreadCount > 0 ? 'font-semibold' : 'font-medium'}`}>{displayTitle}</span>
                     <span className="shrink-0 text-[11px] text-(--cnl-chat-muted)">{time}</span>
                 </span>
                 <span className="flex items-center justify-between gap-2">

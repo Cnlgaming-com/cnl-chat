@@ -15,6 +15,7 @@ import { getFailureReason } from './chat-transport.error.ts';
 import type { ChatAppearance } from './chat-theme.ts';
 
 import { upsertConversation } from './chat.reducer.ts';
+import { DEFAULT_SUPPORT_TEAM_NAME } from './chat.util.ts';
 
 interface ChatContextValue {
     transport: ChatTransport;
@@ -38,6 +39,10 @@ interface ChatContextValue {
     /** Whether the chat plays its own sound and shows the alert settings button. */
     alertsEnabled: boolean;
     appearance: ChatAppearance;
+    /** `true` when the local user is staff (admin). */
+    isStaff: boolean;
+    /** Display name for the support team identity (defaults to `'Cnlgaming Support'`). */
+    supportTeamName: string;
     /** Called after a message is saved. */
     onMessageSent?: ((conversation: ChatConversation, message: ChatMessage) => void) | undefined;
 }
@@ -93,11 +98,13 @@ export interface ChatProviderProps {
     alerts?: boolean;
     /** `dark` (default) or `classic`, the light look of the TalkJS chat it replaces. */
     appearance?: ChatAppearance;
+    /** Support team display name. Overrides the transport's `supportTeamName`; defaults to `'Cnlgaming Support'`. */
+    supportTeamName?: string;
     /** Called after each message is saved, e.g. to stop an alert for that conversation. */
     onMessageSent?: (conversation: ChatConversation, message: ChatMessage) => void;
 }
 
-export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, appearance = 'dark', onMessageSent }: ChatProviderProps) {
+export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, appearance = 'dark', supportTeamName, onMessageSent }: ChatProviderProps) {
     const [connection, setConnection] = useState<ChatConnectionStatus>('connecting');
     const [conversations, setConversations] = useState<ChatConversation[]>([]);
     const [unread, setUnread] = useState<ChatUnreadSummary | null>(null);
@@ -221,6 +228,9 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         };
     }, [transport]);
 
+    const isStaff = !!transport.isStaff;
+    const resolvedSupportTeamName = supportTeamName?.trim() || transport.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
+
     const value = useMemo<ChatContextValue>(() => ({
         transport,
         capabilities: transport.capabilities,
@@ -239,8 +249,10 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         loginPrompt,
         alertsEnabled: alerts,
         appearance,
+        isStaff,
+        supportTeamName: resolvedSupportTeamName,
         onMessageSent,
-    }), [transport, me, connection, conversations, unread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, onMessageSent]);
+    }), [transport, me, connection, conversations, unread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
 
     return (
         <ChatContext value={value}>

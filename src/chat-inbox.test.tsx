@@ -86,6 +86,17 @@ describe('ChatInbox', () => {
         expect(picked).toHaveBeenCalledWith(expect.objectContaining({ id: 'ORDER-47120' }));
     });
 
+    it('names the General chat supportTeamName on the customer side', async () => {
+        render(
+            <ChatProvider transport={transport} me={ME} supportTeamName="Acme Help">
+                <ChatInbox openGeneral={false} />
+            </ChatProvider>,
+        );
+
+        await screen.findAllByText('CNL-48213');
+        expect(rowTitles().some(title => title.includes('Acme Help'))).toBe(true);
+    });
+
     it('keeps the classic look: browser notifications switch on top, no title or search', async () => {
         renderInbox({ kind: 'order' }, 'classic');
 

@@ -14,6 +14,7 @@ const API = 'http://api.test';
 
 interface Call {
     operationName: string;
+    query?: string;
     variables: { input?: Record<string, unknown> };
     headers: Record<string, string>;
     credentials?: RequestCredentials;
@@ -68,7 +69,8 @@ class FakeBackend {
 
     constructor() {
         this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
-        // Before release 1D, unless a test turns it on.
+        // Before followerNames and release 1D, unless a test turns them on.
+        this.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesFull', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "staffStart" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
             uploadAvailable: true,
@@ -101,9 +103,10 @@ class FakeBackend {
             return new Response('image-bytes', { status: 200 });
         }
 
-        const body = JSON.parse(String(init?.body)) as { operationName: string; variables: Call['variables'] };
+        const body = JSON.parse(String(init?.body)) as { operationName: string; query?: string; variables: Call['variables'] };
         const call: Call = {
             operationName: body.operationName,
+            ...(body.query ? { query: body.query } : {}),
             variables: body.variables,
             headers: init?.headers as Record<string, string>,
             ...(init?.credentials ? { credentials: init.credentials } : {}),
@@ -301,6 +304,41 @@ describe('ChatV2Transport', () => {
             expect(backend.last('GetChatV2Conversation').variables.input).toEqual({ audience: 'CUSTOMER', channel: 'ORDER', orderId: 'o-9' });
         });
 
+        it('falls back from followers capabilities to 1D then 1C and omits followerNames/following on older backends', async () => {
+            backend.on('GetChatV2Capabilities', () => ok('chatV2Capabilities', { reply: true, reactions: true, reactionEmojis: ['👍'] }));
+            await transport.connect(ME);
+
+            await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+            const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
+            expect(capOps).toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+
+            const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+            expect(conversationCalls.length).toBeGreaterThan(0);
+            expect(conversationCalls.some(call => call.query?.includes('followerNames') || call.query?.includes('following'))).toBe(false);
+        });
+
+        it('asks for followerNames and following on customer conversation queries when capabilities.followerNames is true', async () => {
+            backend.on('GetChatV2CapabilitiesFollowers', () => ok('chatV2Capabilities', {
+                reply: true,
+                reactions: true,
+                reactionEmojis: ['👍'],
+                staffStart: false,
+                inboxSearch: false,
+                readReceipts: true,
+                customerUnread: false,
+                followerNames: true,
+            }));
+            backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', null));
+
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+            const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+            expect(conversationCalls.length).toBeGreaterThan(0);
+            expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following'))).toBe(true);
+        });
+
         it('ignores customerName for a customer transport', async () => {
             await transport.connect(ME);
 
@@ -316,6 +354,51 @@ describe('ChatV2Transport', () => {
             const [general] = await transport.listConversations();
 
             expect(general).toMatchObject({ unreadCount: 100, unreadCountCapped: true, myLastReadSequence: '01M6J7ZHW00000000000000001' });
+        });
+
+        it('maps doneThroughSequence, customer GENERAL followerNames ([] and ordered), and customer ORDER null to undefined', async () => {
+            backend.on('GetChatV2Conversation', ({ variables }) => {
+                if (variables.input?.['channel'] === 'ORDER') {
+                    return ok('chatV2Conversation', conversation({
+                        id: 'conv-order-1',
+                        channel: 'ORDER',
+                        orderId: 'o-9',
+                        followerNames: null,
+                    }));
+                }
+
+                return ok('chatV2Conversation', conversation({
+                    doneThroughSequence: '01M6J7ZHW00000000000000005',
+                    followerNames: [],
+                }));
+            });
+            await transport.connect(ME);
+
+            const [emptyGeneral] = await transport.listConversations();
+            expect(emptyGeneral?.title).toBe('Cnlgaming Support');
+            expect(emptyGeneral?.doneThroughSequence).toBe('01M6J7ZHW00000000000000005');
+            expect(emptyGeneral?.followerNames).toEqual([]);
+
+            backend.on('GetChatV2Conversation', ({ variables }) => {
+                if (variables.input?.['channel'] === 'ORDER') {
+                    return ok('chatV2Conversation', conversation({
+                        id: 'conv-order-1',
+                        channel: 'ORDER',
+                        orderId: 'o-9',
+                        followerNames: null,
+                    }));
+                }
+
+                return ok('chatV2Conversation', conversation({
+                    doneThroughSequence: '01M6J7ZHW00000000000000005',
+                    followerNames: ['B', 'A'],
+                }));
+            });
+            const orderedGeneral = await transport.openConversation({});
+            expect(orderedGeneral.followerNames).toEqual(['B', 'A']);
+
+            const orderConv = await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+            expect(orderConv.followerNames).toBeUndefined();
         });
 
         it('has no history before the first message', async () => {
@@ -1075,6 +1158,25 @@ describe('ChatV2Transport', () => {
             expect(ws.subscriptions).toHaveLength(2);
         });
 
+        it('checks again what the backend supports once a dropped connection is back', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+            ws.signal('LISTENER_READY');
+            await vi.advanceTimersByTimeAsync(0);
+            const probes = () => backend.calls.filter(call => call.operationName === 'GetChatV2CapabilitiesFollowers').length;
+            const before = probes();
+
+            ws.active[0]!.sink.error([{ message: 'busy', extensions: { code: 'RETRYABLE_DEPENDENCY' } }]);
+            await vi.advanceTimersByTimeAsync(31_000);
+            expect(probes()).toBe(before);
+
+            ws.signal('LISTENER_READY');
+            await vi.advanceTimersByTimeAsync(0);
+
+            expect(probes()).toBe(before + 1);
+        });
+
         it('stops for good when the session is gone', async () => {
             vi.useFakeTimers();
             await transport.connect(ME);
@@ -1280,6 +1382,17 @@ describe('ChatV2Transport for a customer with release 1D', () => {
     });
 
     afterEach(() => transport.disconnect());
+
+    it('stops at release 1D when the followers probe is rejected and never asks for followerNames or following', async () => {
+        await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+        const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
+        expect(capOps).toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+
+        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.some(call => /\b(followerNames|following)\b/.test(call.query ?? ''))).toBe(false);
+    });
 
     it('reports unread messages over all chats, also in ones not opened here, and follows live hints', async () => {
         expect(ws.active[0]?.payload.variables).toEqual({ audience: 'CUSTOMER' });
@@ -1590,6 +1703,25 @@ describe('ChatV2Transport for staff', () => {
             backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: 'conv-started', messageId: 'm1', sequence: 's1', sentAt: '2026-12-13T03:00:00.000Z' }));
         });
 
+        it('searches with the release 1D query, so results keep the customer name, order code and read receipt', async () => {
+            const matched = conversation({ id: 'conv-match', channel: 'ORDER', orderId: 'o-99', orderCode: 'CNL-99', customerName: 'Dana', peerLastReadSequence: 's3' });
+
+            backend.on('GetChatV2ConversationsWithReceipts', ({ variables }) => ok('chatV2Conversations', {
+                items: variables.input?.['search'] ? [matched] : inbox,
+                nextCursor: null,
+            }));
+            await transport.connect(ME);
+            const callsBefore = backend.count('GetChatV2Conversations');
+
+            const results = await transport.listConversations({ search: 'CNL-99' });
+
+            expect(backend.count('GetChatV2Conversations')).toBe(callsBefore);
+            expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50, search: 'CNL-99' });
+            expect(results).toHaveLength(1);
+            expect(results[0]).toMatchObject({ id: 'ORDER-o-99', remoteId: 'conv-match', orderCode: 'CNL-99' });
+            expect(results[0]?.participants.map(participant => participant.name)).toContain('Dana');
+        });
+
         it('opens an Order chat nobody has started without creating it, and leaves it out of the inbox', async () => {
             await transport.connect(ME);
 
@@ -1828,6 +1960,84 @@ describe('ChatV2Transport for staff', () => {
         expect(backend.last('GetChatV2Messages').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-general', limit: 50 });
     });
 
+    it('asks for followerNames and following on every staff conversation query only when capabilities.followerNames is true', async () => {
+        // Without the capability flag: falls back to 1D then 1C, and no query carries followerNames or following.
+        backend.on('GetChatV2Capabilities', () => ok('chatV2Capabilities', { reply: true, reactions: true, reactionEmojis: ['👍'] }));
+        await transport.connect(ME);
+        await transport.listConversations();
+
+        const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
+        expect(capOps).toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+
+        let conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.some(call => call.query?.includes('followerNames') || call.query?.includes('following'))).toBe(false);
+
+        // With the capability flag: every conversation query carries followerNames following.
+        backend.calls.length = 0;
+        backend.on('GetChatV2CapabilitiesFollowers', () => ok('chatV2Capabilities', {
+            reply: true,
+            reactions: true,
+            reactionEmojis: ['👍'],
+            staffStart: true,
+            inboxSearch: true,
+            readReceipts: true,
+            customerUnread: false,
+            followerNames: true,
+        }));
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: inbox, nextCursor: null }));
+        backend.on('GetChatV2ConversationWithReceipts', ({ variables }) => ok('chatV2Conversation', inbox.find(item => item.id === variables.input?.['conversationId']) ?? null));
+
+        createStaffTransport();
+        await transport.connect(ME);
+        await transport.listConversations();
+
+        conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following'))).toBe(true);
+    });
+
+    it('learns a rolled-back backend from a rejected query and sends it once more without the new fields', async () => {
+        backend.on('GetChatV2CapabilitiesFollowers', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true,
+        }));
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: inbox, nextCursor: null }));
+        await transport.connect(ME);
+
+        // Rolled back to a backend without followerNames while the chat stays open.
+        backend.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
+        backend.on('GetChatV2CapabilitiesFull', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false,
+        }));
+        backend.on('GetChatV2ConversationsWithReceipts', ({ query }) => (query?.includes('followerNames')
+            ? graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Conversation".')
+            : ok('chatV2Conversations', { items: inbox, nextCursor: null })));
+        backend.calls.length = 0;
+
+        const page = await transport.listConversationPage();
+
+        expect(page.conversations.length).toBe(inbox.length);
+        const inboxCalls = backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts');
+        expect(inboxCalls.map(call => call.query?.includes('followerNames'))).toEqual([true, false]);
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName))
+            .toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+
+        // Later queries leave the new fields out from the start.
+        backend.calls.length = 0;
+        await transport.listConversationPage();
+        expect(backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts').map(call => call.query?.includes('followerNames'))).toEqual([false]);
+    });
+
+    it('does not re-check or repeat a request the backend rejects for another reason', async () => {
+        await transport.connect(ME);
+        backend.on('GetChatV2Conversations', () => graphqlError('INVALID_INPUT', 'Search is too short.'));
+        backend.calls.length = 0;
+
+        await expect(transport.listConversations({ search: 'ab' })).rejects.toMatchObject({ reason: 'invalidInput' });
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities'))).toHaveLength(0);
+        expect(backend.calls.filter(call => call.operationName === 'GetChatV2Conversations')).toHaveLength(1);
+    });
+
     it('gives inbox conversations their backend id, Order and Done state', async () => {
         inbox[1] = conversation({ id: 'conv-order', channel: 'ORDER', orderId: 'o-7', done: true, markDoneAvailable: false });
         await transport.connect(ME);
@@ -1844,6 +2054,58 @@ describe('ChatV2Transport for staff', () => {
         const list = await transport.listConversations();
 
         expect(list.map(item => item.title)).toEqual(['Chat conv-general', 'o-7']);
+    });
+
+    it('maps senderRole, doneThroughSequence, followerNames, and following, and refreshes on DONE and FOLLOW signals', async () => {
+        inbox[0] = conversation({
+            id: 'conv-general',
+            channel: 'GENERAL',
+            doneThroughSequence: '01J00000000000000000000001',
+            followerNames: ['Alice'],
+            following: true,
+        });
+        backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+            items: [
+                remoteMessage('m1', '01J00000000000000000000001', { kind: 'CUSTOMER', authorName: 'Jane' }),
+                remoteMessage('m2', '01J00000000000000000000002', { kind: 'AGENT', authorName: 'Alice' }),
+                remoteMessage('m3', '01J00000000000000000000003', { kind: 'SYSTEM', authorName: 'System' }),
+            ],
+            nextCursor: null,
+        }));
+        await transport.connect(ME);
+
+        const [general] = await transport.listConversations();
+        expect(general).toMatchObject({
+            doneThroughSequence: '01J00000000000000000000001',
+            followerNames: ['Alice'],
+            following: true,
+        });
+
+        const { messages } = await transport.listMessages('GENERAL-conv-general');
+        expect(messages.map(item => item.senderRole)).toEqual(['customer', 'staff', 'system']);
+
+        const observed: ChatEvent[] = [];
+        transport.subscribe(event => observed.push(event));
+        const release = transport.watch('GENERAL-conv-general');
+
+        inbox[0] = conversation({
+            id: 'conv-general',
+            channel: 'GENERAL',
+            doneThroughSequence: '01J00000000000000000000003',
+            followerNames: ['Alice', 'Bob'],
+        });
+        ws.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind: 'FOLLOW', conversationId: 'conv-general' } } });
+        await flush();
+
+        expect(observed).toContainEqual({
+            type: 'conversation',
+            conversation: expect.objectContaining({
+                id: 'GENERAL-conv-general',
+                doneThroughSequence: '01J00000000000000000000003',
+                followerNames: ['Alice', 'Bob'],
+            }),
+        });
+        release();
     });
 });
 

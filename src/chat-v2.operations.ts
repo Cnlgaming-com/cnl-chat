@@ -23,7 +23,7 @@ export const CHAT_V2_AUDIENCE = { CUSTOMER: 'CUSTOMER', STAFF: 'STAFF' } as cons
 export type ChatV2Audience = typeof CHAT_V2_AUDIENCE[keyof typeof CHAT_V2_AUDIENCE];
 
 export type ChatV2Channel = 'GENERAL' | 'ORDER';
-export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER';
+export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER' | 'SYSTEM';
 export type ChatV2SendResultKind = 'CREATED' | 'REPLAYED' | 'CONTENT_REMOVED';
 export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' | 'READ_STATE' | 'PEER_READ' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
 export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
@@ -77,6 +77,12 @@ export interface ChatV2Conversation {
     /** Marked done, and no customer message since. A customer message clears it. */
     done: boolean;
     doneRevision: number;
+    /** Sequence of the last message the most recent Done covered. */
+    doneThroughSequence?: string | null;
+    /** Staff viewers get followers (excluding the viewer) in first-reply order; customers get names in GENERAL (`[]` when none) and `null` in ORDER. */
+    followerNames?: string[] | null;
+    /** Whether the viewer follows this conversation. */
+    following?: boolean | null;
     markDoneAvailable: boolean;
     /** Release 1D: how far the other side has read. Empty when they have read nothing. */
     peerLastReadSequence?: string | null;
@@ -145,6 +151,8 @@ export interface ChatV2Capabilities {
     inboxSearch?: boolean;
     readReceipts?: boolean;
     customerUnread?: boolean;
+    /** Backend supports `followerNames` on conversations. */
+    followerNames?: boolean;
 }
 
 /** Release 1D: the customer's unread messages over all their chats. */
@@ -168,8 +176,21 @@ export interface ChatV2Signal {
     messageId?: string | null;
 }
 
-const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision markDoneAvailable';
+const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision doneThroughSequence markDoneAvailable';
 /** Release 1D (read receipts, names, staff start, search). A backend without it rejects these fields. */
+/**
+ * Follower conversation fields, added to conversation queries only when the backend advertises
+ * `capabilities.followerNames`.
+ */
+const FOLLOWER_CONVERSATION_FIELDS = 'followerNames following';
+
+/** The same operation with the follower conversation fields after `doneThroughSequence`. */
+export function withFollowerConversationFields<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', `doneThroughSequence ${FOLLOWER_CONVERSATION_FIELDS}`) }
+        : op;
+}
+
 const CONVERSATION_FIELDS_1D = `${CONVERSATION_FIELDS} peerLastReadSequence customerName orderCode`;
 const ATTACHMENT_FIELDS = 'id kind fileName available byteSize format width height mime originalUrl';
 const MESSAGE_FIELDS = `id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} }`;
@@ -288,6 +309,18 @@ query GetChatV2CapabilitiesFull($input: Input_ChatV2Capabilities!) {
   }
 }`);
 
+/** The same with `followerNames`. A 1D backend rejects it, so ask with `GET_CAPABILITIES_1D` next. */
+export const GET_CAPABILITIES_FOLLOWERS = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesFollowers', `
+query GetChatV2CapabilitiesFollowers($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames }
+  }
+}`);
+
 /** Set-style: `active` turns my emoji on or off, so repeating it is safe. */
 export const SET_REACTION = operation<
     { setChatV2Reaction: ChatV2Response<{ messageId: string; reactions: ChatV2Reaction[]; consistencyToken?: string | null }> },
@@ -403,6 +436,7 @@ export const CHAT_V2_OPERATIONS = [
     OPEN_CONVERSATION,
     GET_CUSTOMER_UNREAD,
     GET_CAPABILITIES_1D,
+    GET_CAPABILITIES_FOLLOWERS,
     CUSTOMER_INBOX_UPDATES,
     GET_MESSAGES,
     GET_MESSAGES_1C,
