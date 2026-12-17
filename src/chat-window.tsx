@@ -392,23 +392,19 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                                                     )}
                                                 </div>
                                                 <div className="min-w-0 flex-1 leading-tight">
-                                                    <div className="truncate text-[15px] font-semibold">{customerDisplayName}</div>
+                                                    <div className="flex items-center gap-1 truncate text-[15px] font-semibold">
+                                                        {customerDisplayName}
+                                                        {capabilities.presence && <span data-testid="chat-presence-dot" role="img" aria-label={text(isPeerOnline ? 'online' : 'offline')} title={text(isPeerOnline ? 'online' : 'offline')} className={`inline-block size-2 shrink-0 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />}
+                                                    </div>
                                                     {staffAgentNames
                                                         ? (
                                                                 <Tooltip title={staffAgentNames}>
                                                                     <div className="flex items-center gap-1 truncate text-xs">
                                                                         <span className="truncate">{staffAgentNames}</span>
-                                                                        {capabilities.presence && (
-                                                                            <span data-testid="chat-presence-dot" role="img" aria-label={text(isPeerOnline ? 'online' : 'offline')} title={text(isPeerOnline ? 'online' : 'offline')} className={`inline-block size-2 shrink-0 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
-                                                                        )}
                                                                     </div>
                                                                 </Tooltip>
                                                             )
-                                                        : capabilities.presence && (
-                                                            <div className="flex items-center gap-1 truncate text-xs">
-                                                                <span data-testid="chat-presence-dot" role="img" aria-label={text(isPeerOnline ? 'online' : 'offline')} title={text(isPeerOnline ? 'online' : 'offline')} className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
-                                                            </div>
-                                                        )}
+                                                        : null}
                                                 </div>
                                             </>
                                         )

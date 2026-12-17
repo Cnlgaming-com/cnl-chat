@@ -1364,6 +1364,17 @@ describe('ChatV2Transport for a customer with release 1D', () => {
 
     afterEach(() => transport.disconnect());
 
+    it('stops at release 1D when the followers probe is rejected and never asks for followerNames or following', async () => {
+        await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+        const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
+        expect(capOps).toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+
+        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.some(call => /\b(followerNames|following)\b/.test(call.query ?? ''))).toBe(false);
+    });
+
     it('reports unread messages over all chats, also in ones not opened here, and follows live hints', async () => {
         expect(ws.active[0]?.payload.variables).toEqual({ audience: 'CUSTOMER' });
         expect(events).toContainEqual({ type: 'unread', unread: { total: 0, isCapped: false, conversations: [] } });
