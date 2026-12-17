@@ -172,8 +172,21 @@ export interface ChatV2Signal {
     messageId?: string | null;
 }
 
-const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision doneThroughSequence followerNames markDoneAvailable';
+const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision doneThroughSequence markDoneAvailable';
 /** Release 1D (read receipts, names, staff start, search). A backend without it rejects these fields. */
+/**
+ * Staff-only conversation fields, added to the staff side's queries alone: a customer never asks for
+ * them, so the storefront keeps working against a backend that predates them.
+ */
+const STAFF_CONVERSATION_FIELDS = 'followerNames';
+
+/** The same operation with the staff-only conversation fields after `doneThroughSequence`. */
+export function withStaffConversationFields<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', `doneThroughSequence ${STAFF_CONVERSATION_FIELDS}`) }
+        : op;
+}
+
 const CONVERSATION_FIELDS_1D = `${CONVERSATION_FIELDS} peerLastReadSequence customerName orderCode`;
 const ATTACHMENT_FIELDS = 'id kind fileName available byteSize format width height mime originalUrl';
 const MESSAGE_FIELDS = `id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} }`;

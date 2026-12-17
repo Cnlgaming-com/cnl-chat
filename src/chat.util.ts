@@ -29,7 +29,8 @@ export function caseStaff(
 
         const name = message.senderName.trim();
 
-        if (!name || name === teamName) {
+        // Imported agentless support messages carry the default team name whatever this host calls the team.
+        if (!name || name === teamName || name === DEFAULT_SUPPORT_TEAM_NAME) {
             continue;
         }
         if (!staff.has(message.senderId)) {

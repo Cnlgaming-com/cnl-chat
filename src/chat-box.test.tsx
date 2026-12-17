@@ -1201,7 +1201,7 @@ describe('Order and General chat display', () => {
         t = setupTransport({ isStaff: false, presence: true, conversation: orderConv, messages: [] });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox orderId="4" orderCode="CNL-400" /></ChatProvider>);
         await screen.findByText('CNL-400');
-        expect(screen.getByTestId('chat-presence-dot')).toBeTruthy();
+        expect(screen.getByTestId('chat-presence-dot').getAttribute('aria-label')).toBe('Offline');
         view.unmount();
         t.disconnect();
     });

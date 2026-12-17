@@ -64,6 +64,7 @@ import {
     OPEN_CONVERSATION,
     SEND_MESSAGE,
     SET_REACTION,
+    withStaffConversationFields,
 } from './chat-v2.operations.ts';
 
 /**
@@ -1661,8 +1662,8 @@ export class ChatV2Transport implements ChatTransport {
 
                     return;
                 }
-                // The other side read, or staff marked Done / changed followers: reload the conversation only.
-                if (signal?.kind === 'PEER_READ' || ((signal?.kind === 'DONE' || signal?.kind === 'FOLLOW') && key !== INBOX_KEY && key !== CUSTOMER_INBOX_KEY)) {
+                // The other side read: reload the conversation only. DONE and FOLLOW take the full refresh below.
+                if (signal?.kind === 'PEER_READ') {
                     const scope = this.scopes.get(key);
 
                     if (scope) {
@@ -1893,7 +1894,7 @@ export class ChatV2Transport implements ChatTransport {
 
         for (let attempt = 0; ; attempt++) {
             try {
-                return await this.requestOnce(operation, variables, isWrite);
+                return await this.requestOnce(this.isStaff ? withStaffConversationFields(operation) : operation, variables, isWrite);
             }
             catch (error) {
                 if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {

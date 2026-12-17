@@ -14,6 +14,7 @@ const API = 'http://api.test';
 
 interface Call {
     operationName: string;
+    query?: string;
     variables: { input?: Record<string, unknown> };
     headers: Record<string, string>;
     credentials?: RequestCredentials;
@@ -101,9 +102,10 @@ class FakeBackend {
             return new Response('image-bytes', { status: 200 });
         }
 
-        const body = JSON.parse(String(init?.body)) as { operationName: string; variables: Call['variables'] };
+        const body = JSON.parse(String(init?.body)) as { operationName: string; query?: string; variables: Call['variables'] };
         const call: Call = {
             operationName: body.operationName,
+            ...(body.query ? { query: body.query } : {}),
             variables: body.variables,
             headers: init?.headers as Record<string, string>,
             ...(init?.credentials ? { credentials: init.credentials } : {}),
@@ -299,6 +301,16 @@ describe('ChatV2Transport', () => {
 
             expect(opened).toMatchObject({ id: 'ORDER-o-9', kind: 'order', title: 'CNL-9', orderCode: 'CNL-9', unreadCount: 0 });
             expect(backend.last('GetChatV2Conversation').variables.input).toEqual({ audience: 'CUSTOMER', channel: 'ORDER', orderId: 'o-9' });
+        });
+
+        it('never asks for staff-only conversation fields on the customer side', async () => {
+            await transport.connect(ME);
+
+            await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+            const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+            expect(conversationCalls.length).toBeGreaterThan(0);
+            expect(conversationCalls.some(call => call.query?.includes('followerNames'))).toBe(false);
         });
 
         it('ignores customerName for a customer transport', async () => {
@@ -1840,6 +1852,16 @@ describe('ChatV2Transport for staff', () => {
             nextCursor: 'older',
         });
         expect(backend.last('GetChatV2Messages').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-general', limit: 50 });
+    });
+
+    it('asks for followerNames on every staff conversation query', async () => {
+        await transport.connect(ME);
+
+        await transport.listConversations();
+
+        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames'))).toBe(true);
     });
 
     it('gives inbox conversations their backend id, Order and Done state', async () => {

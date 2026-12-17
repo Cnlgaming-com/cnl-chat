@@ -80,6 +80,15 @@ describe('caseStaff', () => {
         ]);
     });
 
+    it('skips imported agentless support messages named with the default team name under a custom team name', () => {
+        const messages = [
+            message('1', 'agent-import', '2026-12-15T08:00:00Z', { senderName: 'Cnlgaming Support', senderRole: 'staff', sequence: ULID_1 }),
+            message('2', 'agent-b', '2026-12-15T08:01:00Z', { senderName: 'Bob', senderRole: 'staff', sequence: ULID_2 }),
+        ];
+
+        expect(caseStaff(messages, undefined, 'Acme Help').map(staff => staff.name)).toEqual(['Bob']);
+    });
+
     it('returns all loaded staff when doneThroughSequence is absent', () => {
         const messages = [
             message('1', 'agent-a', '2026-12-15T08:00:00Z', { senderName: 'Alice', senderRole: 'staff', sequence: ULID_1 }),

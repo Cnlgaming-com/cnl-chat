@@ -312,13 +312,13 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                                                             <div className="flex items-center gap-1 truncate text-xs">
                                                                 {headerSubtitle}
                                                                 {capabilities.presence && (
-                                                                    <span data-testid="chat-presence-dot" className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
+                                                                    <span data-testid="chat-presence-dot" role="img" aria-label={text(isPeerOnline ? 'online' : 'offline')} title={text(isPeerOnline ? 'online' : 'offline')} className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
                                                                 )}
                                                             </div>
                                                         )
                                                     : capabilities.presence && (
                                                         <div className="flex items-center gap-1 truncate text-xs">
-                                                            <span data-testid="chat-presence-dot" className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
+                                                            <span data-testid="chat-presence-dot" role="img" aria-label={text(isPeerOnline ? 'online' : 'offline')} title={text(isPeerOnline ? 'online' : 'offline')} className={`inline-block size-2 rounded-full ${isPeerOnline ? 'bg-green-400' : 'bg-white'}`} />
                                                         </div>
                                                     )}
                                             </div>
@@ -384,6 +384,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                                                 {capabilities.presence && (
                                                     <span
                                                         data-testid="chat-presence-dot"
+                                                        role="img" aria-label={text(isPeerOnline ? 'online' : 'offline')} title={text(isPeerOnline ? 'online' : 'offline')}
                                                         className={`absolute right-0 bottom-0 size-2.5 rounded-full border-2 border-solid border-(--cnl-chat-header-bg) ${isPeerOnline ? 'bg-green-400' : 'bg-gray-400'}`}
                                                     />
                                                 )}
