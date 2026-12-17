@@ -412,12 +412,18 @@ export function detectImageType(bytes: Uint8Array): string | undefined {
         return 'image/webp';
     }
     if (bytes.length >= 12 && ascii(4, 4) === 'ftyp') {
-        const brand = ascii(8, 4);
+        // The major brand, then the compatible brands to the end of the box (or of `bytes`).
+        const size = ((bytes[0]! << 24) >>> 0) + (bytes[1]! << 16) + (bytes[2]! << 8) + bytes[3]!;
+        const end = Math.min(bytes.length, size >= 16 ? size : bytes.length);
+        const brands = [ascii(8, 4)];
 
-        if (brand === 'avif' || brand === 'avis') {
+        for (let offset = 16; offset + 4 <= end; offset += 4) {
+            brands.push(ascii(offset, 4));
+        }
+        if (brands.some(brand => brand === 'avif' || brand === 'avis')) {
             return 'image/avif';
         }
-        if (['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'heif'].includes(brand)) {
+        if (brands.some(brand => ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'heif', 'miaf'].includes(brand))) {
             return 'image/heic';
         }
     }

@@ -49,7 +49,7 @@ export function ChatLauncher() {
     return (
         <>
             <div className="fixed right-5.5 bottom-9 z-50">
-                <ChatUnreadBadge count={unread} offset={[-4, 4]}>
+                <span className="relative inline-block">
                     <Button
                         type="primary"
                         shape="circle"
@@ -59,7 +59,11 @@ export function ChatLauncher() {
                         onClick={() => setIsOpen(current => !current)}
                         className="size-13! rounded-full! bg-primary-dark! shadow-lg! transition-all duration-200 hover:scale-105! hover:bg-primary-dark/80!"
                     />
-                </ChatUnreadBadge>
+                    {/* A sibling, not a wrapper: the badge is hidden from screen readers, the button isn't. */}
+                    <span aria-hidden="true" className="pointer-events-none absolute top-0 right-0" style={{ transform: 'translate(calc(50% - 4px), calc(-50% + 4px))' }}>
+                        <ChatUnreadBadge count={unread} />
+                    </span>
+                </span>
             </div>
 
             {isOpen && (

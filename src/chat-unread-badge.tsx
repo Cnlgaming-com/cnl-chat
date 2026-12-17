@@ -4,7 +4,6 @@ import type { BadgeProps } from 'antd';
 import type { CSSProperties } from 'react';
 
 import { Badge } from 'antd';
-import { useEffect, useRef } from 'react';
 
 import type { ChatText } from './chat-text.ts';
 
@@ -20,41 +19,28 @@ const VISUALLY_HIDDEN: CSSProperties = {
     border: 0,
 };
 
+const ANCHOR: CSSProperties = { position: 'relative', display: 'inline-block', width: 0, height: 0, overflow: 'hidden' };
+
 /** "6 unread" / "1 unread", through the text table. */
 export function unreadLabel({ text }: Pick<ChatText, 'text'>, count: number): string {
     return count === 1 ? text('unreadCountOne') : text('unreadCount', { count });
 }
 
 /**
- * The antd `Badge`, with its number hidden from screen readers. The number is only a picture of the
- * count: the control it sits on says "6 unread" in its own name (or `UnreadAnnouncement`), so the
- * badge would read it a second time.
+ * A standalone antd `Badge` with its number hidden from screen readers. The number is only a
+ * picture of the count: the control it sits next to says "6 unread" in its own name (or through
+ * `UnreadAnnouncement`), so the badge would read it a second time. It takes no children: a Badge
+ * wrapping a control would hide the control too.
  */
-export function ChatUnreadBadge({ count, children, ...props }: BadgeProps & { count: number }) {
-    const ref = useRef<HTMLSpanElement>(null);
-
-    // antd renders the number in a `sup` and takes no props for it, and the `sup` comes and goes
-    // (with a motion) as the count changes, so watch for it.
-    useEffect(() => {
-        const root = ref.current;
-
-        if (!root) {
-            return undefined;
-        }
-
-        const hide = () => root.querySelectorAll('sup').forEach(node => node.setAttribute('aria-hidden', 'true'));
-        const observer = new MutationObserver(hide);
-
-        hide();
-        observer.observe(root, { childList: true, subtree: true });
-
-        return () => observer.disconnect();
-    }, []);
-
-    return <Badge ref={ref} count={count} {...props}>{children}</Badge>;
+export function ChatUnreadBadge({ count, ...props }: Omit<BadgeProps, 'children' | 'count'> & { count: number }) {
+    return <Badge aria-hidden="true" count={count} {...props} />;
 }
 
 /** The count in words for screen readers, inside a row whose name is its content. Nothing while it is 0. */
 export function UnreadAnnouncement({ count, chatText }: { count: number; chatText: Pick<ChatText, 'text'> }) {
-    return count > 0 ? <span style={VISUALLY_HIDDEN}>{`${unreadLabel(chatText, count)}.`}</span> : null;
+    // Self-anchored: the hidden span is absolute, and no ancestor of a caller is guaranteed to be
+    // positioned, so it would otherwise anchor to the page and could add scroll.
+    return count > 0
+        ? <span style={ANCHOR}><span style={VISUALLY_HIDDEN}>{`${unreadLabel(chatText, count)}.`}</span></span>
+        : null;
 }

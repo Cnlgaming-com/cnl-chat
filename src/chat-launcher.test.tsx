@@ -68,17 +68,15 @@ describe('unread counts for screen readers', () => {
             expect(screen.getByRole('button', { name: 'Live Support' })).toBeTruthy();
         });
 
-        it('keeps the badge number from being read a second time', async () => {
+        it('keeps the badge number from being read a second time, and the button readable', () => {
             const { container } = render(<ChatProvider transport={transport} me={ME}><ChatLauncher /></ChatProvider>);
 
             setUnread(6);
 
-            await waitFor(() => {
-                const badges = container.querySelectorAll('sup');
+            const badge = container.querySelector('sup')!;
 
-                expect(badges.length).toBeGreaterThan(0);
-                badges.forEach(badge => expect(badge.getAttribute('aria-hidden')).toBe('true'));
-            });
+            expect(badge.closest('[aria-hidden="true"]')).not.toBeNull();
+            expect(screen.getByRole('button', { name: 'Live Support, 6 unread' }).closest('[aria-hidden="true"]')).toBeNull();
         });
 
         it('uses the host app\'s translation for the count', () => {
@@ -113,10 +111,10 @@ describe('unread counts for screen readers', () => {
             expect((await row('CNL-2')).textContent).toContain('1 unread');
             expect((await row('CNL-3')).textContent).not.toContain('unread');
             // The number drawn on the row is hidden from screen readers: said once, in words.
-            await waitFor(() => {
-                expect(container.querySelectorAll('sup').length).toBeGreaterThan(0);
-                container.querySelectorAll('sup').forEach(badge => expect(badge.getAttribute('aria-hidden')).toBe('true'));
-            });
+            const badges = container.querySelectorAll('sup');
+
+            expect(badges.length).toBe(2);
+            badges.forEach(badge => expect(badge.closest('.ant-badge')?.getAttribute('aria-hidden')).toBe('true'));
         });
     });
 });

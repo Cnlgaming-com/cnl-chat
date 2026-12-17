@@ -530,6 +530,17 @@ describe('detectImageType', () => {
         expect(detectImageType(pad([0x49, 0x49, 0x2A, 0x00]))).toBe('image/tiff');
     });
 
+    it('reads the compatible brands of an ftyp box, AVIF before HEIC', () => {
+        const withBrands = (major: string, ...compatible: string[]) => pad([0, 0, 0, 16 + compatible.length * 4, ...ascii('ftyp'), ...ascii(major), 0, 0, 0, 0, ...compatible.flatMap(ascii)]);
+
+        expect(detectImageType(withBrands('miaf'))).toBe('image/heic');
+        expect(detectImageType(withBrands('miaf', 'heic'))).toBe('image/heic');
+        expect(detectImageType(withBrands('mif1', 'avif'))).toBe('image/avif');
+        expect(detectImageType(withBrands('mif1', 'heic', 'avis'))).toBe('image/avif');
+        // Brands past the box's own size don't count.
+        expect(detectImageType(withBrands('mp42', 'isom'))).toBeUndefined();
+    });
+
     it('finds nothing in a PDF, text or an empty file, whatever the name says', () => {
         expect(detectImageType(pad(ascii('%PDF-1.7')))).toBeUndefined();
         expect(detectImageType(pad(ascii('BM is not a bitmap')))).toBeUndefined();
