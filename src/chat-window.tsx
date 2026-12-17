@@ -376,7 +376,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                                                 <Avatar
                                                     size={32}
                                                     src={headerAvatarSrc}
-                                                    style={isOrder && !isStaff ? { backgroundColor: personColor(supportTeamName) } : undefined}
+                                                    {...(isOrder && !isStaff ? { style: { backgroundColor: personColor(supportTeamName) } } : {})}
                                                     className={isOrder && !isStaff ? 'text-xs!' : 'bg-(--cnl-chat-avatar-bg)!'}
                                                 >
                                                     {isOrder && !isStaff ? initials(supportTeamName) : headerAvatarName.charAt(0).toUpperCase()}
@@ -390,10 +390,8 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                                             </div>
                                             <div className="min-w-0 flex-1 leading-tight">
                                                 <div className="truncate text-sm font-semibold">{headerTitle}</div>
-                                                {(headerSubtitle || capabilities.presence) && (
-                                                    <div className="truncate text-xs text-(--cnl-chat-muted)">
-                                                        {[headerSubtitle, capabilities.presence ? text(isPeerOnline ? 'online' : 'offline') : ''].filter(Boolean).join(' · ')}
-                                                    </div>
+                                                {headerSubtitle && (
+                                                    <div className="truncate text-xs text-(--cnl-chat-muted)">{headerSubtitle}</div>
                                                 )}
                                             </div>
                                         </>

@@ -809,6 +809,7 @@ describe('Order and General chat display', () => {
         t.capabilities = { ...t.capabilities, presence: options.presence ?? false };
         vi.spyOn(t, 'openConversation').mockResolvedValue(options.conversation);
         vi.spyOn(t, 'listMessages').mockResolvedValue({ messages: options.messages, hasMore: false });
+        vi.spyOn(t, 'markRead').mockResolvedValue(undefined);
 
         return t;
     }

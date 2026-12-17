@@ -96,7 +96,7 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
         >
             <Avatar
                 size={36}
-                style={isCustomerGeneral ? { backgroundColor: personColor(supportTeamName) } : undefined}
+                {...(isCustomerGeneral ? { style: { backgroundColor: personColor(supportTeamName) } } : {})}
                 className={`shrink-0 ${isCustomerGeneral ? 'text-xs!' : 'bg-(--cnl-chat-avatar-bg)!'}`}
             >
                 {isCustomerGeneral ? initials(supportTeamName) : displayTitle.charAt(0).toUpperCase()}

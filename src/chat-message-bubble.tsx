@@ -172,7 +172,7 @@ function ChatMessageBubbleComponent({
                         <Avatar
                             size={28}
                             src={avatarSrc}
-                            style={useTeamAvatar ? { backgroundColor: personColor(avatarName) } : undefined}
+                            {...(useTeamAvatar ? { style: { backgroundColor: personColor(avatarName) } } : {})}
                             className={useTeamAvatar ? 'text-xs!' : 'bg-(--cnl-chat-avatar-bg)! text-xs!'}
                         >
                             {useTeamAvatar ? initials(avatarName) : message.senderName.charAt(0).toUpperCase()}
