@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.6 - 2026-12-18
+
+- **General chat header in the TalkJS style.** Both sides now show a cluster of up to two
+  overlapping avatars with a count badge in its corner (everyone in the chat, the viewer included
+  when they joined), then one row of names cut off with "…" (the full list on hover and as the
+  accessible name). Customers see the agents who joined; staff see the customer first, then the
+  other agents, never themselves. Replaces the row of up to three avatars with a `+N` chip and the
+  second line of agent names. The customer's online dot, when presence is on, sits after their
+  name. New `ChatGroupHeading` component (internal).
+
 ## 0.7.5 - 2026-12-18
 
 - **Order chat display.** Staff messages in Order conversations now show the team avatar
