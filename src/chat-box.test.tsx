@@ -1063,8 +1063,9 @@ describe('Order and General chat display', () => {
         view = render(<ChatProvider transport={t} me={ME}><ChatBox /></ChatProvider>);
         await screen.findByText('Hi 4');
         header = document.querySelector('header')!;
-        expect(header.textContent).toContain('Alice, Bob, Cara +1');
-        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(4); // 3 avatars + "+1" chip
+        expect(header.textContent).toContain('Alice, Bob, Cara, Dan');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2); // a cluster of two, the rest in the badge
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('5');
         expect(screen.getByLabelText('Alice, Bob, Cara, Dan')).toBeTruthy();
         view.unmount();
         t.disconnect();
@@ -1137,10 +1138,10 @@ describe('Order and General chat display', () => {
             messages: [],
         });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
-        await screen.findByText('B, A');
+        expect((await screen.findByLabelText('B, A')).textContent).toBe('B, A');
         header = document.querySelector('header')!;
         expect(Array.from(header.querySelectorAll('.ant-avatar')).map(el => el.textContent)).toEqual(['B', 'A']);
-        expect(screen.getByLabelText('B, A')).toBeTruthy();
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('3');
         view.unmount();
         t.disconnect();
 
@@ -1151,15 +1152,15 @@ describe('Order and General chat display', () => {
             messages: [],
         });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
-        await screen.findByText('Alice, Bob, Cara +1');
+        expect((await screen.findByLabelText('Alice, Bob, Cara, Dan')).textContent).toBe('Alice, Bob, Cara, Dan');
         header = document.querySelector('header')!;
-        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(4); // 3 avatars + "+1" chip
-        expect(screen.getByLabelText('Alice, Bob, Cara, Dan')).toBeTruthy();
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2); // a cluster of two, the rest in the badge
+        expect(screen.getByTestId('chat-participant-count').textContent).toBe('5');
         view.unmount();
         t.disconnect();
     });
 
-    it.each(['dark', 'classic'] as const)('renders General staff header with customer first, joined agents, participant count badge, and caseStaff fallback (%s)', async (appearance) => {
+    it.each(['dark', 'classic'] as const)('renders General staff header as one names row, customer first, two-avatar cluster with participant count badge, and caseStaff fallback (%s)', async (appearance) => {
         const makeGeneralStaff = (options: { followerNames?: string[]; following?: boolean; doneThroughSequence?: string } = {}): ChatConversation => ({
             id: 'GENERAL-cust-1',
             kind: 'general',
@@ -1175,11 +1176,11 @@ describe('Order and General chat display', () => {
         // followerNames ["A"], following true -> "Jane" then "A", badge 3, no "Following:", no presence dot
         let t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: ['A'], following: true }), messages: [] });
         let view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
-        let titleEl = await screen.findByText('Jane');
+        let namesEl = await screen.findByLabelText('Jane, A');
         let header = document.querySelector('header')!;
-        expect(titleEl.nextElementSibling?.textContent).toBe('A');
+        expect(namesEl.textContent).toBe('Jane, A');
         expect(screen.getByTestId('chat-participant-count').textContent).toBe('3');
-        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(3);
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2);
         expect(header.textContent).not.toContain('Following:');
         expect(screen.queryByTestId('chat-presence-dot')).toBeNull();
         view.unmount();
@@ -1188,9 +1189,9 @@ describe('Order and General chat display', () => {
         // followerNames ["A"], following false -> "Jane" then "A", badge 2
         t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: ['A'], following: false }), messages: [] });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
-        titleEl = await screen.findByText('Jane');
+        namesEl = await screen.findByLabelText('Jane, A');
         header = document.querySelector('header')!;
-        expect(titleEl.nextElementSibling?.textContent).toBe('A');
+        expect(namesEl.textContent).toBe('Jane, A');
         expect(screen.getByTestId('chat-participant-count').textContent).toBe('2');
         expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2);
         expect(header.textContent).not.toContain('Following:');
@@ -1200,11 +1201,11 @@ describe('Order and General chat display', () => {
         // followerNames [], following true -> no agent names, badge 2
         t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: [], following: true }), messages: [] });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
-        titleEl = await screen.findByText('Jane');
+        namesEl = (await screen.findByText('Jane', { selector: 'header span' })).parentElement!;
         header = document.querySelector('header')!;
-        expect(titleEl.nextElementSibling).toBeNull();
+        expect(namesEl.textContent).toBe('Jane');
         expect(screen.getByTestId('chat-participant-count').textContent).toBe('2');
-        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2);
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(1);
         expect(header.textContent).not.toContain('Following:');
         view.unmount();
         t.disconnect();
@@ -1212,9 +1213,9 @@ describe('Order and General chat display', () => {
         // followerNames [], following false -> single customer avatar, no badge, no agent names
         t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: [], following: false }), messages: [] });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
-        titleEl = await screen.findByText('Jane');
+        namesEl = (await screen.findByText('Jane', { selector: 'header span' })).parentElement!;
         header = document.querySelector('header')!;
-        expect(titleEl.nextElementSibling).toBeNull();
+        expect(namesEl.textContent).toBe('Jane');
         expect(screen.queryByTestId('chat-participant-count')).toBeNull();
         expect(header.querySelectorAll('.ant-avatar')).toHaveLength(1);
         expect(header.textContent).not.toContain('Following:');
@@ -1224,10 +1225,10 @@ describe('Order and General chat display', () => {
         // 4 followers + following -> 3 avatars + badge 6, agent names joined with " · "
         t = setupTransport({ isStaff: true, presence: false, conversation: makeGeneralStaff({ followerNames: ['A', 'B', 'C', 'D'], following: true }), messages: [] });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
-        titleEl = await screen.findByText('Jane');
+        namesEl = await screen.findByLabelText('Jane, A, B, C, D');
         header = document.querySelector('header')!;
-        expect(titleEl.nextElementSibling?.textContent).toBe('A · B · C · D');
-        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(3);
+        expect(namesEl.textContent).toBe('Jane, A, B, C, D');
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2);
         expect(screen.getByTestId('chat-participant-count').textContent).toBe('6');
         expect(header.textContent).not.toContain('Following:');
         view.unmount();
@@ -1246,11 +1247,11 @@ describe('Order and General chat display', () => {
         });
         view = render(<ChatProvider transport={t} me={ME} appearance={appearance}><ChatBox /></ChatProvider>);
         await screen.findByText('Hi from Me');
-        titleEl = screen.getByText('Jane');
+        namesEl = screen.getByLabelText('Jane, Alice');
         header = document.querySelector('header')!;
-        expect(titleEl.nextElementSibling?.textContent).toBe('Alice');
+        expect(namesEl.textContent).toBe('Jane, Alice');
         expect(screen.getByTestId('chat-participant-count').textContent).toBe('3');
-        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(3);
+        expect(header.querySelectorAll('.ant-avatar')).toHaveLength(2);
         expect(header.textContent).not.toContain('Following:');
         view.unmount();
         t.disconnect();
