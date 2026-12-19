@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.7 - 2026-12-20
 
 - **General-tab search says "Customer email".** When the inbox lists General chats only
   (`kind="general"`, or the General choice of the All / Orders / General filter) and the backend
