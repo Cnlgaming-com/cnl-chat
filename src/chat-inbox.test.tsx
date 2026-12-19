@@ -338,5 +338,35 @@ describe('ChatInbox', () => {
             expect(screen.getByText('ORD-1')).toBeTruthy();
             await waitFor(() => expect(screen.queryByText('Show more')).toBeNull());
         }, 15_000);
+
+        it.each(['dark', 'classic'] as const)('labels the General tab search "Customer email", the Order tab "Order code or email" (%s)', async (appearance) => {
+            const page = withSearch(async () => ({ conversations: [chat(1)] }));
+            const view = renderInbox({ kind: 'general' }, appearance);
+
+            const general = await screen.findByLabelText('Customer email');
+
+            expect(general.getAttribute('placeholder')).toBe('Customer email');
+            expect(screen.queryByLabelText('Order code or email')).toBeNull();
+            fireEvent.change(general, { target: { value: 'cara@example' } });
+            await waitFor(() => expect(page).toHaveBeenLastCalledWith({ search: 'cara@example', kind: 'general' }));
+
+            view.unmount();
+            renderInbox({ kind: 'order' }, appearance);
+
+            expect((await screen.findByLabelText('Order code or email')).getAttribute('placeholder')).toBe('Order code or email');
+            expect(screen.queryByLabelText('Customer email')).toBeNull();
+        }, 15_000);
+
+        it('switches the label with the All / Orders / General filter', async () => {
+            withSearch(async () => ({ conversations: [chat(1)] }));
+            renderInbox({}, 'classic');
+
+            await screen.findByLabelText('Order code or email');
+            fireEvent.click(screen.getByText('General'));
+            await screen.findByLabelText('Customer email');
+            fireEvent.click(screen.getByText('Orders'));
+            await screen.findByLabelText('Order code or email');
+            expect(screen.queryByLabelText('Customer email')).toBeNull();
+        }, 15_000);
     });
 });

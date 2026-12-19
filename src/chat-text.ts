@@ -42,6 +42,8 @@ export const CHAT_COPY = {
     conversationSearchStaff: 'Order code or email',
     /** Placeholder when every conversation can be searched. */
     conversationSearchAll: 'Order code or email',
+    /** Placeholder when the server search lists General chats only: it matches the customer's email only. */
+    conversationSearchEmail: 'Customer email',
     conversationsAll: 'All',
     conversationsGeneral: 'General',
     conversationsOrders: 'Orders',
