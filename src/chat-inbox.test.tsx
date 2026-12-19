@@ -306,6 +306,19 @@ describe('ChatInbox', () => {
             expect(time?.textContent).toBe('');
         }, 15_000);
 
+        it('lists an Order nobody has written in yet when search finds it', async () => {
+            withSearch(async ({ search }) => ({ conversations: search ? [chat(2, { notStarted: true, isOutsideInbox: true })] : [chat(1)] }));
+
+            renderInbox({ kind: 'order' }, 'dark');
+            await screen.findByText('ORD-1');
+            expect(screen.queryByText('ORD-2')).toBeNull();
+
+            fireEvent.change(screen.getByLabelText('Order code or email'), { target: { value: 'ORD-2' } });
+
+            expect(await screen.findByText('ORD-2')).toBeTruthy();
+            expect(screen.queryByText('ORD-1')).toBeNull();
+        }, 15_000);
+
         it('loads the next page, and offers Retry when that fails', async () => {
             let fail = true;
 
