@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Order-tab search finds every matching Order.** On a backend that answers
+  `chatV2Capabilities.inboxOrderSearch`, the staff inbox's Order search (`kind="order"`) asks
+  `chatV2InboxOrderSearch` instead of `chatV2Conversations`, which stopped at the first 20 matching
+  Orders, so chats were missed. Chats with messages come first, newest first, then paid or refunded
+  Orders nobody has written in yet, listed by order code and customer name. Opening one shows an
+  empty chat and creates nothing; the first message or photo starts it, as before. Each Order is
+  listed once per page. Older backends, the All and General tabs, and the list without a search are
+  unchanged.
+
 ## 0.7.6 - 2026-12-18
 
 - **General chat header in the TalkJS style.** Both sides now show a cluster of up to two

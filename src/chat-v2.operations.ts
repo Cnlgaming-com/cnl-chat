@@ -153,6 +153,34 @@ export interface ChatV2Capabilities {
     customerUnread?: boolean;
     /** Backend supports `followerNames` on conversations. */
     followerNames?: boolean;
+    /** Staff: backend has `chatV2InboxOrderSearch`. Missing on older backends. */
+    inboxOrderSearch?: boolean;
+}
+
+/** Staff: Order search over every Order, with or without a chat. */
+export interface ChatV2InboxOrderSearchInput {
+    audience: ChatV2Audience;
+    /** Trimmed; 1-2 characters answer an empty page. */
+    search: string;
+    /** Opaque, from the previous page. Not interchangeable with a `chatV2Conversations` cursor. */
+    cursor?: string;
+    /** 1-50. */
+    limit?: number;
+    filter?: ChatV2InboxFilter;
+}
+
+/** One Order: its chat (`null` before anyone writes, or empty with `latestMessageSequence: ""`). */
+export interface ChatV2InboxOrderSearchRow {
+    orderId: string;
+    orderCode?: string | null;
+    customerId?: string | null;
+    customerName?: string | null;
+    conversation?: ChatV2Conversation | null;
+}
+
+export interface ChatV2InboxOrderSearchPage {
+    items: ChatV2InboxOrderSearchRow[];
+    nextCursor?: string | null;
 }
 
 /** Release 1D: the customer's unread messages over all their chats. */
@@ -321,6 +349,33 @@ query GetChatV2CapabilitiesFollowers($input: Input_ChatV2Capabilities!) {
   }
 }`);
 
+/** The same with `inboxOrderSearch`. An older backend rejects it, so ask with `GET_CAPABILITIES_FOLLOWERS` next. */
+export const GET_CAPABILITIES_ORDER_SEARCH = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesOrderSearch', `
+query GetChatV2CapabilitiesOrderSearch($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch }
+  }
+}`);
+
+/**
+ * Staff: Orders matching `search`, chats with messages first, then paid Orders nobody has written in.
+ * Follower fields are added by `withFollowerConversationFields` like the other conversation queries.
+ */
+export const INBOX_ORDER_SEARCH = operation<
+    { chatV2InboxOrderSearch: ChatV2Response<ChatV2InboxOrderSearchPage> },
+    { input: ChatV2InboxOrderSearchInput }
+>('InboxOrderSearch', `
+query InboxOrderSearch($input: Input_ChatV2InboxOrderSearch!) {
+  chatV2InboxOrderSearch(input: $input) {
+    success message
+    result { items { orderId orderCode customerId customerName conversation { ${CONVERSATION_FIELDS_1D} } } nextCursor }
+  }
+}`);
+
 /** Set-style: `active` turns my emoji on or off, so repeating it is safe. */
 export const SET_REACTION = operation<
     { setChatV2Reaction: ChatV2Response<{ messageId: string; reactions: ChatV2Reaction[]; consistencyToken?: string | null }> },
@@ -437,6 +492,8 @@ export const CHAT_V2_OPERATIONS = [
     GET_CUSTOMER_UNREAD,
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
+    GET_CAPABILITIES_ORDER_SEARCH,
+    INBOX_ORDER_SEARCH,
     CUSTOMER_INBOX_UPDATES,
     GET_MESSAGES,
     GET_MESSAGES_1C,

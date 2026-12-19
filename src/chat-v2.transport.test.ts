@@ -69,7 +69,8 @@ class FakeBackend {
 
     constructor() {
         this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
-        // Before followerNames and release 1D, unless a test turns them on.
+        // Before inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
+        this.on('GetChatV2CapabilitiesOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "inboxOrderSearch" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesFull', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "staffStart" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
@@ -311,7 +312,7 @@ describe('ChatV2Transport', () => {
             await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
 
             const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-            expect(capOps).toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+            expect(capOps).toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
             const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
             expect(conversationCalls.length).toBeGreaterThan(0);
@@ -1387,7 +1388,7 @@ describe('ChatV2Transport for a customer with release 1D', () => {
         await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -1896,6 +1897,176 @@ describe('ChatV2Transport for staff', () => {
             expect((await transport.listConversations()).find(item => item.id === 'ORDER-o-old')?.isOutsideInbox).toBeUndefined();
         });
 
+        describe('with Order search (inboxOrderSearch)', () => {
+            type Row = { orderId: string; orderCode?: string | null; customerId?: string | null; customerName?: string | null; conversation: ReturnType<typeof conversation> | null };
+            let pages: Record<string, { items: Row[]; nextCursor: string | null }>;
+
+            function row(orderId: string, extra: Partial<Row> = {}): Row {
+                return { orderId, orderCode: `ORD-${orderId}`, customerId: `cust-${orderId}`, customerName: `Name ${orderId}`, conversation: null, ...extra };
+            }
+
+            beforeEach(() => {
+                pages = { first: { items: [], nextCursor: null } };
+                backend.on('GetChatV2CapabilitiesOrderSearch', () => ok('chatV2Capabilities', { ...FULL, followerNames: false, inboxOrderSearch: true }));
+                backend.on('InboxOrderSearch', ({ variables }) => ok('chatV2InboxOrderSearch', pages[String(variables.input?.['cursor'] ?? 'first')] ?? { items: [], nextCursor: null }));
+            });
+
+            it('searches the Order tab with InboxOrderSearch instead of chatV2Conversations', async () => {
+                await transport.connect(ME);
+                const before = backend.count('GetChatV2ConversationsWithReceipts');
+
+                await transport.listConversationPage({ search: ' 2026 ', kind: 'order' });
+
+                expect(backend.count('InboxOrderSearch')).toBe(1);
+                expect(backend.last('InboxOrderSearch').variables.input).toEqual({ audience: 'STAFF', search: '2026', filter: 'ALL', limit: 50 });
+                expect(backend.count('GetChatV2ConversationsWithReceipts')).toBe(before);
+            });
+
+            it('lists a row with a conversation under its Order, named by the conversation', async () => {
+                pages['first'] = { items: [row('o-1', { customerName: 'Order Name', conversation: conversation({ id: 'conv-1', channel: 'ORDER', orderId: 'o-1', orderCode: 'ORD-o-1', customerName: 'Chat Name' }) })], nextCursor: null };
+                await transport.connect(ME);
+
+                const page = await transport.listConversationPage({ search: 'ORD-o', kind: 'order' });
+
+                expect(page.conversations).toHaveLength(1);
+                expect(page.conversations[0]).toMatchObject({ id: 'ORDER-o-1', remoteId: 'conv-1', orderId: 'o-1', orderCode: 'ORD-o-1', isOutsideInbox: true });
+                expect(page.conversations[0]?.notStarted).toBeUndefined();
+                expect(page.conversations[0]?.participants[1]?.name).toBe('Chat Name');
+            });
+
+            it('lists an Order nobody has written in yet without creating its chat', async () => {
+                pages['first'] = { items: [row('o-2', { orderCode: 'ORD-2026-2', customerName: ' Bao ' })], nextCursor: null };
+                await transport.connect(ME);
+
+                const page = await transport.listConversationPage({ search: 'ORD-2026', kind: 'order' });
+                const [found] = page.conversations;
+
+                expect(found).toMatchObject({ id: 'ORDER-o-2', kind: 'order', title: 'ORD-2026-2', orderCode: 'ORD-2026-2', orderId: 'o-2', notStarted: true, isOutsideInbox: true });
+                expect(found?.remoteId).toBeUndefined();
+                expect(found?.participants[1]?.name).toBe('Bao');
+                expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: 'ORDER-o-2', notStarted: true }) });
+                expect(backend.count('OpenChatV2Conversation')).toBe(0);
+                expect(ws.active.some(entry => JSON.stringify(entry.payload.variables).includes('o-2'))).toBe(false);
+            });
+
+            it('marks an empty conversation as not started but keeps its id', async () => {
+                pages['first'] = { items: [row('o-3', { conversation: conversation({ id: 'conv-3', channel: 'ORDER', orderId: 'o-3', latestMessageSequence: '', lastMessageAt: null, unreadCount: 0 }) })], nextCursor: null };
+                await transport.connect(ME);
+
+                const [found] = (await transport.listConversationPage({ search: 'ORD-o-3', kind: 'order' })).conversations;
+
+                expect(found).toMatchObject({ id: 'ORDER-o-3', remoteId: 'conv-3', notStarted: true, orderCode: 'ORD-o-3', title: 'ORD-o-3' });
+                expect(found?.participants[1]?.name).toBe('Name o-3');
+            });
+
+            it('lists each Order once per page, even when it comes back on a later page', async () => {
+                const started = conversation({ id: 'conv-4', channel: 'ORDER', orderId: 'o-4' });
+
+                pages['first'] = { items: [row('o-4', { conversation: started }), row('o-5'), row('o-4', { conversation: started })], nextCursor: 'c2' };
+                pages['c2'] = { items: [row('o-6'), row('o-4', { conversation: started }), row('o-6')], nextCursor: null };
+                await transport.connect(ME);
+
+                const first = await transport.listConversationPage({ search: 'ORD-o', kind: 'order' });
+                const second = await transport.listConversationPage({ search: 'ORD-o', kind: 'order', cursor: first.nextCursor! });
+
+                expect(first.conversations.map(item => item.id)).toEqual(['ORDER-o-4', 'ORDER-o-5']);
+                expect(second.conversations.map(item => item.id)).toEqual(['ORDER-o-6', 'ORDER-o-4']);
+            });
+
+            it('returns the next cursor and sends it back unchanged', async () => {
+                pages['first'] = { items: [row('o-7')], nextCursor: 'opaque:cursor/==' };
+                await transport.connect(ME);
+
+                const first = await transport.listConversationPage({ search: 'ORD-o', kind: 'order' });
+
+                expect(first.nextCursor).toBe('order-search:opaque:cursor/==');
+                await transport.listConversationPage({ search: 'ORD-o', kind: 'order', cursor: first.nextCursor! });
+                expect(backend.last('InboxOrderSearch').variables.input).toEqual({ audience: 'STAFF', search: 'ORD-o', filter: 'ALL', limit: 50, cursor: 'opaque:cursor/==' });
+            });
+
+            it('sends each cursor to the query that made it', async () => {
+                pages['first'] = { items: [row('o-8')], nextCursor: 'from-order-search' };
+                await transport.connect(ME);
+
+                // A cursor from the old search (made before the capability turned on) stays with the old search.
+                await transport.listConversationPage({ search: 'ORD-o', kind: 'order', cursor: 'from-old-search' });
+                expect(backend.count('InboxOrderSearch')).toBe(0);
+                expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toMatchObject({ search: 'ORD-o', cursor: 'from-old-search' });
+
+                const first = await transport.listConversationPage({ search: 'ORD-o', kind: 'order' });
+
+                // And an Order-search cursor never reaches chatV2Conversations.
+                await expect(transport.listConversationPage({ search: 'ORD-o', kind: 'general', cursor: first.nextCursor! })).rejects.toMatchObject({ reason: 'invalidInput' });
+                expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toMatchObject({ cursor: 'from-old-search' });
+            });
+
+            it('goes back to the old Order search when the backend loses the query (rollback)', async () => {
+                await transport.connect(ME);
+                await transport.listConversationPage({ search: 'ORD-o', kind: 'order' });
+                expect(backend.count('InboxOrderSearch')).toBe(1);
+
+                backend.on('GetChatV2CapabilitiesOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "inboxOrderSearch" on type "T_ChatV2Capabilities".'));
+                backend.on('InboxOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "chatV2InboxOrderSearch" on type "Query".'));
+                await transport.listConversationPage({ search: 'ORD-o', kind: 'order' }).catch(() => undefined);
+                await transport.listConversationPage({ search: 'ORD-o', kind: 'order' });
+
+                expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toMatchObject({ search: 'ORD-o', channel: 'ORDER' });
+            });
+
+            it.each([undefined, 'general'] as const)('keeps the old search for kind %s', async (kind) => {
+                await transport.connect(ME);
+
+                await transport.listConversationPage({ search: 'ORD-1', ...(kind ? { kind } : {}) });
+
+                expect(backend.count('InboxOrderSearch')).toBe(0);
+                expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toMatchObject({ search: 'ORD-1' });
+            });
+
+            it('keeps the old Order search, and every other capability, on a backend without it', async () => {
+                backend.on('GetChatV2CapabilitiesOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "inboxOrderSearch" on type "T_ChatV2Capabilities".'));
+                backend.on('GetChatV2CapabilitiesFollowers', () => ok('chatV2Capabilities', { ...FULL, followerNames: true }));
+                await transport.connect(ME);
+
+                await transport.listConversationPage({ search: 'ORD-1', kind: 'order' });
+
+                expect(backend.count('InboxOrderSearch')).toBe(0);
+                expect(backend.last('GetChatV2ConversationsWithReceipts').variables.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50, channel: 'ORDER', search: 'ORD-1' });
+                expect(backend.last('GetChatV2ConversationsWithReceipts').query).toContain('doneThroughSequence followerNames following');
+                expect(transport.capabilities).toMatchObject({ reply: true, reactions: true, conversationSearch: true });
+                // staffStart: a not-started Order opens without the staff read and starts on the first send.
+                await transport.openConversation({ orderId: 'o-new' });
+                expect(backend.count('GetChatV2StaffConversation')).toBe(0);
+                await transport.sendMessage({ clientId: 'local-1', conversationId: 'ORDER-o-new', kind: 'text', text: 'hi' });
+                expect(backend.count('OpenChatV2Conversation')).toBe(1);
+            });
+
+            it('asks for nothing below 3 characters', async () => {
+                await transport.connect(ME);
+                const before = backend.calls.length;
+
+                await expect(transport.listConversationPage({ search: ' 20 ', kind: 'order' })).rejects.toMatchObject({ reason: 'invalidInput' });
+                expect(backend.calls.length).toBe(before);
+            });
+
+            it('opens a found Order without creating it, and creates it on the first send', async () => {
+                pages['first'] = { items: [row('o-new', { orderCode: 'ORD-9', customerName: 'Cara' })], nextCursor: null };
+                await transport.connect(ME);
+                const [found] = (await transport.listConversationPage({ search: 'ORD-9', kind: 'order' })).conversations;
+
+                transport.watch(found!.id);
+                expect(await transport.listMessages(found!.id)).toEqual({ messages: [], hasMore: false });
+                expect(backend.count('OpenChatV2Conversation')).toBe(0);
+
+                await transport.sendMessage({ clientId: 'local-1', conversationId: found!.id, kind: 'text', text: 'Hello' });
+
+                expect(backend.count('OpenChatV2Conversation')).toBe(1);
+                expect(backend.last('OpenChatV2Conversation').variables.input).toEqual({ audience: 'STAFF', channel: 'ORDER', orderId: 'o-new' });
+                expect(backend.last('SendChatV2Message').variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-started', text: 'Hello' });
+                expect(backend.calls.findIndex(call => call.operationName === 'OpenChatV2Conversation'))
+                    .toBeLessThan(backend.calls.findIndex(call => call.operationName === 'SendChatV2Message'));
+            });
+        });
+
         it('reloads only the conversation on a PEER_READ hint, and reports how far the customer read', async () => {
             await transport.connect(ME);
             await flush();
@@ -1967,7 +2138,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.listConversations();
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
         let conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -2020,7 +2191,7 @@ describe('ChatV2Transport for staff', () => {
         const inboxCalls = backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts');
         expect(inboxCalls.map(call => call.query?.includes('followerNames'))).toEqual([true, false]);
         expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName))
-            .toEqual(['GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+            .toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         // Later queries leave the new fields out from the start.
         backend.calls.length = 0;

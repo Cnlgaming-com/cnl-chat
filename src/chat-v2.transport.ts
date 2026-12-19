@@ -58,7 +58,9 @@ import {
     GET_MESSAGES,
     GET_MESSAGES_1C,
     GET_MESSAGES_BY_IDS,
+    GET_CAPABILITIES_ORDER_SEARCH,
     GET_STAFF_CONVERSATION,
+    INBOX_ORDER_SEARCH,
     INBOX_UPDATES,
     MARK_DONE,
     MARK_READ,
@@ -101,6 +103,8 @@ const INBOX_KEY = '__inbox__';
 const CUSTOMER_INBOX_KEY = '__customer_inbox__';
 /** The backend searches from this many characters. */
 const SEARCH_MIN = 3;
+/** Marks a page cursor from `chatV2InboxOrderSearch`, so "load more" asks the query that made it. */
+const ORDER_SEARCH_CURSOR = 'order-search:';
 const SEARCH_MAX = 100;
 /** Staff inbox rows: newest messages read per changed conversation, for the preview and the customer's name. */
 const PREVIEW_PAGE = 5;
@@ -481,6 +485,8 @@ export class ChatV2Transport implements ChatTransport {
     private hasFollowerNames = false;
     private staffStart = false;
     private customerUnread = false;
+    /** Staff: the Order tab searches with `chatV2InboxOrderSearch`, which finds Orders without a chat too. */
+    private orderSearch = false;
     /** The latest copy of each message handed to the UI, by id: reactions start from it. */
     private readonly messages = new Map<string, ChatMessage>();
     /** Bumped on every connect and disconnect, so late results from an old session are dropped. */
@@ -1009,6 +1015,14 @@ export class ChatV2Transport implements ChatTransport {
             throw new ChatTransportError('invalidInput', 'This search is not available.');
         }
 
+        // A cursor belongs to the query that made it, even if the capability changed since.
+        if (term && kind === 'order' && (cursor ? cursor.startsWith(ORDER_SEARCH_CURSOR) : this.orderSearch)) {
+            return this.searchOrders(term, cursor?.slice(ORDER_SEARCH_CURSOR.length) || undefined);
+        }
+        if (cursor?.startsWith(ORDER_SEARCH_CURSOR)) {
+            throw new ChatTransportError('invalidInput', 'The page cursor is invalid.');
+        }
+
         const generation = this.generation;
         const page = await this.fetchConversations({
             filter: 'ALL',
@@ -1029,6 +1043,65 @@ export class ChatV2Transport implements ChatTransport {
         return {
             conversations: scopes.map(scope => this.toConversation(scope)),
             ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        };
+    }
+
+    /**
+     * Staff Order tab: every Order matching `term`, chats first, then paid Orders nobody has written in.
+     * An Order without a chat is listed under `ORDER-<orderId>` and only made on the first send.
+     */
+    private async searchOrders(term: string, cursor: string | undefined): Promise<ChatConversationPage> {
+        const generation = this.generation;
+        const data = await this.request(INBOX_ORDER_SEARCH, {
+            input: { audience: this.audience, search: term, filter: 'ALL', limit: INBOX_PAGE, ...(cursor ? { cursor } : {}) },
+        });
+        const page = this.unwrap(data.chatV2InboxOrderSearch);
+
+        if (generation !== this.generation) {
+            return { conversations: [] };
+        }
+
+        // An Order that got its first message while staff scroll can come back on a later page.
+        const found = new Map<string, Scope>();
+
+        page.items.forEach((row) => {
+            const customerName = row.customerName?.trim();
+            const { conversation } = row;
+            let scope: Scope;
+
+            if (conversation) {
+                scope = this.scopeForRemote(conversation);
+                if (row.orderCode) {
+                    scope.orderCode = row.orderCode;
+                }
+                if (!scope.peerName && customerName) {
+                    scope.peerName = customerName;
+                }
+                this.applyRemote(scope, conversation);
+            }
+            else {
+                const key = `ORDER-${row.orderId}`;
+
+                scope = this.scopes.get(key) ?? { key, kind: 'order', orderId: row.orderId };
+                this.scopes.set(key, scope);
+                if (row.orderCode) {
+                    scope.orderCode = row.orderCode;
+                }
+                if (customerName) {
+                    scope.peerName = customerName;
+                }
+                this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+            }
+            if (!found.has(scope.key)) {
+                found.set(scope.key, scope);
+            }
+        });
+
+        void this.loadPreviews(generation);
+
+        return {
+            conversations: [...found.values()].map(scope => this.toConversation(scope)),
+            ...(page.nextCursor ? { nextCursor: `${ORDER_SEARCH_CURSOR}${page.nextCursor}` } : {}),
         };
     }
 
@@ -1137,6 +1210,7 @@ export class ChatV2Transport implements ChatTransport {
         this.hasFollowerNames = false;
         this.staffStart = false;
         this.customerUnread = false;
+        this.orderSearch = false;
         this.messages.clear();
         this.capabilities = { ...CHAT_V2_CAPABILITIES };
     }
@@ -1561,7 +1635,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
     /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
     private recheckCapabilities(): Promise<void> {
@@ -1579,10 +1653,17 @@ export class ChatV2Transport implements ChatTransport {
         this.hasFollowerNames = false;
         this.staffStart = false;
         this.customerUnread = false;
+        this.orderSearch = false;
         try {
             try {
                 try {
-                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } })).chatV2Capabilities);
+                    try {
+                        result = this.unwrapNullable((await this.request(GET_CAPABILITIES_ORDER_SEARCH, { input: { audience: this.audience } })).chatV2Capabilities);
+                        this.orderSearch = this.isStaff && !!result?.inboxOrderSearch;
+                    }
+                    catch {
+                        result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } })).chatV2Capabilities);
+                    }
                     this.hasFollowerNames = !!result?.followerNames;
                 }
                 catch {
