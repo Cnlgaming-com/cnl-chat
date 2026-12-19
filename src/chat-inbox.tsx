@@ -155,6 +155,8 @@ export function ChatInbox({
     const activeKind = kind ?? filter;
     // Release 1D: search and page every conversation. Otherwise staff search by Order code or email.
     const pages = useConversationPages(query, activeKind);
+    // The server searches General chats by the customer's email only; Order and All also match Order codes.
+    const serverSearchLabel = activeKind === 'general' ? 'conversationSearchEmail' : 'conversationSearchAll';
     const baseList = searchResults ?? conversations;
     const visible = useMemo(() => (pages.foundIds
         ? pages.foundIds.flatMap(id => conversations.find(conversation => conversation.id === id) ?? [])
@@ -310,8 +312,8 @@ export function ChatInbox({
                             <Input
                                 size="small"
                                 allowClear
-                                aria-label={text(pages.canSearch ? 'conversationSearchAll' : 'conversationSearchStaff')}
-                                placeholder={text(pages.canSearch ? 'conversationSearchAll' : 'conversationSearchStaff')}
+                                aria-label={text(pages.canSearch ? serverSearchLabel : 'conversationSearchStaff')}
+                                placeholder={text(pages.canSearch ? serverSearchLabel : 'conversationSearchStaff')}
                                 value={query}
                                 onChange={event => setQuery(event.target.value)}
                                 onPressEnter={() => {
@@ -342,8 +344,8 @@ export function ChatInbox({
                         <Input
                             size="small"
                             allowClear
-                            aria-label={text(pages.canSearch ? 'conversationSearchAll' : openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
-                            placeholder={text(pages.canSearch ? 'conversationSearchAll' : openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
+                            aria-label={text(pages.canSearch ? serverSearchLabel : openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
+                            placeholder={text(pages.canSearch ? serverSearchLabel : openGeneral ? 'conversationSearch' : 'conversationSearchStaff')}
                             value={query}
                             onChange={event => setQuery(event.target.value)}
                             onPressEnter={() => {

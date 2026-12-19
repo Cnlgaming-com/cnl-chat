@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **General-tab search says "Customer email".** When the inbox lists General chats only
+  (`kind="general"`, or the General choice of the All / Orders / General filter) and the backend
+  searches every conversation, the search box's placeholder and accessible name are "Customer email"
+  (new text key `conversationSearchEmail`): the backend's General search matches the customer's email
+  only, never an Order code. The Order and All views keep "Order code or email".
 - **Order-tab search finds every matching Order.** On a backend that answers
   `chatV2Capabilities.inboxOrderSearch`, the staff inbox's Order search (`kind="order"`) asks
   `chatV2InboxOrderSearch` instead of `chatV2Conversations`, which stopped at the first 20 matching
