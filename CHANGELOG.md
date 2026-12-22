@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.8 - 2026-12-22
 
 - **Staff conversations carry the customer's id.** On a backend that answers
   `chatV2Capabilities.customerId`, staff conversation queries ask for `customerId` and
