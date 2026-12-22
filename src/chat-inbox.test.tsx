@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MockChatTransport } from './chat-mock.transport.ts';
@@ -62,6 +62,22 @@ describe('ChatInbox', () => {
 
         await waitFor(() => expect(shown).toHaveBeenCalledWith(expect.objectContaining({ id: 'ORDER-48213' })));
         expect(shown).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports the open chat again when a new message moves its latest activity', async () => {
+        const shown = vi.fn<(conversation: ChatConversation | null) => void>();
+
+        renderInbox({ kind: 'order', selectFirst: true, onConversationSelected: shown });
+        await waitFor(() => expect(shown).toHaveBeenCalledTimes(1));
+        const first = shown.mock.calls[0]![0]!;
+
+        await act(async () => {
+            await transport.sendMessage({ clientId: 'c-activity', conversationId: first.id, kind: 'text', text: 'New order question' });
+        });
+
+        await waitFor(() => expect(shown).toHaveBeenCalledTimes(2));
+        expect(shown.mock.calls[1]![0]).toMatchObject({ id: first.id });
+        expect(shown.mock.calls[1]![0]!.updatedAt).not.toBe(first.updatedAt);
     });
 
     it('opens the conversation it is pointed at', async () => {

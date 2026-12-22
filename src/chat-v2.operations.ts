@@ -90,6 +90,8 @@ export interface ChatV2Conversation {
     customerName?: string | null;
     /** Release 1D, staff only. */
     orderCode?: string | null;
+    /** Staff only: the customer's user id. Asked for only when `capabilities.customerId` is true. */
+    customerId?: string | null;
 }
 
 export interface ChatV2Attachment {
@@ -155,6 +157,8 @@ export interface ChatV2Capabilities {
     followerNames?: boolean;
     /** Staff: backend has `chatV2InboxOrderSearch`. Missing on older backends. */
     inboxOrderSearch?: boolean;
+    /** Staff conversations carry `customerId`. Missing on older backends. */
+    customerId?: boolean;
 }
 
 /** Staff: Order search over every Order, with or without a chat. */
@@ -216,6 +220,13 @@ const FOLLOWER_CONVERSATION_FIELDS = 'followerNames following';
 export function withFollowerConversationFields<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
     return op.query.includes('doneThroughSequence')
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', `doneThroughSequence ${FOLLOWER_CONVERSATION_FIELDS}`) }
+        : op;
+}
+
+/** Added to conversation queries only when the backend advertises `capabilities.customerId`. */
+export function withCustomerIdConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence customerId') }
         : op;
 }
 
@@ -361,6 +372,18 @@ query GetChatV2CapabilitiesOrderSearch($input: Input_ChatV2Capabilities!) {
   }
 }`);
 
+/** The same with `customerId`. An older backend rejects it, so ask with `GET_CAPABILITIES_ORDER_SEARCH` next. */
+export const GET_CAPABILITIES_CUSTOMER_ID = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesCustomerId', `
+query GetChatV2CapabilitiesCustomerId($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId }
+  }
+}`);
+
 /**
  * Staff: Orders matching `search`, chats with messages first, then paid Orders nobody has written in.
  * Follower fields are added by `withFollowerConversationFields` like the other conversation queries.
@@ -493,6 +516,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_CUSTOMER_ID,
     INBOX_ORDER_SEARCH,
     CUSTOMER_INBOX_UPDATES,
     GET_MESSAGES,

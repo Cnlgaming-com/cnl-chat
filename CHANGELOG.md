@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.8 - 2026-12-22
+
+- **Staff conversations carry the customer's id.** On a backend that answers
+  `chatV2Capabilities.customerId`, staff conversation queries ask for `customerId` and
+  `ChatConversation.customerId` holds the customer's user id, so a host app can show the customer's
+  profile and orders next to the chat. Customers never get it; older backends are unchanged (the
+  capability probe falls back to `inboxOrderSearch`, then the earlier flags).
+- **`onConversationSelected` also reports activity.** `ChatInbox` calls it again for the open
+  conversation when its latest activity (`updatedAt`, a new message) or its `customerId` changes, not
+  only when another conversation opens, so a host side panel can refresh. Callers that only track the
+  open id see the same id again.
+
 ## 0.7.7 - 2026-12-20
 
 - **General-tab search says "Customer email".** When the inbox lists General chats only
