@@ -190,6 +190,8 @@ export interface ChatConversation {
     followerNames?: string[];
     /** Whether the viewer is following this conversation. */
     following?: boolean;
+    /** Staff: the customer's user id. Undefined when the backend does not supply it. */
+    customerId?: string;
     /** Staff: Mark done is available now. */
     markDoneAvailable?: boolean;
 }

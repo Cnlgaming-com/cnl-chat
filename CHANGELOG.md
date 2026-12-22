@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Staff conversations carry the customer's id.** On a backend that answers
+  `chatV2Capabilities.customerId`, staff conversation queries ask for `customerId` and
+  `ChatConversation.customerId` holds the customer's user id, so a host app can show the customer's
+  profile and orders next to the chat. Customers never get it; older backends are unchanged (the
+  capability probe falls back to `inboxOrderSearch`, then the earlier flags).
+
 ## 0.7.7 - 2026-12-20
 
 - **General-tab search says "Customer email".** When the inbox lists General chats only

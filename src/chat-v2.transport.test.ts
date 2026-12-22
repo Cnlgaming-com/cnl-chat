@@ -69,7 +69,8 @@ class FakeBackend {
 
     constructor() {
         this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
-        // Before inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
+        // Before customerId, inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
+        this.on('GetChatV2CapabilitiesCustomerId', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "customerId" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "inboxOrderSearch" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesFull', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "staffStart" on type "T_ChatV2Capabilities".'));
@@ -312,7 +313,7 @@ describe('ChatV2Transport', () => {
             await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
 
             const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-            expect(capOps).toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+            expect(capOps).toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
             const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
             expect(conversationCalls.length).toBeGreaterThan(0);
@@ -1388,7 +1389,7 @@ describe('ChatV2Transport for a customer with release 1D', () => {
         await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -2138,7 +2139,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.listConversations();
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
         let conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -2168,6 +2169,27 @@ describe('ChatV2Transport for staff', () => {
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following'))).toBe(true);
     });
 
+    it('asks for customerId on staff conversation queries only when capabilities.customerId is true and exposes it', async () => {
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: inbox.map(item => ({ ...item, customerId: `user-${item.id}` })), nextCursor: null }));
+        await transport.connect(ME);
+        await transport.listConversations();
+        expect(backend.calls.filter(call => call.query?.includes('doneThroughSequence')).some(call => call.query?.includes('customerId'))).toBe(false);
+
+        backend.calls.length = 0;
+        backend.on('GetChatV2CapabilitiesCustomerId', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true, inboxOrderSearch: true, customerId: true,
+        }));
+        createStaffTransport();
+        await transport.connect(ME);
+        const conversations = await transport.listConversations();
+
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesCustomerId']);
+        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId'))).toBe(true);
+        expect(conversations.find(item => item.remoteId === inbox[0]!.id)?.customerId).toBe(`user-${inbox[0]!.id}`);
+    });
+
     it('learns a rolled-back backend from a rejected query and sends it once more without the new fields', async () => {
         backend.on('GetChatV2CapabilitiesFollowers', () => ok('chatV2Capabilities', {
             reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true,
@@ -2191,7 +2213,7 @@ describe('ChatV2Transport for staff', () => {
         const inboxCalls = backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts');
         expect(inboxCalls.map(call => call.query?.includes('followerNames'))).toEqual([true, false]);
         expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName))
-            .toEqual(['GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+            .toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         // Later queries leave the new fields out from the start.
         backend.calls.length = 0;

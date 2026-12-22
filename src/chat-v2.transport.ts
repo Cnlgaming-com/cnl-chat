@@ -48,6 +48,7 @@ import {
     CUSTOMER_INBOX_UPDATES,
     GET_CAPABILITIES,
     GET_CAPABILITIES_1D,
+    GET_CAPABILITIES_CUSTOMER_ID,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CONVERSATION,
     GET_CONVERSATION_1D,
@@ -67,6 +68,7 @@ import {
     OPEN_CONVERSATION,
     SEND_MESSAGE,
     SET_REACTION,
+    withCustomerIdConversationField,
     withFollowerConversationFields,
 } from './chat-v2.operations.ts';
 
@@ -483,6 +485,8 @@ export class ChatV2Transport implements ChatTransport {
     private capabilityRecheck: Promise<void> | undefined;
     /** The backend advertises `followerNames`, so conversation queries ask for follower fields. */
     private hasFollowerNames = false;
+    /** Staff: the backend advertises `customerId`, so conversation queries ask for it. */
+    private hasCustomerId = false;
     private staffStart = false;
     private customerUnread = false;
     /** Staff: the Order tab searches with `chatV2InboxOrderSearch`, which finds Orders without a chat too. */
@@ -1208,6 +1212,7 @@ export class ChatV2Transport implements ChatTransport {
         this.has1C = false;
         this.has1D = false;
         this.hasFollowerNames = false;
+        this.hasCustomerId = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1354,6 +1359,12 @@ export class ChatV2Transport implements ChatTransport {
         return this.peerNameOf(scope) ?? this.peer.name;
     }
 
+    private withConversationFields<TResult, TVariables>(operation: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+        const withCustomerId = this.hasCustomerId ? withCustomerIdConversationField(operation) : operation;
+
+        return this.hasFollowerNames ? withFollowerConversationFields(withCustomerId) : withCustomerId;
+    }
+
     private toConversation(scope: Scope): ChatConversation {
         const { remote } = scope;
 
@@ -1378,6 +1389,7 @@ export class ChatV2Transport implements ChatTransport {
             ...(remote?.doneThroughSequence ? { doneThroughSequence: remote.doneThroughSequence } : {}),
             ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
             ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
+            ...(this.isStaff && remote?.customerId ? { customerId: remote.customerId } : {}),
         };
     }
 
@@ -1635,7 +1647,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
     /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
     private recheckCapabilities(): Promise<void> {
@@ -1651,6 +1663,7 @@ export class ChatV2Transport implements ChatTransport {
 
         this.has1D = false;
         this.hasFollowerNames = false;
+        this.hasCustomerId = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1658,7 +1671,13 @@ export class ChatV2Transport implements ChatTransport {
             try {
                 try {
                     try {
-                        result = this.unwrapNullable((await this.request(GET_CAPABILITIES_ORDER_SEARCH, { input: { audience: this.audience } })).chatV2Capabilities);
+                        try {
+                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } })).chatV2Capabilities);
+                            this.hasCustomerId = this.isStaff && !!result?.customerId;
+                        }
+                        catch {
+                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_ORDER_SEARCH, { input: { audience: this.audience } })).chatV2Capabilities);
+                        }
                         this.orderSearch = this.isStaff && !!result?.inboxOrderSearch;
                     }
                     catch {
@@ -2016,7 +2035,7 @@ export class ChatV2Transport implements ChatTransport {
 
         for (let attempt = 0; ; attempt++) {
             try {
-                return await this.requestOnce(this.hasFollowerNames ? withFollowerConversationFields(operation) : operation, variables, isWrite);
+                return await this.requestOnce(this.withConversationFields(operation), variables, isWrite);
             }
             catch (error) {
                 // The backend no longer knows a field we asked for (rolled back while open): learn what it
