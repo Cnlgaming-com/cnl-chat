@@ -126,7 +126,10 @@ export interface ChatInboxProps {
     focusConversationId?: string;
     /** Open the newest conversation when nothing is open yet. */
     selectFirst?: boolean;
-    /** Every change of the open conversation, including automatic ones. `null` when none is open. */
+    /**
+     * Every change of the open conversation, including automatic ones, and again when its latest
+     * activity (`updatedAt`) or `customerId` changes. `null` when none is open.
+     */
     onConversationSelected?: (conversation: ChatConversation | null) => void;
     /** Only when the user picks a conversation from the list. */
     onSelectConversation?: (conversation: ChatConversation) => void;
@@ -168,7 +171,7 @@ export function ChatInbox({
         ?? (picked?.id === selectedId ? picked : undefined);
     const meId = me?.id;
     const firstVisibleId = visible[0]?.id;
-    const shownRef = useRef<{ id: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ id: null, callback: onConversationSelected });
+    const shownRef = useRef<{ key: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ key: null, callback: onConversationSelected });
 
     const runServerSearch = useCallback((raw: string) => {
         const trimmed = raw.trim();
@@ -221,14 +224,14 @@ export function ChatInbox({
         shownRef.current.callback = onConversationSelected;
     }, [onConversationSelected]);
 
-    // Reports the open conversation once it is known, and again whenever it changes.
+    // Reports the open conversation once it is known, and again whenever it or its activity changes.
     useEffect(() => {
-        const id = selected?.id ?? null;
+        const key = selected ? `${selected.id}|${selected.updatedAt}|${selected.customerId ?? ''}` : null;
 
-        if (shownRef.current.id === id) {
+        if (shownRef.current.key === key) {
             return;
         }
-        shownRef.current.id = id;
+        shownRef.current.key = key;
         shownRef.current.callback?.(selected ?? null);
     }, [selected]);
 

@@ -7,6 +7,10 @@
   `ChatConversation.customerId` holds the customer's user id, so a host app can show the customer's
   profile and orders next to the chat. Customers never get it; older backends are unchanged (the
   capability probe falls back to `inboxOrderSearch`, then the earlier flags).
+- **`onConversationSelected` also reports activity.** `ChatInbox` calls it again for the open
+  conversation when its latest activity (`updatedAt`, a new message) or its `customerId` changes, not
+  only when another conversation opens, so a host side panel can refresh. Callers that only track the
+  open id see the same id again.
 
 ## 0.7.7 - 2026-12-20
 
