@@ -52,6 +52,31 @@ describe('ChatBox', () => {
         return screen.findByRole('textbox', { name: 'Type a message…' });
     }
 
+    it('opens an unread chat at the latest message and marks it read', async () => {
+        const scrollTops = new WeakMap<Element, number>();
+        const restore = [
+            vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(1000),
+            vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(300),
+            vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(function (this: Element) {
+                return scrollTops.get(this) ?? 0;
+            }),
+            vi.spyOn(Element.prototype, 'scrollTop', 'set').mockImplementation(function (this: Element, value: number) {
+                scrollTops.set(this, value);
+            }),
+        ];
+        const markRead = vi.spyOn(transport, 'markRead');
+
+        try {
+            renderBox();
+
+            await screen.findByText('Your order is delivered. Here is the receipt.');
+            await waitFor(() => expect(markRead).toHaveBeenCalledWith('ORDER-48213', expect.anything()));
+        }
+        finally {
+            restore.forEach(spy => spy.mockRestore());
+        }
+    });
+
     it('asks a logged-out visitor to log in', () => {
         renderBox(null);
 
