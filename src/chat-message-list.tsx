@@ -95,7 +95,7 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
         }
     };
 
-    // Open at the unread divider when there is one, otherwise at the latest message.
+    // Always open at the latest message: reaching the bottom is what marks the chat read.
     useLayoutEffect(() => {
         const element = scrollRef.current;
 
@@ -104,15 +104,7 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
         }
 
         hasInitialScroll.current = true;
-
-        const divider = element.querySelector<HTMLElement>('[data-unread-divider]');
-
-        if (divider) {
-            element.scrollTop += divider.getBoundingClientRect().top - element.getBoundingClientRect().top - 8;
-        }
-        else {
-            scrollToBottom();
-        }
+        scrollToBottom();
         updateBottom(isNearBottom(element));
     }, [messages.length]); // eslint-disable-line react-hooks/exhaustive-deps
 

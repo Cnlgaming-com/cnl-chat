@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.10 - 2026-12-23
+
+- **A chat opens at its latest message.** Opening a conversation with unread messages scrolled to
+  the "unread" divider, which could be far up (or at the very first message), so the chat stayed
+  unread until you scrolled to the bottom. It now always opens at the latest message, which marks it
+  read straight away; the unread divider still shows above the new messages when you scroll up.
+
 ## 0.7.9 - 2026-12-23
 
 - **Teammates' messages sit on the right.** A message from my side of the chat (a staff teammate's
