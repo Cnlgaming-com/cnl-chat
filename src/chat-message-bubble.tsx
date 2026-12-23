@@ -136,11 +136,12 @@ function ChatMessageBubbleComponent({
     const isSent = message.delivery === 'sent';
     const canAct = isSent && !isDeleted;
     const time = formatStamp(message.createdAt, locale, isClassic);
+    const isOnMySide = isMine || !!message.fromMySide;
     const showName = isGroupStart && (isClassic || !isMine);
     const effectiveRole = message.senderRole
         ?? (message.kind === 'system'
             ? 'system'
-            : (isMine || message.fromMySide)
+            : isOnMySide
                 ? (isStaff ? 'staff' : 'customer')
                 : (isStaff ? 'customer' : 'staff'));
     const useTeamAvatar = conversationKind === 'order' && effectiveRole === 'staff';
@@ -161,12 +162,12 @@ function ChatMessageBubbleComponent({
     return (
         <div
             data-message-id={message.id}
-            className={`flex gap-2 ${isClassic ? 'px-4' : 'px-3'} ${isMine ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : (isClassic ? 'mt-1.5' : 'mt-0.5')}`}
+            className={`flex gap-2 ${isClassic ? 'px-4' : 'px-3'} ${isOnMySide ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : (isClassic ? 'mt-1.5' : 'mt-0.5')}`}
         >
-            {isClassic && !isMine && (
+            {isClassic && !isOnMySide && (
                 <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar name={avatarName} src={avatarSrc} />}</div>
             )}
-            {!isClassic && !isMine && (
+            {!isClassic && !isOnMySide && (
                 <div className="w-7 shrink-0">
                     {isGroupEnd && (
                         <Avatar
@@ -181,26 +182,26 @@ function ChatMessageBubbleComponent({
                 </div>
             )}
 
-            <div className={`flex max-w-[78%] min-w-0 flex-col ${isMine ? 'items-end' : 'items-start'}`}>
+            <div className={`flex max-w-[78%] min-w-0 flex-col ${isOnMySide ? 'items-end' : 'items-start'}`}>
                 {/* tabIndex: tapping focuses the bubble, which is how touch screens reach the toolbar. */}
                 <div
                     tabIndex={canAct ? 0 : undefined}
                     className={[
                         'group relative max-w-full text-sm leading-snug outline-none transition-shadow',
                         isClassic ? 'rounded-xl border border-solid px-3.5 py-2' : 'rounded-2xl px-3 py-2',
-                        isMine
+                        isOnMySide
                             ? 'border-transparent bg-(--cnl-chat-mine-bg) text-(--cnl-chat-mine-text)'
                             : 'border-(--cnl-chat-theirs-border) bg-(--cnl-chat-theirs-bg) text-(--cnl-chat-theirs-text)',
-                        !isClassic && isMine && isGroupEnd ? 'rounded-br-sm' : '',
-                        !isClassic && !isMine && isGroupEnd ? 'rounded-bl-sm' : '',
+                        !isClassic && isOnMySide && isGroupEnd ? 'rounded-br-sm' : '',
+                        !isClassic && !isOnMySide && isGroupEnd ? 'rounded-bl-sm' : '',
                         isHighlighted ? 'ring-2 ring-(--cnl-chat-accent)' : '',
                         message.delivery === 'failed' ? 'ring-1 ring-red' : '',
                     ].join(' ')}
                 >
                     {showName && (
                         <div
-                            className={`mb-0.5 text-xs font-semibold ${isClassic ? '' : 'text-(--cnl-chat-accent)'}`}
-                            style={isClassic ? { color: isMine ? 'var(--cnl-chat-mine-name)' : personColor(message.senderName) } : undefined}
+                            className={`mb-0.5 text-xs font-semibold ${isClassic || isOnMySide ? '' : 'text-(--cnl-chat-accent)'}`}
+                            style={isOnMySide ? { color: 'var(--cnl-chat-mine-name)' } : isClassic ? { color: personColor(message.senderName) } : undefined}
                         >
                             {message.senderName}
                         </div>
@@ -217,9 +218,9 @@ function ChatMessageBubbleComponent({
                                     type="button"
                                     onClick={() => onJump(message.replyTo!.messageId)}
                                     className="mb-1.5 block w-full cursor-pointer rounded border-0 border-l-2 border-solid border-(--cnl-chat-accent) bg-(--cnl-chat-quote-bg) px-2 py-1 text-left text-xs text-inherit"
-                                    style={isMine ? QUOTE_IN_MINE : undefined}
+                                    style={isOnMySide ? QUOTE_IN_MINE : undefined}
                                 >
-                                    <span className="block font-semibold text-(--cnl-chat-accent)" style={isMine ? { color: 'var(--cnl-chat-mine-name)' } : undefined}>
+                                    <span className="block font-semibold text-(--cnl-chat-accent)" style={isOnMySide ? { color: 'var(--cnl-chat-mine-name)' } : undefined}>
                                         {message.replyTo.senderName}
                                     </span>
                                     <span className="line-clamp-2 opacity-85">
@@ -237,7 +238,7 @@ function ChatMessageBubbleComponent({
                     <div className="mt-0.5 flex items-center justify-end gap-1 text-[10px] leading-none opacity-75">
                         {message.editedAt && !isDeleted && <span>{text('edited')}</span>}
                         <time dateTime={message.createdAt}>{time}</time>
-                        {(isMine || message.fromMySide) && !isDeleted && <DeliveryStatus message={message} isRead={isReadByPeer(message, peerLastReadAt, peerLastReadSequence)} showLabel={isGroupEnd} onMine={isMine} />}
+                        {isOnMySide && !isDeleted && <DeliveryStatus message={message} isRead={isReadByPeer(message, peerLastReadAt, peerLastReadSequence)} showLabel={isGroupEnd} onMine={isOnMySide} />}
                     </div>
 
                     {hasToolbar && (
@@ -245,7 +246,7 @@ function ChatMessageBubbleComponent({
                             className={[
                                 'absolute -top-4 z-10 hidden items-center rounded-md border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-toolbar-bg) p-0.5 shadow-lg',
                                 'group-hover:flex group-focus-within:flex has-[.ant-popover-open]:flex has-[.ant-dropdown-open]:flex',
-                                isMine ? 'right-1' : 'left-1',
+                                isOnMySide ? 'right-1' : 'left-1',
                             ].join(' ')}
                         >
                             {capabilities.reactions && (
@@ -318,7 +319,7 @@ function ChatMessageBubbleComponent({
                 )}
             </div>
 
-            {isClassic && isMine && (
+            {isClassic && isOnMySide && (
                 <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar name={avatarName} src={avatarSrc} />}</div>
             )}
         </div>

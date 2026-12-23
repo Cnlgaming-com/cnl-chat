@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.9 - 2026-12-23
+
+- **Teammates' messages sit on the right.** A message from my side of the chat (a staff teammate's
+  reply, `fromMySide`) is laid out like my own: right-aligned, in the "mine" bubble colour, with its
+  sender's name and avatar, as TalkJS shows it. Customers' messages stay on the left. Editing and
+  deleting are still offered on my own messages only.
+
 ## 0.7.8 - 2026-12-22
 
 - **Staff conversations carry the customer's id.** On a backend that answers
