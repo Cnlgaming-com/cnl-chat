@@ -277,6 +277,7 @@ describe('ChatBox', () => {
 
         expect(await screen.findByText('Please log in to character X')).toBeTruthy();
         expect(screen.getByText('Bao')).toBeTruthy();
+        expect(document.querySelector('[data-message-id="teammate-1"]')!.className).toContain('justify-end');
         expect(screen.getByText('Sent')).toBeTruthy();
         act(() => emit.forEach(listener => listener({ type: 'read', conversationId: 'ORDER-48213', userId: 'peer', sequence: '01Z' })));
         await waitFor(() => expect(screen.queryByText('Sent')).toBeNull());
