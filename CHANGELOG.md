@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.14 - 2026-12-24
+
+- **The message toolbar no longer covers the sender's name.** The react / reply / more buttons that
+  show on hover sat 16px above the bubble but were taller than that, so they hid the top of the
+  bubble, name included. They now rest on the bubble's top edge, and each button is bigger (32px,
+  16px icons, was 28px and 14px).
+- **More room under the sender's name.** The gap between the name and the message is 8px (was 4px).
+
 ## 0.7.13 - 2026-12-24
 
 - **More room inside a message bubble.** The sender's name sits further above the message (4px), the
