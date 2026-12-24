@@ -194,7 +194,8 @@ function ChatMessageBubbleComponent({
                             : 'border-(--cnl-chat-theirs-border) bg-(--cnl-chat-theirs-bg) text-(--cnl-chat-theirs-text)',
                         !isClassic && isOnMySide && isGroupEnd ? 'rounded-br-sm' : '',
                         !isClassic && !isOnMySide && isGroupEnd ? 'rounded-bl-sm' : '',
-                        isHighlighted ? 'ring-2 ring-(--cnl-chat-accent)' : '',
+                        // On my side the bubble can be the accent colour itself (classic): a gap keeps the ring visible.
+                        isHighlighted ? `ring-2 ring-(--cnl-chat-accent) ${isOnMySide ? 'ring-offset-2 ring-offset-(--cnl-chat-surface)' : ''}` : '',
                         message.delivery === 'failed' ? 'ring-1 ring-red' : '',
                     ].join(' ')}
                 >
