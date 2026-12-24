@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.13 - 2026-12-24
+
+- **More room inside a message bubble.** The sender's name sits further above the message (4px), the
+  time and status sit further below it (6px), and the time, the ticks and the Sent / Read word are
+  spaced apart (8px between the time and the status, 4px between the ticks and the word), so each
+  part reads on its own.
+
 ## 0.7.12 - 2026-12-24
 
 - **A chat with photos near the end opens at its latest message.** A photo that finished loading
