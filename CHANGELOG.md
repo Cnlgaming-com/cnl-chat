@@ -7,6 +7,9 @@
   both corrected the position. Only the list does now.
 - **A quoted staff message is highlighted again.** In the classic look the highlight had the same
   colour as the bubbles on my side; it now has a gap around the bubble.
+- **A staff member's own order shows the buyer on the left.** Some staff accounts share their id
+  with their customer account. What they wrote as the customer was taken as their staff messages;
+  the author's role now counts too.
 - **Names on my side's bubbles are easier to read.** Classic look: a lighter pink (contrast 5.7:1,
   was 4.2:1), also used by the "Read" tick and quoted names.
 
