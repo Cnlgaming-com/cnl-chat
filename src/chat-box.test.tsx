@@ -77,6 +77,50 @@ describe('ChatBox', () => {
         }
     });
 
+    it('stays at the latest message when a photo loads, and lets the reader scroll up', async () => {
+        let height = 1000;
+        const scrollTops = new WeakMap<Element, number>();
+        const restore = [
+            vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => height),
+            vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(300),
+            vi.spyOn(Element.prototype, 'scrollTop', 'get').mockImplementation(function (this: Element) {
+                return scrollTops.get(this) ?? 0;
+            }),
+            // Like a browser: no further than the bottom.
+            vi.spyOn(Element.prototype, 'scrollTop', 'set').mockImplementation(function (this: Element, value: number) {
+                scrollTops.set(this, Math.max(0, Math.min(value, height - 300)));
+            }),
+        ];
+
+        try {
+            renderBox();
+            await screen.findByText('Your order is delivered. Here is the receipt.');
+            const log = screen.getByRole('log');
+
+            expect(log.scrollTop).toBe(700);
+
+            // The photo loads: the browser reports the scroll before the resize.
+            height = 1256;
+            fireEvent.scroll(log);
+            expect(log.scrollTop).toBe(956);
+            expect(screen.queryByRole('button', { name: 'Go to latest messages' })).toBeNull();
+
+            // Nothing changed size, so this is the reader.
+            log.scrollTop = 400;
+            fireEvent.scroll(log);
+            expect(log.scrollTop).toBe(400);
+            expect(screen.getByRole('button', { name: 'Go to latest messages' })).toBeTruthy();
+
+            // A photo loading while they read must not pull them down.
+            height = 1512;
+            fireEvent.scroll(log);
+            expect(log.scrollTop).toBe(400);
+        }
+        finally {
+            restore.forEach(spy => spy.mockRestore());
+        }
+    });
+
     it('leaves keeping the reader\'s place to the list, not to the browser too', async () => {
         renderBox();
 

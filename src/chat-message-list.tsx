@@ -21,6 +21,10 @@ function isNearBottom(element: HTMLElement): boolean {
     return element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_THRESHOLD_PX;
 }
 
+function sizeOf(element: HTMLElement): string {
+    return `${element.scrollHeight}/${element.clientHeight}`;
+}
+
 /** Classic look: "Friday, November 27", with the year only when it isn't this year. */
 function formatDayLong(date: string, locale: string): string {
     const value = new Date(date);
@@ -68,6 +72,8 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
     const contentRef = useRef<HTMLDivElement>(null);
     const isStuckRef = useRef(true);
     const hasInitialScroll = useRef(false);
+    /** The heights the last scroll position was judged against. */
+    const settledSize = useRef('');
     const previousHeight = useRef(0);
     const previousFirstId = useRef<string | undefined>(undefined);
     const previousLastId = useRef<string | undefined>(undefined);
@@ -83,6 +89,7 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
 
         if (element) {
             element.scrollTop = element.scrollHeight;
+            settledSize.current = sizeOf(element);
         }
     };
 
@@ -188,6 +195,7 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
         }
 
         element.scrollTop += target.getBoundingClientRect().top - element.getBoundingClientRect().top - element.clientHeight / 2;
+        updateBottom(isNearBottom(element));
         setHighlightedId(jumpTarget.messageId); // eslint-disable-line react-hooks/set-state-in-effect
 
         const timer = setTimeout(setHighlightedId, HIGHLIGHT_MS, null);
@@ -204,6 +212,14 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
 
         const next = isNearBottom(element);
 
+        // A photo that finishes loading moves the bottom away, and the browser reports the scroll before the
+        // resize. That isn't the reader scrolling up, so keep following the latest message.
+        if (!next && isStuckRef.current && settledSize.current !== sizeOf(element)) {
+            scrollToBottom();
+            return;
+        }
+
+        settledSize.current = sizeOf(element);
         if (next !== isStuckRef.current) {
             updateBottom(next);
         }
