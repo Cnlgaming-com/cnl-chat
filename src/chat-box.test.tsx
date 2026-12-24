@@ -77,6 +77,44 @@ describe('ChatBox', () => {
         }
     });
 
+    it('leaves keeping the reader\'s place to the list, not to the browser too', async () => {
+        renderBox();
+
+        await screen.findByText('Your order is delivered. Here is the receipt.');
+        // Both at once move the view twice when older messages load (jsdom has no layout to show it).
+        expect(screen.getByRole('log').className).toContain('[overflow-anchor:none]');
+    });
+
+    it('shows which teammate message a quote points to', async () => {
+        const list = transport.listMessages;
+        const base = { conversationId: 'ORDER-48213', kind: 'text' as const, reactions: [], createdAt: new Date().toISOString(), delivery: 'sent' as const };
+
+        vi.stubGlobal('CSS', { escape: (value: string) => value });
+        transport.listMessages = async (conversationId, params) => {
+            const page = await list(conversationId, params);
+
+            return {
+                ...page,
+                messages: [
+                    ...page.messages,
+                    { ...base, id: 'teammate-1', senderId: 'agent-9', senderName: 'Bao', fromMySide: true, text: 'Please log in', sequence: '01Y' },
+                    { ...base, id: 'quoting-1', senderId: 'cust-1', senderName: 'Phong', text: 'Done', sequence: '01Z', replyTo: { messageId: 'teammate-1', senderName: 'Bao', kind: 'text' as const, text: 'Please log in' } },
+                ],
+            };
+        };
+
+        try {
+            renderBox();
+            await screen.findByText('Done');
+            fireEvent.click(document.querySelector('[data-message-id="quoting-1"] button.text-left')!);
+
+            await waitFor(() => expect(document.querySelector('[data-message-id="teammate-1"] .group')!.className).toContain('ring-offset-2'));
+        }
+        finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
     it('asks a logged-out visitor to log in', () => {
         renderBox(null);
 

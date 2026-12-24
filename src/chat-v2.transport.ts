@@ -1552,7 +1552,9 @@ export class ChatV2Transport implements ChatTransport {
         return {
             id: item.id,
             conversationId: scope.key,
-            senderId: isMine ? me.id : item.authorId,
+            // Staff accounts split from a customer account share its id, so an id alone doesn't say who
+            // wrote it. Anything I didn't write from this side must not carry my id: the UI would take it as mine.
+            senderId: isMine ? me.id : item.authorId === me.id ? `${item.kind}:${item.authorId}` : item.authorId,
             senderName: item.authorName ?? (isMine ? me.name : isMySide ? TEAMMATE_NAME : this.peer.name),
             senderRole,
             ...(isMySide && !isMine ? { fromMySide: true } : {}),

@@ -43,7 +43,7 @@ const THEMES: Record<ChatAppearance, Record<string, string>> = {
         '--cnl-chat-header-text': '#ffffff',
         '--cnl-chat-mine-bg': '#14635f',
         '--cnl-chat-mine-text': '#ffffff',
-        '--cnl-chat-mine-name': '#ffb3c6',
+        '--cnl-chat-mine-name': '#ffe0e8',
         '--cnl-chat-theirs-bg': '#f4f4f4',
         '--cnl-chat-theirs-text': '#111111',
         '--cnl-chat-theirs-border': '#ececec',

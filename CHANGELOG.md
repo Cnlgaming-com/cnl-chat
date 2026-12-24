@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.11 - 2026-12-24
+
+- **Loading older messages keeps your place.** Stopping just short of the top while older messages
+  loaded could throw the view back to the latest message: Chrome's scroll anchoring and the list
+  both corrected the position. Only the list does now.
+- **A quoted staff message is highlighted again.** In the classic look the highlight had the same
+  colour as the bubbles on my side; it now has a gap around the bubble.
+- **A staff member's own order shows the buyer on the left.** Some staff accounts share their id
+  with their customer account. What they wrote as the customer was taken as their staff messages;
+  the author's role now counts too.
+- **Names on my side's bubbles are easier to read.** Classic look: a lighter pink (contrast 5.7:1,
+  was 4.2:1), also used by the "Read" tick and quoted names.
+
 ## 0.7.10 - 2026-12-23
 
 - **A chat opens at its latest message.** Opening a conversation with unread messages scrolled to

@@ -226,7 +226,9 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
                 // Keyboard users need a focus stop to scroll the history.
                 tabIndex={0}
                 onScroll={handleScroll}
-                className="h-full overflow-y-auto overscroll-contain py-3 outline-none"
+                // The effect above keeps the reader's place when history is prepended. The browser's own
+                // scroll anchoring would move it a second time, so it is off.
+                className="h-full overflow-y-auto [overflow-anchor:none] overscroll-contain py-3 outline-none"
             >
                 <div ref={contentRef}>
                     {isLoadingOlder && (

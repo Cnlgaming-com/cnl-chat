@@ -1523,6 +1523,24 @@ describe('ChatV2Transport for staff', () => {
         expect(backend.last('GetChatV2Messages').variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general' });
     });
 
+    it('tells my staff messages from the ones I wrote as a customer with the same account id', async () => {
+        backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
+            items: [
+                remoteMessage('m1', 's1', { kind: 'CUSTOMER', authorId: ME.id, authorName: 'Me as buyer' }),
+                remoteMessage('m2', 's2', { authorId: ME.id }),
+            ],
+            nextCursor: null,
+        }));
+        await transport.connect(ME);
+
+        const { messages } = await transport.listMessages('GENERAL-conv-general');
+
+        expect(messages.map(message => [message.senderId === ME.id, message.fromMySide, message.senderRole])).toEqual([
+            [false, undefined, 'customer'],
+            [true, undefined, 'staff'],
+        ]);
+    });
+
     it('shows each inbox row\'s newest message and the customer\'s name, read again only after a change', async () => {
         backend.on('GetChatV2Messages', () => ok('chatV2Messages', {
             items: [remoteMessage('m1', 's1'), remoteMessage('m2', 's2', { kind: 'CUSTOMER', authorId: 'cust-1', authorName: 'Vinh Hi' })],
