@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.12 - 2026-12-24
+
+- **A chat with photos near the end opens at its latest message.** A photo that finished loading
+  moved the bottom away, and the list could take that for the reader scrolling up: it stopped
+  following and left the newest message hidden. A change of size no longer counts as scrolling.
+
 ## 0.7.11 - 2026-12-24
 
 - **Loading older messages keeps your place.** Stopping just short of the top while older messages
