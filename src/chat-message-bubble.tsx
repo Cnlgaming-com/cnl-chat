@@ -31,7 +31,7 @@ export const FAILURE_COPY: Record<ChatFailureReason, ChatCopyKey> = {
 /** A quote inside my own bubble: the accent can be that bubble's colour (classic), so use its name colour. */
 const QUOTE_IN_MINE = { borderColor: 'var(--cnl-chat-mine-name)', background: 'rgb(255 255 255 / 0.14)' } as const;
 
-const TOOLBAR_BUTTON = 'flex size-7 cursor-pointer items-center justify-center rounded border-none bg-transparent text-sm text-(--cnl-chat-text) hover:bg-(--cnl-chat-row-hover) focus-visible:outline-2 focus-visible:outline-(--cnl-chat-accent)';
+const TOOLBAR_BUTTON = 'flex size-8 cursor-pointer items-center justify-center rounded border-none bg-transparent text-base text-(--cnl-chat-text) hover:bg-(--cnl-chat-row-hover) focus-visible:outline-2 focus-visible:outline-(--cnl-chat-accent)';
 
 /** Classic look: the time for today's messages, the date ("Oct 8") for older ones. */
 function formatStamp(createdAt: string, locale: string, isClassic: boolean): string {
@@ -201,7 +201,7 @@ function ChatMessageBubbleComponent({
                 >
                     {showName && (
                         <div
-                            className={`mb-1 text-xs font-semibold ${isClassic || isOnMySide ? '' : 'text-(--cnl-chat-accent)'}`}
+                            className={`mb-2 text-xs font-semibold ${isClassic || isOnMySide ? '' : 'text-(--cnl-chat-accent)'}`}
                             style={isOnMySide ? { color: 'var(--cnl-chat-mine-name)' } : isClassic ? { color: personColor(message.senderName) } : undefined}
                         >
                             {message.senderName}
@@ -245,7 +245,8 @@ function ChatMessageBubbleComponent({
                     {hasToolbar && (
                         <div
                             className={[
-                                'absolute -top-4 z-10 hidden items-center rounded-md border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-toolbar-bg) p-0.5 shadow-lg',
+                                // Rests on the bubble's top edge, inside its top padding: clear of the name, and no gap to lose hover over.
+                                'absolute bottom-[calc(100%-6px)] z-10 hidden items-center rounded-md border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-toolbar-bg) p-0.5 shadow-lg',
                                 'group-hover:flex group-focus-within:flex has-[.ant-popover-open]:flex has-[.ant-dropdown-open]:flex',
                                 isOnMySide ? 'right-1' : 'left-1',
                             ].join(' ')}
