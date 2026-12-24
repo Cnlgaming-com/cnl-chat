@@ -66,7 +66,7 @@ function DeliveryStatus({ message, isRead, showLabel, onMine }: { message: ChatM
 
     if (message.delivery === 'sending') {
         return (
-            <span className="inline-flex items-center gap-0.5">
+            <span className="inline-flex items-center gap-1">
                 <ClockCircleOutlined aria-label={text('sendingTick')} className="text-[10px]" />
                 {showLabel && <span aria-hidden>{text('sendingTick')}</span>}
             </span>
@@ -84,7 +84,7 @@ function DeliveryStatus({ message, isRead, showLabel, onMine }: { message: ChatM
             data-testid={isRead ? 'tick-read' : 'tick-sent'}
             // My bubble can be the accent colour itself (classic), so use a colour made for it. A
             // teammate's bubble is light, where that colour would fade: bold is enough there.
-            className={`inline-flex items-center gap-0.5 text-[10px] ${isRead ? `font-semibold ${onMine ? 'text-(--cnl-chat-mine-name)' : ''}` : ''}`}
+            className={`inline-flex items-center gap-1 text-[10px] ${isRead ? `font-semibold ${onMine ? 'text-(--cnl-chat-mine-name)' : ''}` : ''}`}
         >
             <span className="inline-flex">
                 <CheckOutlined />
@@ -201,7 +201,7 @@ function ChatMessageBubbleComponent({
                 >
                     {showName && (
                         <div
-                            className={`mb-0.5 text-xs font-semibold ${isClassic || isOnMySide ? '' : 'text-(--cnl-chat-accent)'}`}
+                            className={`mb-1 text-xs font-semibold ${isClassic || isOnMySide ? '' : 'text-(--cnl-chat-accent)'}`}
                             style={isOnMySide ? { color: 'var(--cnl-chat-mine-name)' } : isClassic ? { color: personColor(message.senderName) } : undefined}
                         >
                             {message.senderName}
@@ -236,7 +236,7 @@ function ChatMessageBubbleComponent({
                         ? <span className="italic opacity-70">{text('messageDeleted')}</span>
                         : <ChatMessageContent message={message} query={query} />}
 
-                    <div className="mt-0.5 flex items-center justify-end gap-1 text-[10px] leading-none opacity-75">
+                    <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px] leading-none opacity-75">
                         {message.editedAt && !isDeleted && <span>{text('edited')}</span>}
                         <time dateTime={message.createdAt}>{time}</time>
                         {isOnMySide && !isDeleted && <DeliveryStatus message={message} isRead={isReadByPeer(message, peerLastReadAt, peerLastReadSequence)} showLabel={isGroupEnd} onMine={isOnMySide} />}
