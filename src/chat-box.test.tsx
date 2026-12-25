@@ -391,6 +391,41 @@ describe('ChatBox', () => {
         expect(screen.getAllByText('Read').length).toBeGreaterThan(0);
     });
 
+    it('spaces out messages sent in a row and widens bubbles on phones only (classic look)', async () => {
+        const list = transport.listMessages;
+
+        transport.listMessages = async (conversationId, params) => {
+            const page = await list(conversationId, params);
+            const row = (id: string) => ({
+                id,
+                conversationId,
+                senderId: ME.id,
+                senderName: ME.name,
+                kind: 'text' as const,
+                text: id,
+                reactions: [],
+                createdAt: new Date().toISOString(),
+                delivery: 'sent' as const,
+            });
+
+            return { ...page, messages: [row('first'), row('second')] };
+        };
+        render(
+            <ChatProvider transport={transport} me={ME} appearance="classic">
+                <ChatBox orderId="48213" />
+            </ChatProvider>,
+        );
+        await screen.findByText('second');
+
+        const first = document.querySelector('[data-message-id="first"]')!;
+        const second = document.querySelector('[data-message-id="second"]')!;
+
+        expect(first.classList.contains('mt-3')).toBe(true);
+        expect(second.classList.contains('mt-2.5')).toBe(true);
+        expect([...second.classList]).toEqual(expect.arrayContaining(['px-2', 'sm:px-4']));
+        expect([...second.querySelector('.group')!.parentElement!.classList]).toEqual(expect.arrayContaining(['max-w-[85%]', 'sm:max-w-[78%]']));
+    });
+
     it('keeps a new line on Shift+Enter', async () => {
         const send = vi.spyOn(transport, 'sendMessage');
 
@@ -829,6 +864,19 @@ describe('ChatMessageContent legacy files', () => {
 
         expect(container.querySelectorAll('img')).toHaveLength(1);
         expect(screen.getByRole('link', { name: 'Download guide.txt' })).toBeTruthy();
+    });
+
+    it('leaves a gap between an image or a file and the text sent with it, and none without one', () => {
+        const image = { id: 'img-1', url: 'https://api.test/rest/chat-v2/images/img-1?audience=CUSTOMER', name: 'photo.png', size: 500, mimeType: 'image/png' };
+        const file = { id: 'f1', kind: 'file' as const, url: 'https://api.test/rest/chat-v2/files/f1?audience=CUSTOMER', name: 'guide.txt', size: 128, mimeType: 'text/plain', available: true };
+
+        renderContent({ ...baseMessage, kind: 'image', text: 'With a photo', attachments: [image] });
+        renderContent({ ...baseMessage, kind: 'file', text: 'With a file', attachments: [file] });
+        renderContent({ ...baseMessage, kind: 'text', text: 'On its own' });
+
+        expect(screen.getByText('With a photo').closest('.mt-2')).not.toBeNull();
+        expect(screen.getByText('With a file').closest('.mt-2')).not.toBeNull();
+        expect(screen.getByText('On its own').closest('.mt-2')).toBeNull();
     });
 });
 

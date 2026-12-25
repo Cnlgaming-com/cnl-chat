@@ -276,7 +276,9 @@ export function ChatMessageContent({ message, query }: ChatMessageContentProps) 
             {message.kind === 'voice' && attachment && <ChatVoice attachment={attachment} />}
             {message.kind === 'location' && location && <ChatLocationCard {...location} />}
             {isUploading && <UploadProgress percent={uploadProgress} />}
-            {message.text && <ChatMessageText text={message.text} query={query} />}
+            {message.text && (images.length > 0 || files.length > 0
+                ? <div className="mt-2"><ChatMessageText text={message.text} query={query} /></div>
+                : <ChatMessageText text={message.text} query={query} />)}
         </>
     );
 }

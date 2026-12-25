@@ -162,7 +162,7 @@ function ChatMessageBubbleComponent({
     return (
         <div
             data-message-id={message.id}
-            className={`flex gap-2 ${isClassic ? 'px-4' : 'px-3'} ${isOnMySide ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : (isClassic ? 'mt-1.5' : 'mt-0.5')}`}
+            className={`flex gap-2 ${isClassic ? 'px-2 sm:px-4' : 'px-3'} ${isOnMySide ? 'justify-end' : 'justify-start'} ${isGroupStart ? 'mt-3' : (isClassic ? 'mt-2.5' : 'mt-0.5')}`}
         >
             {isClassic && !isOnMySide && (
                 <div className="w-9 shrink-0">{isGroupStart && <ClassicAvatar name={avatarName} src={avatarSrc} />}</div>
@@ -182,7 +182,8 @@ function ChatMessageBubbleComponent({
                 </div>
             )}
 
-            <div className={`flex max-w-[78%] min-w-0 flex-col ${isOnMySide ? 'items-end' : 'items-start'}`}>
+            {/* Phones: the avatar column already takes a good part of the row, so the bubble may use more of the rest. */}
+            <div className={`flex max-w-[85%] sm:max-w-[78%] min-w-0 flex-col ${isOnMySide ? 'items-end' : 'items-start'}`}>
                 {/* tabIndex: tapping focuses the bubble, which is how touch screens reach the toolbar. */}
                 <div
                     tabIndex={canAct ? 0 : undefined}
