@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.18 - 2026-12-25
 
 - **Staff see the welcome lines in the customer's language, as with TalkJS.** New transport option
   `locale` (the storefront content locale, e.g. `ru`, or a function returning the current one so a
