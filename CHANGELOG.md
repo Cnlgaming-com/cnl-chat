@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.17 - 2026-12-25
+
+- **Long names stay inside the bubble.** A sender's name with one very long part (a username, say) ran
+  out of the bubble on small phones; it now continues on the next line. In a quoted reply the name
+  stays on one line and ends with "…".
+
 ## 0.7.16 - 2026-12-25
 
 - **More room between lines of text.** Lines of a message sit 22.75px apart (was 19.25px, for 14px text).

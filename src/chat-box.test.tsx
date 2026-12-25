@@ -159,6 +159,36 @@ describe('ChatBox', () => {
         }
     });
 
+    it('wraps a long sender name inside the bubble and cuts a long quoted name to one line', async () => {
+        const name = 'Wolfeschlegelsteinhausenberger'.repeat(2);
+        const list = transport.listMessages;
+
+        transport.listMessages = async (conversationId, params) => ({
+            ...await list(conversationId, params),
+            messages: [{
+                id: 'long-1',
+                conversationId,
+                senderId: 'cust-1',
+                senderName: name,
+                kind: 'text' as const,
+                text: 'Done',
+                reactions: [],
+                createdAt: new Date().toISOString(),
+                delivery: 'sent' as const,
+                replyTo: { messageId: 'gone', senderName: name, kind: 'text' as const, text: 'Please log in' },
+            }],
+        });
+        renderBox();
+        await screen.findByText('Done');
+
+        const [sender, quoted] = [...document.querySelectorAll('[data-message-id="long-1"] .group .font-semibold')];
+
+        expect(sender!.textContent).toBe(name);
+        expect(sender!.classList.contains('wrap-anywhere')).toBe(true);
+        expect(quoted!.textContent).toBe(name);
+        expect(quoted!.classList.contains('truncate')).toBe(true);
+    });
+
     it('asks a logged-out visitor to log in', () => {
         renderBox(null);
 
