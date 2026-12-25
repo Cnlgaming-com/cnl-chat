@@ -206,9 +206,16 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
         return () => document.removeEventListener('visibilitychange', markReadIfVisible);
     }, [markReadIfVisible, lastMessageId]);
 
-    const welcomeLines = useMemo(() => (conversation.kind === 'order'
-        ? [`${text('welcomeOrder')} ${conversation.orderCode ?? conversation.title}.`, text('welcomeOrderHelp')]
-        : [text('welcomeGeneral'), text('welcomeGeneralHelp')]), [conversation.kind, conversation.orderCode, conversation.title, text]);
+    const welcomeLines = useMemo(() => {
+        // Staff see the lines as the customer saw them, in the customer's language, as TalkJS showed them.
+        if (conversation.welcomeLines?.length) {
+            return conversation.welcomeLines;
+        }
+
+        return conversation.kind === 'order'
+            ? [`${text('welcomeOrder')} ${conversation.orderCode ?? conversation.title}.`, text('welcomeOrderHelp')]
+            : [text('welcomeGeneral'), text('welcomeGeneralHelp')];
+    }, [conversation.kind, conversation.orderCode, conversation.title, conversation.welcomeLines, text]);
 
     const showError = useCallback(() => notify.error(text('genericError')), [notify, text]);
 

@@ -69,7 +69,8 @@ class FakeBackend {
 
     constructor() {
         this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
-        // Before customerId, inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
+        // Before welcomeLines, customerId, inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
+        this.on('GetChatV2CapabilitiesWelcomeLines', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "welcomeLines" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesCustomerId', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "customerId" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "inboxOrderSearch" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
@@ -313,7 +314,7 @@ describe('ChatV2Transport', () => {
             await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
 
             const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-            expect(capOps).toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+            expect(capOps).toEqual(['GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
             const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
             expect(conversationCalls.length).toBeGreaterThan(0);
@@ -558,6 +559,62 @@ describe('ChatV2Transport', () => {
 
             await transport.markRead(`GENERAL-${ME.id}`, { id: 'm2', createdAt: '2026-11-27T03:00:00.000Z', sequence: 's2' });
             expect(backend.last('MarkChatV2Read').variables.input).toEqual({ audience: 'CUSTOMER', conversationId: REMOTE_ID, sequence: 's2' });
+        });
+
+        it('records the locale of a chat on screen once per change, only when the backend advertises welcomeLines', async () => {
+            const welcomeCapabilities = () => ok('chatV2Capabilities', {
+                reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true,
+            });
+            let failures = 0;
+            backend.on('SetChatV2CustomerLocale', () => (failures-- > 0 ? graphqlError('RETRYABLE_DEPENDENCY', 'Retry.') : ok('setChatV2CustomerLocale', { changed: true })));
+            backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', conversation()));
+            const withLocale = () => new ChatV2Transport({ graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://x', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create, sleep: async () => undefined, locale: 'ru' });
+            const recorded = () => backend.calls.filter(call => call.operationName === 'SetChatV2CustomerLocale').map(call => call.variables.input);
+            const general = `GENERAL-${ME.id}`;
+
+            transport = withLocale();
+            await transport.connect(ME);
+            await transport.openConversation({});
+            transport.watch(general);
+            await flush();
+            expect(recorded()).toEqual([]);
+
+            backend.on('GetChatV2CapabilitiesWelcomeLines', welcomeCapabilities);
+            transport = withLocale();
+            await transport.connect(ME);
+            await transport.openConversation({});
+            await flush();
+            expect(recorded()).toEqual([]);
+
+            let release = transport.watch(general);
+            await flush();
+            expect(recorded()).toEqual([{ conversationId: REMOTE_ID, locale: 'ru' }]);
+            release();
+            release = transport.watch(general);
+            await transport.openConversation({});
+            await flush();
+            expect(recorded()).toHaveLength(1);
+
+            transport.setLocale('sp');
+            await flush();
+            expect(recorded().at(-1)).toEqual({ conversationId: REMOTE_ID, locale: 'sp' });
+            release();
+            transport.setLocale('ja');
+            await flush();
+            expect(recorded()).toHaveLength(2);
+            release = transport.watch(general);
+            await flush();
+            expect(recorded().at(-1)).toEqual({ conversationId: REMOTE_ID, locale: 'ja' });
+
+            // A failed record is tried again when the chat is next shown or reloaded, never twice after a success.
+            failures = 1;
+            transport.setLocale('ko');
+            await flush();
+            release();
+            transport.watch(general);
+            await flush();
+            expect(recorded().slice(3)).toEqual([{ conversationId: REMOTE_ID, locale: 'ko' }, { conversationId: REMOTE_ID, locale: 'ko' }]);
+            expect(backend.calls.some(call => call.operationName === 'MarkChatV2Read' || call.operationName === 'SendChatV2Message')).toBe(false);
         });
 
         it('marks read again when the save outcome is unknown, since the same sequence is safe to repeat', async () => {
@@ -1389,7 +1446,7 @@ describe('ChatV2Transport for a customer with release 1D', () => {
         await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -2099,6 +2156,25 @@ describe('ChatV2Transport for staff', () => {
             expect(events).toContainEqual(expect.objectContaining({ type: 'read', conversationId: 'GENERAL-conv-general', sequence: 's5' }));
             expect(backend.count('GetChatV2MessagesWithReactions')).toBe(reads);
         });
+
+        it('reloads only the conversation on a CUSTOMER_LOCALE hint, so its welcome lines follow the customer', async () => {
+            backend.on('GetChatV2CapabilitiesWelcomeLines', () => ok('chatV2Capabilities', {
+                reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true,
+            }));
+            await transport.connect(ME);
+            await flush();
+            transport.watch('GENERAL-conv-general');
+            const lines = ['注文日時: CNL-1.', 'こんにちは。ご注文を承りました。'];
+            inbox[0] = conversation({ id: 'conv-general', welcomeLines: lines });
+            const reads = backend.count('GetChatV2MessagesWithReactions');
+
+            ws.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind: 'CUSTOMER_LOCALE', conversationId: 'conv-general' } } });
+            await flush();
+
+            expect(events).toContainEqual(expect.objectContaining({ type: 'conversation', conversation: expect.objectContaining({ welcomeLines: lines }) }));
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(reads);
+            expect(backend.count('SetChatV2CustomerLocale')).toBe(0);
+        });
     });
 
     it('marks done against the latest saved message and refreshes the conversation', async () => {
@@ -2157,7 +2233,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.listConversations();
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
         let conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -2201,11 +2277,28 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         const conversations = await transport.listConversations();
 
-        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesCustomerId']);
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId']);
         const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId'))).toBe(true);
         expect(conversations.find(item => item.remoteId === inbox[0]!.id)?.customerId).toBe(`user-${inbox[0]!.id}`);
+    });
+
+    it('asks for welcomeLines on staff conversation queries only when capabilities.welcomeLines is true and exposes them', async () => {
+        const lines = ['Заказ создан: CNL-1.', 'Мы получили ваш заказ.'];
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: inbox.map(item => ({ ...item, welcomeLines: lines })), nextCursor: null }));
+        backend.on('GetChatV2CapabilitiesWelcomeLines', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true,
+        }));
+        createStaffTransport({ locale: 'en' });
+        await transport.connect(ME);
+        const conversations = await transport.listConversations();
+
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesWelcomeLines']);
+        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId welcomeLines'))).toBe(true);
+        expect(conversations.find(item => item.remoteId === inbox[0]!.id)?.welcomeLines).toEqual(lines);
     });
 
     it('learns a rolled-back backend from a rejected query and sends it once more without the new fields', async () => {
@@ -2231,7 +2324,7 @@ describe('ChatV2Transport for staff', () => {
         const inboxCalls = backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts');
         expect(inboxCalls.map(call => call.query?.includes('followerNames'))).toEqual([true, false]);
         expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName))
-            .toEqual(['GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+            .toEqual(['GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         // Later queries leave the new fields out from the start.
         backend.calls.length = 0;
