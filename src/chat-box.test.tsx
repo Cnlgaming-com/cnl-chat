@@ -874,9 +874,10 @@ describe('ChatMessageContent legacy files', () => {
         renderContent({ ...baseMessage, kind: 'file', text: 'With a file', attachments: [file] });
         renderContent({ ...baseMessage, kind: 'text', text: 'On its own' });
 
-        expect(screen.getByText('With a photo').closest('.mt-2')).not.toBeNull();
-        expect(screen.getByText('With a file').closest('.mt-2')).not.toBeNull();
-        expect(screen.getByText('On its own').closest('.mt-2')).toBeNull();
+        expect(screen.getByText('With a photo').closest('.mt-3')).not.toBeNull();
+        expect(screen.getByText('With a file').closest('.mt-3')).not.toBeNull();
+        expect(screen.getByText('On its own').closest('.mt-3')).toBeNull();
+        expect(screen.getByText('On its own').closest('.leading-relaxed')).not.toBeNull();
     });
 });
 
