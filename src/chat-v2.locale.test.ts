@@ -631,4 +631,227 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
 
         expect(backend.saves).toEqual([customer('fr'), chat('fr')]);
     });
+
+    it('C20 a retried page updates the conversation and preview but keeps the newer read’s lines', async () => {
+        const previous = {
+            ...conversation(FR), latestMessageSequence: 's2', lastReadSequence: 's1', peerLastReadSequence: 's1',
+            done: true, doneRevision: 1, following: false,
+        };
+        const latest = {
+            ...conversation(FR), latestMessageSequence: 's3', lastReadSequence: 's2', peerLastReadSequence: 's3',
+            unreadCount: 1, done: false, doneRevision: 2, following: true,
+        };
+        let message = {
+            id: 'm2', sequence: 's2', authorId: ME.id, authorName: ME.name, kind: 'CUSTOMER',
+            sentAt: '2026-11-27T03:00:00.000Z', contentFormat: 'PLAIN', body: 'Previous', attachments: [],
+        };
+        backend.on('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: [message], nextCursor: null }));
+        backend.on(PAGE, () => ok('chatV2Conversations', { items: [previous], nextCursor: null }));
+        await staff();
+        await flush();
+        const before = backend.count(PAGE);
+        backend.on(PAGE, () => backend.count(PAGE) === before + 1
+            ? busy : ok('chatV2Conversations', { items: [latest], nextCursor: null }));
+        const pending = transport.listConversationPage();
+        await flush();
+        expect(sleep).toHaveBeenCalledTimes(1);
+        backend.on(READ, () => ok('chatV2Conversation', { ...previous, welcomeLines: JA }));
+        const opened = await transport.openConversation(ORDER);
+        expect(opened).toMatchObject({ welcomeLines: JA, lastMessage: { text: 'Previous' } });
+
+        const afterSingleRead = lines().length;
+        message = { ...message, id: 'm3', sequence: 's3', body: 'New message', sentAt: '2026-11-27T03:01:00.000Z' };
+        await vi.advanceTimersByTimeAsync(100);
+        const page = await pending;
+        await flush();
+        const shown = events.flatMap(event => event.type === 'conversation' && event.conversation.id === opened.id
+            ? [event.conversation] : []).at(-1);
+        const fields = { unreadCount: 1, done: false, myLastReadSequence: 's2', peerLastReadSequence: 's3', following: true };
+
+        expect(backend.count(PAGE) - before).toBe(2);
+        expect(page.conversations[0]?.welcomeLines).toEqual(JA);
+        expect(lines().slice(afterSingleRead)).not.toContainEqual(FR);
+        expect.soft(page.conversations[0]).toMatchObject(fields);
+        expect(shown).toMatchObject({ ...fields, welcomeLines: JA, lastMessage: { text: 'New message', sequence: 's3' } });
+    });
+
+    it.each(['leave before success', 'leave before temporary failure', 'disconnect'])('C21 queued Japanese while French is in flight — %s', async (outcome) => {
+        await transport.connect(ME);
+        const first = deferred();
+        backend.on(SAVE, ({ variables }) => variables.input?.['conversationId'] && variables.input['locale'] === 'fr'
+            ? first.promise : saved);
+        const leave = await watchOrder();
+        transport.setLocale('ja');
+        if (outcome === 'disconnect') {
+            transport.disconnect();
+        }
+        else {
+            leave();
+        }
+        await flush();
+        const before = [customer('fr'), chat('fr'), customer('ja')];
+        expect(backend.saves).toEqual(before);
+        first.resolve(outcome === 'leave before temporary failure' ? busy : saved);
+        await vi.advanceTimersByTimeAsync(500);
+
+        expect(backend.saves).toEqual(outcome === 'disconnect' ? before : [...before, chat('ja')]);
+    });
+
+    it('C22 a hidden unread refresh discovers the id but waits for focus to save the chat once', async () => {
+        backend.on(READ, () => ok('chatV2Conversation', null));
+        await transport.connect(ME);
+        await watchOrder();
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        backend.on(READ, () => ok('chatV2Conversation', conversation()));
+        backend.on('GetChatV2CustomerUnread', () => ok('chatV2CustomerUnread', {
+            items: [{ ...ORDER, conversationId: REMOTE_ID, channel: 'ORDER', unreadCount: 1 }],
+            unreadCount: 1, unreadCountCapped: false,
+        }));
+        ws.signal('chatV2CustomerInbox', 'INBOX');
+        await flush();
+
+        expect(events).toContainEqual(expect.objectContaining({
+            type: 'conversation', conversation: expect.objectContaining({ orderId: ORDER.orderId, remoteId: REMOTE_ID }),
+        }));
+        expect.soft(backend.saves).toEqual([customer('fr')]);
+        visibility.mockReturnValue('visible');
+        await fire('focus');
+        expect(backend.saves.filter(input => input?.['conversationId'])).toEqual([chat('fr')]);
+    });
+
+    it('C22 opening a chat and switching language still save while hidden', async () => {
+        await transport.connect(ME);
+        vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        await watchOrder();
+        expect(backend.saves).toEqual([customer('fr'), chat('fr')]);
+        transport.setLocale('ja');
+        await flush();
+
+        expect(backend.saves).toEqual([customer('fr'), chat('fr'), customer('ja'), chat('ja')]);
+    });
+
+    it.each(['request', 'subscription'])('C23 UNAUTHENTICATED on a %s stops saves until reconnect', async (source) => {
+        // Leave a failed customer save for online to retry if sign-out is ignored.
+        backend.on(SAVE, () => graphqlError('INTERNAL_SERVER_ERROR'));
+        await transport.connect(ME);
+        const order = await transport.openConversation(ORDER);
+        await flush();
+        backend.on(SAVE, () => saved);
+        const unauthorized = graphqlError('UNAUTHENTICATED');
+        if (source === 'request') {
+            const read = backend.handlers.get(READ)!;
+            backend.on(READ, () => unauthorized);
+            await expect(transport.openConversation(ORDER)).rejects.toMatchObject({ reason: 'signedOut' });
+            backend.on(READ, read);
+        }
+        else {
+            ws.active('chatV2CustomerInbox')[0]!.sink.error(unauthorized.errors);
+        }
+        await flush();
+        await fire('online');
+        await fire('focus');
+        transport.watch(order.id);
+        await flush();
+        transport.setLocale('ja');
+        await flush();
+        expect.soft(backend.saves).toEqual([customer('fr')]);
+
+        const probe = deferred();
+        backend.on(CAPS, () => probe.promise);
+        const before = backend.count(SAVE);
+        const connecting = transport.connect(ME);
+        await flush();
+        expect(backend.count(SAVE)).toBe(before);
+        probe.resolve(capabilities());
+        await connecting;
+        await flush();
+
+        expect(backend.saves.slice(before)).toEqual([customer('ja'), chat('ja')]);
+    });
+
+    it('C24 one inbox recovery settles within three new subscriptions despite alternating capabilities', async () => {
+        backend.on(CAPS, () => capabilities(backend.count(CAPS) % 2 === 1));
+        await staff();
+        ws.signal('chatV2Inbox', 'LISTENER_READY');
+        await flush();
+        const inboxes = () => ws.subscriptions.filter(entry => entry.query.includes('chatV2Inbox'));
+        const before = inboxes().length;
+        ws.active('chatV2Inbox')[0]!.sink.complete();
+        await vi.advanceTimersByTimeAsync(5000);
+
+        // Give each replacement one READY. A fourth replacement already exceeds the limit.
+        for (let index = before; index < before + 3 && index < inboxes().length; index++) {
+            inboxes()[index]!.sink.next({ data: { chatV2Inbox: { kind: 'LISTENER_READY' } } });
+            await vi.advanceTimersByTimeAsync(5000);
+        }
+        expect(ws.active('chatV2Inbox')).toHaveLength(1);
+        expect(inboxes().length - before).toBeLessThanOrEqual(3);
+    });
+
+    async function watchSearchResult() {
+        const order = (await transport.listConversationPage(SEARCH)).conversations[0]!;
+        const leave = transport.watch(order.id);
+        await flush();
+        expect(lines().at(-1)).toEqual(FR);
+
+        return leave;
+    }
+
+    it('C25 first inbox READY reloads watched fallback lines once after a missed language switch', async () => {
+        await staff();
+        await watchSearchResult();
+        expect(backend.count(FALLBACK)).toBe(1);
+        backend.on(FALLBACK, () => fallback(JA));
+        ws.signal('chatV2Inbox', 'LISTENER_READY');
+        await flush();
+
+        expect.soft(backend.count(FALLBACK)).toBe(2);
+        expect(lines().at(-1)).toEqual(JA);
+    });
+
+    it('C25 first inbox READY reads only the inbox page with no fallback order watched', async () => {
+        await staff();
+        const leave = await watchSearchResult();
+        leave();
+        const before = backend.calls.length;
+        ws.signal('chatV2Inbox', 'LISTENER_READY');
+        await flush();
+
+        expect(backend.calls.slice(before).map(call => call.operationName)).toEqual([PAGE]);
+    });
+
+    it('C26 reopening an order after leaving reads fresh fallback lines', async () => {
+        backend.on(READ, () => ok('chatV2Conversation', null));
+        await staff();
+        const leave = await watchOrder();
+        expect(lines().at(-1)).toEqual(FR);
+        leave();
+        backend.on(FALLBACK, () => fallback(JA));
+        const reopened = await transport.openConversation(ORDER);
+
+        expect.soft(backend.count(FALLBACK)).toBe(2);
+        expect(reopened.welcomeLines).toEqual(JA);
+    });
+
+    it('C26 openConversation followed by watch still reads the fallback exactly once', async () => {
+        backend.on(READ, () => ok('chatV2Conversation', null));
+        await staff();
+        await watchOrder();
+
+        expect(backend.count(FALLBACK)).toBe(1);
+        expect(lines().at(-1)).toEqual(FR);
+    });
+
+    it('C26 losing fallback support clears stored lines and emits the order without them', async () => {
+        await staff();
+        await watchSearchResult();
+        events.length = 0;
+        backend.on(CAPS, () => capabilities(false));
+        await ws.recoverInbox();
+
+        expect(backend.count(CAPS)).toBeGreaterThan(1);
+        expect.soft(lines()).toContain(undefined);
+        const page = await transport.listConversationPage(SEARCH);
+        expect(page.conversations[0]?.welcomeLines).toBeUndefined();
+    });
 });
