@@ -83,6 +83,11 @@ at the top of the chat in the language the customer last saw it in, shown instea
 own translation and updated live (as TalkJS showed them). Without them the chat keeps its
 translated text.
 
+On a backend that also advertises `welcomeLinesFallback`, the customer's language is recorded even
+with no chat on screen (once per change), and staff opening an Order with no chat yet (unpaid or
+expired Orders have none) get its lines in the customer's last known language, else English, which
+follow the customer's next switch live.
+
 Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps it live with
 `chatV2Inbox`. With backend release 1D, `ChatInbox` also searches every conversation (part of an
 Order code or email, any letter case, from 3 characters) and pages past the newest 50, and

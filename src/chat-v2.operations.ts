@@ -163,6 +163,11 @@ export interface ChatV2Capabilities {
     customerId?: boolean;
     /** Customers set the chat's locale; staff conversations carry `welcomeLines`. Missing on older backends. */
     welcomeLines?: boolean;
+    /**
+     * Customers record their language without a chat; staff read an Order with no chat with
+     * `chatV2StaffWelcomeLines` and get `CUSTOMER_LOCALE` with `customerId` on the inbox. Missing on older backends.
+     */
+    welcomeLinesFallback?: boolean;
 }
 
 /** Staff: Order search over every Order, with or without a chat. */
@@ -210,6 +215,8 @@ export interface ChatV2Signal {
     sequence?: string | null;
     /** `MESSAGE` and `MESSAGE_UPDATED`: the message concerned. */
     messageId?: string | null;
+    /** `CUSTOMER_LOCALE` on the staff inbox: the customer whose language changed. */
+    customerId?: string | null;
 }
 
 const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision doneThroughSequence markDoneAvailable';
@@ -383,6 +390,18 @@ export function withWelcomeLinesConversationField<TResult, TVariables>(op: ChatV
         : op;
 }
 
+/** The same with `welcomeLinesFallback`. An older backend rejects it, so ask with `GET_CAPABILITIES_WELCOME_LINES` next. */
+export const GET_CAPABILITIES_WELCOME_FALLBACK = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesWelcomeFallback', `
+query GetChatV2CapabilitiesWelcomeFallback($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback }
+  }
+}`);
+
 /** The same with `welcomeLines`. An older backend rejects it, so ask with `GET_CAPABILITIES_CUSTOMER_ID` next. */
 export const GET_CAPABILITIES_WELCOME_LINES = operation<
     { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
@@ -455,13 +474,25 @@ mutation MarkChatV2Read($input: Input_MarkChatV2Read!) {
   markChatV2Read(input: $input) { success message result { lastReadSequence } }
 }`);
 
-/** Customers only, on a backend with `capabilities.welcomeLines`: the language the chat is shown in. */
+/**
+ * Customers only, on a backend with `capabilities.welcomeLines`: the language the chat is shown in.
+ * Without `conversationId` (needs `welcomeLinesFallback`) only the customer's last known language.
+ */
 export const SET_CUSTOMER_LOCALE = operation<
     { setChatV2CustomerLocale: ChatV2Response<{ changed: boolean }> },
-    { input: { conversationId: string; locale: string } }
+    { input: { conversationId?: string; locale: string } }
 >('SetChatV2CustomerLocale', `
 mutation SetChatV2CustomerLocale($input: Input_SetChatV2CustomerLocale!) {
   setChatV2CustomerLocale(input: $input) { success message result { changed } }
+}`);
+
+/** Staff only, on a backend with `capabilities.welcomeLinesFallback`: an Order with no chat yet. */
+export const GET_STAFF_WELCOME_LINES = operation<
+    { chatV2StaffWelcomeLines: ChatV2Response<{ customerId?: string | null; lines: string[] } | null> },
+    { input: { audience: ChatV2Audience; orderId: string } }
+>('GetChatV2StaffWelcomeLines', `
+query GetChatV2StaffWelcomeLines($input: Input_ChatV2StaffWelcomeLines!) {
+  chatV2StaffWelcomeLines(input: $input) { success message result { customerId lines } }
 }`);
 
 /** Staff only. `expectedLatestMessageSequence` comes from a fresh conversation read. */
@@ -528,6 +559,15 @@ subscription ChatV2InboxUpdates($audience: E_ChatV2Audience!) {
   chatV2Inbox(audience: $audience) { kind conversationId sequence }
 }`);
 
+/** The same with `customerId`, on a backend with `capabilities.welcomeLinesFallback`. */
+export const INBOX_UPDATES_WITH_CUSTOMER = operation<
+    { chatV2Inbox: ChatV2Signal },
+    { audience: ChatV2Audience }
+>('ChatV2InboxUpdatesWithCustomer', `
+subscription ChatV2InboxUpdatesWithCustomer($audience: E_ChatV2Audience!) {
+  chatV2Inbox(audience: $audience) { kind conversationId sequence customerId }
+}`);
+
 /** Customers only: refetch hints over all their chats, for the unread badge (release 1D). */
 export const CUSTOMER_INBOX_UPDATES = operation<
     { chatV2CustomerInbox: ChatV2Signal },
@@ -548,6 +588,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CAPABILITIES_CUSTOMER_ID,
     INBOX_ORDER_SEARCH,
@@ -561,6 +602,7 @@ export const CHAT_V2_OPERATIONS = [
     SEND_MESSAGE,
     MARK_READ,
     SET_CUSTOMER_LOCALE,
+    GET_STAFF_WELCOME_LINES,
     MARK_DONE,
     CREATE_IMAGE_INTENT,
     COMPLETE_IMAGE_UPLOAD,
@@ -568,4 +610,5 @@ export const CHAT_V2_OPERATIONS = [
     CONVERSATION_UPDATES,
     CONVERSATION_UPDATES_1C,
     INBOX_UPDATES,
+    INBOX_UPDATES_WITH_CUSTOMER,
 ] as const;

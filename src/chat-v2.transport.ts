@@ -50,6 +50,7 @@ import {
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_CUSTOMER_ID,
     GET_CAPABILITIES_FOLLOWERS,
+    GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CONVERSATION,
     GET_CONVERSATION_1D,
@@ -62,8 +63,10 @@ import {
     GET_MESSAGES_BY_IDS,
     GET_CAPABILITIES_ORDER_SEARCH,
     GET_STAFF_CONVERSATION,
+    GET_STAFF_WELCOME_LINES,
     INBOX_ORDER_SEARCH,
     INBOX_UPDATES,
+    INBOX_UPDATES_WITH_CUSTOMER,
     MARK_DONE,
     MARK_READ,
     OPEN_CONVERSATION,
@@ -106,6 +109,8 @@ const CATCH_UP_PAGES = 10;
 const ORIGIN_REFUSED = 4403;
 const INBOX_KEY = '__inbox__';
 const CUSTOMER_INBOX_KEY = '__customer_inbox__';
+/** `recordedLocales` key for the customer's last known language (conversation ids are UUIDs). */
+const CUSTOMER_LOCALE_KEY = '__customer__';
 /** The backend searches from this many characters. */
 const SEARCH_MIN = 3;
 /** Marks a page cursor from `chatV2InboxOrderSearch`, so "load more" asks the query that made it. */
@@ -181,6 +186,8 @@ interface Scope {
     inInbox?: boolean;
     /** `latestMessageSequence` the inbox preview was last read at. */
     previewSequence?: string | undefined;
+    /** Staff, Order with no chat yet: its welcome lines in the customer's last known language. */
+    fallbackWelcome?: { customerId: string | null; lines: string[] } | undefined;
 }
 
 /** Sequences are fixed-width sortable strings (ULID-like); decimal ones are compared as numbers. */
@@ -498,6 +505,8 @@ export class ChatV2Transport implements ChatTransport {
     private hasCustomerId = false;
     /** The backend advertises `welcomeLines`: staff ask for them, customers record their locale. */
     private hasWelcomeLines = false;
+    /** The backend advertises `welcomeLinesFallback`: Orders with no chat get lines, customers record their language without one. */
+    private hasWelcomeLinesFallback = false;
     private locale: string | undefined;
     /** Customers: the locale last recorded per backend conversation id. */
     private readonly recordedLocales = new Map<string, string>();
@@ -540,7 +549,10 @@ export class ChatV2Transport implements ChatTransport {
         // Each is also the availability probe: CHAT_V2_DISABLED rejects here with `chatUnavailable`.
         if (this.isStaff) {
             await this.refreshInbox(this.generation);
-            this.listen(INBOX_KEY, { query: INBOX_UPDATES.query, variables: { audience: this.audience } });
+            this.listen(INBOX_KEY, {
+                query: (this.hasWelcomeLinesFallback ? INBOX_UPDATES_WITH_CUSTOMER : INBOX_UPDATES).query,
+                variables: { audience: this.audience },
+            });
 
             // Upload limits are asked per conversation; any one in the inbox gives the policy.
             const first = [...this.scopes.values()].find(scope => scope.remoteId);
@@ -552,6 +564,7 @@ export class ChatV2Transport implements ChatTransport {
         else {
             const general = this.scopeFor({});
 
+            this.recordCustomerLocale();
             await this.refreshConversation(general);
             await this.loadMediaCapabilities(this.scopeInput(general));
             if (this.customerUnread) {
@@ -571,6 +584,7 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
         this.locale = next;
+        this.recordCustomerLocale();
         this.scopes.forEach(scope => this.recordLocale(scope));
     }
 
@@ -1243,6 +1257,7 @@ export class ChatV2Transport implements ChatTransport {
         this.hasFollowerNames = false;
         this.hasCustomerId = false;
         this.hasWelcomeLines = false;
+        this.hasWelcomeLinesFallback = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1398,6 +1413,7 @@ export class ChatV2Transport implements ChatTransport {
 
     private toConversation(scope: Scope): ChatConversation {
         const { remote } = scope;
+        const welcomeLines = this.isStaff ? (remote ? remote.welcomeLines : scope.fallbackWelcome?.lines) : undefined;
 
         return {
             id: scope.key,
@@ -1421,8 +1437,54 @@ export class ChatV2Transport implements ChatTransport {
             ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
             ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
             ...(this.isStaff && remote?.customerId ? { customerId: remote.customerId } : {}),
-            ...(this.isStaff && remote?.welcomeLines?.length ? { welcomeLines: remote.welcomeLines } : {}),
+            ...(welcomeLines?.length ? { welcomeLines } : {}),
         };
+    }
+
+    /** Customers: the storefront language is their last known one, so staff see it on an Order with no chat yet. Once per change. */
+    private recordCustomerLocale(): void {
+        const { locale } = this;
+
+        if (this.isStaff || !this.hasWelcomeLinesFallback || !locale || !this.me || this.recordedLocales.get(CUSTOMER_LOCALE_KEY) === locale) {
+            return;
+        }
+        this.recordedLocales.set(CUSTOMER_LOCALE_KEY, locale);
+        void this.request(SET_CUSTOMER_LOCALE, { input: { locale } })
+            .then(data => this.unwrap(data.setChatV2CustomerLocale))
+            .catch(() => {
+                if (this.recordedLocales.get(CUSTOMER_LOCALE_KEY) === locale) {
+                    this.recordedLocales.delete(CUSTOMER_LOCALE_KEY);
+                }
+            });
+    }
+
+    /** Staff: an Order with no chat yet shows its welcome lines in the customer's last known language. */
+    private async loadFallbackWelcome(scope: Scope): Promise<void> {
+        if (!this.isStaff || !this.hasWelcomeLinesFallback || !scope.orderId || scope.remote) {
+            return;
+        }
+
+        const generation = this.generation;
+        const data = await this.request(GET_STAFF_WELCOME_LINES, { input: { audience: this.audience, orderId: scope.orderId } });
+        const result = this.unwrapNullable(data.chatV2StaffWelcomeLines);
+
+        if (generation !== this.generation || scope.remote) {
+            return;
+        }
+        scope.fallbackWelcome = result ? { customerId: result.customerId ?? null, lines: result.lines } : undefined;
+        this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+    }
+
+    /** Staff: the customer's language changed; reload the welcome lines of their chats on screen. */
+    private refreshCustomerWelcome(customerId: string): void {
+        this.scopes.forEach((scope) => {
+            if (!this.watchers.get(scope.key)) {
+                return;
+            }
+            if (scope.remote ? scope.remote.customerId === customerId : scope.fallbackWelcome?.customerId === customerId) {
+                void (scope.remote ? this.refreshConversation(scope) : this.loadFallbackWelcome(scope)).catch(() => undefined);
+            }
+        });
     }
 
     /** Customers: a chat on screen records the locale it is shown in, once per change, so staff see its welcome lines in it. */
@@ -1454,6 +1516,10 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
         this.applyRemote(scope, remote);
+        if (!remote) {
+            // Without its lines the window shows the client's own, in the staff language.
+            await this.loadFallbackWelcome(scope).catch(() => undefined);
+        }
     }
 
     /** Staff: the newest page of the shared inbox. */
@@ -1701,7 +1767,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `welcomeLinesFallback`, then `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
     /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
     private recheckCapabilities(): Promise<void> {
@@ -1719,6 +1785,7 @@ export class ChatV2Transport implements ChatTransport {
         this.hasFollowerNames = false;
         this.hasCustomerId = false;
         this.hasWelcomeLines = false;
+        this.hasWelcomeLinesFallback = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1728,7 +1795,13 @@ export class ChatV2Transport implements ChatTransport {
                     try {
                         try {
                             try {
-                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } })).chatV2Capabilities);
+                                try {
+                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } })).chatV2Capabilities);
+                                    this.hasWelcomeLinesFallback = !!result?.welcomeLinesFallback;
+                                }
+                                catch {
+                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } })).chatV2Capabilities);
+                                }
                                 this.hasWelcomeLines = !!result?.welcomeLines;
                             }
                             catch {
@@ -1860,6 +1933,14 @@ export class ChatV2Transport implements ChatTransport {
                 // A reaction changed: reload that message only, without paging or scrolling.
                 if (signal?.kind === 'MESSAGE_UPDATED' && signal.messageId) {
                     void this.refreshMessage(key, signal.messageId);
+
+                    return;
+                }
+                // The customer's last known language changed: only their chats on screen reload, not the inbox.
+                if (key === INBOX_KEY && signal?.kind === 'CUSTOMER_LOCALE') {
+                    if (signal.customerId) {
+                        this.refreshCustomerWelcome(signal.customerId);
+                    }
 
                     return;
                 }
