@@ -25,7 +25,7 @@ export type ChatV2Audience = typeof CHAT_V2_AUDIENCE[keyof typeof CHAT_V2_AUDIEN
 export type ChatV2Channel = 'GENERAL' | 'ORDER';
 export type ChatV2AuthorKind = 'AGENT' | 'CUSTOMER' | 'SYSTEM';
 export type ChatV2SendResultKind = 'CREATED' | 'REPLAYED' | 'CONTENT_REMOVED';
-export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' | 'READ_STATE' | 'PEER_READ' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
+export type ChatV2SignalKind = 'LISTENER_READY' | 'MESSAGE' | 'MESSAGE_UPDATED' | 'READ_STATE' | 'PEER_READ' | 'CUSTOMER_LOCALE' | 'DONE' | 'FOLLOW' | 'INBOX' | 'NEW_NOTICE';
 export type ChatV2InboxFilter = 'ALL' | 'FOLLOWING';
 export type ChatV2DoneResultKind = 'COMPLETED' | 'REPLAYED' | 'UNCHANGED';
 export type ChatV2ImageFormat = 'JPEG' | 'PNG' | 'WEBP';
@@ -92,6 +92,8 @@ export interface ChatV2Conversation {
     orderCode?: string | null;
     /** Staff only: the customer's user id. Asked for only when `capabilities.customerId` is true. */
     customerId?: string | null;
+    /** Staff only: the welcome lines in the customer's language. Asked for only when `capabilities.welcomeLines` is true. */
+    welcomeLines?: string[] | null;
 }
 
 export interface ChatV2Attachment {
@@ -159,6 +161,8 @@ export interface ChatV2Capabilities {
     inboxOrderSearch?: boolean;
     /** Staff conversations carry `customerId`. Missing on older backends. */
     customerId?: boolean;
+    /** Customers set the chat's locale; staff conversations carry `welcomeLines`. Missing on older backends. */
+    welcomeLines?: boolean;
 }
 
 /** Staff: Order search over every Order, with or without a chat. */
@@ -372,6 +376,25 @@ query GetChatV2CapabilitiesOrderSearch($input: Input_ChatV2Capabilities!) {
   }
 }`);
 
+/** Added to conversation queries only when the backend advertises `capabilities.welcomeLines`. */
+export function withWelcomeLinesConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence welcomeLines') }
+        : op;
+}
+
+/** The same with `welcomeLines`. An older backend rejects it, so ask with `GET_CAPABILITIES_CUSTOMER_ID` next. */
+export const GET_CAPABILITIES_WELCOME_LINES = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesWelcomeLines', `
+query GetChatV2CapabilitiesWelcomeLines($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines }
+  }
+}`);
+
 /** The same with `customerId`. An older backend rejects it, so ask with `GET_CAPABILITIES_ORDER_SEARCH` next. */
 export const GET_CAPABILITIES_CUSTOMER_ID = operation<
     { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
@@ -430,6 +453,15 @@ export const MARK_READ = operation<
 >('MarkChatV2Read', `
 mutation MarkChatV2Read($input: Input_MarkChatV2Read!) {
   markChatV2Read(input: $input) { success message result { lastReadSequence } }
+}`);
+
+/** Customers only, on a backend with `capabilities.welcomeLines`: the language the chat is shown in. */
+export const SET_CUSTOMER_LOCALE = operation<
+    { setChatV2CustomerLocale: ChatV2Response<{ changed: boolean }> },
+    { input: { conversationId: string; locale: string } }
+>('SetChatV2CustomerLocale', `
+mutation SetChatV2CustomerLocale($input: Input_SetChatV2CustomerLocale!) {
+  setChatV2CustomerLocale(input: $input) { success message result { changed } }
 }`);
 
 /** Staff only. `expectedLatestMessageSequence` comes from a fresh conversation read. */
@@ -516,6 +548,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_WELCOME_LINES,
     GET_CAPABILITIES_CUSTOMER_ID,
     INBOX_ORDER_SEARCH,
     CUSTOMER_INBOX_UPDATES,
@@ -527,6 +560,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_MEDIA_CAPABILITIES,
     SEND_MESSAGE,
     MARK_READ,
+    SET_CUSTOMER_LOCALE,
     MARK_DONE,
     CREATE_IMAGE_INTENT,
     COMPLETE_IMAGE_UPLOAD,

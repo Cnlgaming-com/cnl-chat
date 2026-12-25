@@ -50,6 +50,7 @@ import {
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_CUSTOMER_ID,
     GET_CAPABILITIES_FOLLOWERS,
+    GET_CAPABILITIES_WELCOME_LINES,
     GET_CONVERSATION,
     GET_CONVERSATION_1D,
     GET_CONVERSATIONS,
@@ -67,8 +68,10 @@ import {
     MARK_READ,
     OPEN_CONVERSATION,
     SEND_MESSAGE,
+    SET_CUSTOMER_LOCALE,
     SET_REACTION,
     withCustomerIdConversationField,
+    withWelcomeLinesConversationField,
     withFollowerConversationFields,
 } from './chat-v2.operations.ts';
 
@@ -265,6 +268,12 @@ export interface ChatV2TransportOptions {
     supportTeamName?: string;
     /** Names a conversation. Return `undefined` for the default: the order code, or `peerName`. */
     conversationTitle?: (info: ChatV2ConversationInfo) => string | undefined;
+    /**
+     * Customers: the storefront content locale (`ru`, `sp` …); change it with `setLocale`. On a backend
+     * that advertises `welcomeLines`, each chat on screen records it, so staff see that chat's welcome
+     * lines in the customer's language, live, as with TalkJS.
+     */
+    locale?: string;
     fetch?: typeof fetch;
     createWsClient?: (options: ClientOptions) => ChatV2WsClient;
     /**
@@ -487,6 +496,11 @@ export class ChatV2Transport implements ChatTransport {
     private hasFollowerNames = false;
     /** Staff: the backend advertises `customerId`, so conversation queries ask for it. */
     private hasCustomerId = false;
+    /** The backend advertises `welcomeLines`: staff ask for them, customers record their locale. */
+    private hasWelcomeLines = false;
+    private locale: string | undefined;
+    /** Customers: the locale last recorded per backend conversation id. */
+    private readonly recordedLocales = new Map<string, string>();
     private staffStart = false;
     private customerUnread = false;
     /** Staff: the Order tab searches with `chatV2InboxOrderSearch`, which finds Orders without a chat too. */
@@ -503,6 +517,7 @@ export class ChatV2Transport implements ChatTransport {
         this.supportTeamName = options.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
         this.peer = { id: PEER_ID, name: options.peerName ?? (this.isStaff ? 'Customer' : 'Support') };
         this.conversationTitle = options.conversationTitle;
+        this.locale = options.locale?.trim() || undefined;
         this.options = {
             graphqlUrl: options.graphqlUrl,
             graphqlWsUrl: options.graphqlWsUrl,
@@ -546,6 +561,17 @@ export class ChatV2Transport implements ChatTransport {
         }
         this.listenToWindow();
         this.emit({ type: 'connection', status: 'connected' });
+    }
+
+    /** Customers: the storefront switched language. Chats on screen record it at once; others when next shown. */
+    setLocale(locale: string | undefined): void {
+        const next = locale?.trim() || undefined;
+
+        if (next === this.locale) {
+            return;
+        }
+        this.locale = next;
+        this.scopes.forEach(scope => this.recordLocale(scope));
     }
 
     disconnect(): void {
@@ -929,6 +955,7 @@ export class ChatV2Transport implements ChatTransport {
 
         if (scope) {
             this.ensureLive(scope);
+            this.recordLocale(scope);
         }
 
         let released = false;
@@ -1158,6 +1185,7 @@ export class ChatV2Transport implements ChatTransport {
         if (remote?.id) {
             scope.remoteId = remote.id;
             this.ensureLive(scope);
+            this.recordLocale(scope);
         }
         this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
         if (remote?.peerLastReadSequence && isAfter(remote.peerLastReadSequence, previousRead ?? undefined)) {
@@ -1209,10 +1237,12 @@ export class ChatV2Transport implements ChatTransport {
         this.baselined.clear();
         this.refreshing.clear();
         this.mediaLoaded = false;
+        this.recordedLocales.clear();
         this.has1C = false;
         this.has1D = false;
         this.hasFollowerNames = false;
         this.hasCustomerId = false;
+        this.hasWelcomeLines = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1360,7 +1390,8 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     private withConversationFields<TResult, TVariables>(operation: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
-        const withCustomerId = this.hasCustomerId ? withCustomerIdConversationField(operation) : operation;
+        const withWelcomeLines = this.isStaff && this.hasWelcomeLines ? withWelcomeLinesConversationField(operation) : operation;
+        const withCustomerId = this.hasCustomerId ? withCustomerIdConversationField(withWelcomeLines) : withWelcomeLines;
 
         return this.hasFollowerNames ? withFollowerConversationFields(withCustomerId) : withCustomerId;
     }
@@ -1390,7 +1421,28 @@ export class ChatV2Transport implements ChatTransport {
             ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
             ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
             ...(this.isStaff && remote?.customerId ? { customerId: remote.customerId } : {}),
+            ...(this.isStaff && remote?.welcomeLines?.length ? { welcomeLines: remote.welcomeLines } : {}),
         };
+    }
+
+    /** Customers: a chat on screen records the locale it is shown in, once per change, so staff see its welcome lines in it. */
+    private recordLocale(scope: Scope): void {
+        const { locale } = this;
+        const remoteId = scope.remoteId;
+
+        if (this.isStaff || !this.hasWelcomeLines || !locale || !remoteId || !this.watchers.get(scope.key)
+            || this.recordedLocales.get(remoteId) === locale) {
+            return;
+        }
+        this.recordedLocales.set(remoteId, locale);
+        void this.request(SET_CUSTOMER_LOCALE, { input: { conversationId: remoteId, locale } })
+            .then(data => this.unwrap(data.setChatV2CustomerLocale))
+            .catch(() => {
+                // Forget it so the next view or language switch tries again.
+                if (this.recordedLocales.get(remoteId) === locale) {
+                    this.recordedLocales.delete(remoteId);
+                }
+            });
     }
 
     private async refreshConversation(scope: Scope): Promise<void> {
@@ -1649,7 +1701,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
     /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
     private recheckCapabilities(): Promise<void> {
@@ -1666,6 +1718,7 @@ export class ChatV2Transport implements ChatTransport {
         this.has1D = false;
         this.hasFollowerNames = false;
         this.hasCustomerId = false;
+        this.hasWelcomeLines = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1674,7 +1727,13 @@ export class ChatV2Transport implements ChatTransport {
                 try {
                     try {
                         try {
-                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } })).chatV2Capabilities);
+                            try {
+                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } })).chatV2Capabilities);
+                                this.hasWelcomeLines = !!result?.welcomeLines;
+                            }
+                            catch {
+                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } })).chatV2Capabilities);
+                            }
                             this.hasCustomerId = this.isStaff && !!result?.customerId;
                         }
                         catch {
@@ -1804,8 +1863,9 @@ export class ChatV2Transport implements ChatTransport {
 
                     return;
                 }
-                // The other side read: reload the conversation only. DONE and FOLLOW take the full refresh below.
-                if (signal?.kind === 'PEER_READ') {
+                // The other side read, or the customer showed the chat in another language: reload the
+                // conversation only. DONE and FOLLOW take the full refresh below.
+                if (signal?.kind === 'PEER_READ' || signal?.kind === 'CUSTOMER_LOCALE') {
                     const scope = this.scopes.get(key);
 
                     if (scope) {
