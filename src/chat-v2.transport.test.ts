@@ -562,7 +562,7 @@ describe('ChatV2Transport', () => {
             expect(backend.last('MarkChatV2Read').variables.input).toEqual({ audience: 'CUSTOMER', conversationId: REMOTE_ID, sequence: 's2' });
         });
 
-        it('records the locale of a chat on screen once per change, only when the backend advertises welcomeLines', async () => {
+        it('records the locale of a chat on every view and change, only when the backend advertises welcomeLines', async () => {
             const welcomeCapabilities = () => ok('chatV2Capabilities', {
                 reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true,
             });
@@ -594,7 +594,8 @@ describe('ChatV2Transport', () => {
             release = transport.watch(general);
             await transport.openConversation({});
             await flush();
-            expect(recorded()).toHaveLength(1);
+            // Shown again: saved again, since another tab may have saved its own language meanwhile.
+            expect(recorded()).toEqual([{ conversationId: REMOTE_ID, locale: 'ru' }, { conversationId: REMOTE_ID, locale: 'ru' }]);
 
             transport.setLocale('sp');
             await flush();
@@ -602,19 +603,19 @@ describe('ChatV2Transport', () => {
             release();
             transport.setLocale('ja');
             await flush();
-            expect(recorded()).toHaveLength(2);
+            expect(recorded()).toHaveLength(3);
             release = transport.watch(general);
             await flush();
             expect(recorded().at(-1)).toEqual({ conversationId: REMOTE_ID, locale: 'ja' });
 
-            // A failed record is tried again when the chat is next shown or reloaded, never twice after a success.
+            // A busy backend is asked again, and the next view saves once more.
             failures = 1;
             transport.setLocale('ko');
             await flush();
             release();
             transport.watch(general);
             await flush();
-            expect(recorded().slice(3)).toEqual([{ conversationId: REMOTE_ID, locale: 'ko' }, { conversationId: REMOTE_ID, locale: 'ko' }]);
+            expect(recorded().slice(4)).toEqual(Array.from({ length: 3 }, () => ({ conversationId: REMOTE_ID, locale: 'ko' })));
             expect(backend.calls.some(call => call.operationName === 'MarkChatV2Read' || call.operationName === 'SendChatV2Message')).toBe(false);
         });
 

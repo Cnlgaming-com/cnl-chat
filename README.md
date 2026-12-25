@@ -77,16 +77,21 @@ const transport = createChatV2Transport({
 </ChatProvider>
 ```
 
-On a backend that advertises `welcomeLines`, a customer's chat on screen records `locale` when it is
-shown and after each `setLocale`, and staff conversations carry `welcomeLines`: the automated lines
-at the top of the chat in the language the customer last saw it in, shown instead of the staff app's
-own translation and updated live (as TalkJS showed them). Without them the chat keeps its
-translated text.
+On a backend that advertises `welcomeLines`, a customer's chat saves `locale` each time it comes on
+screen, after each `setLocale` while it is there, when the window gets focus, and once when it is
+created while on screen (its first message; on focus if the page is in the background). So the
+latest view wins, also between tabs, as with TalkJS. Staff conversations carry `welcomeLines`: the
+automated lines at the top of the chat in the language the customer last saw it in, shown instead of
+the staff app's own translation and updated live. Without them the chat keeps its translated text.
 
-On a backend that also advertises `welcomeLinesFallback`, the customer's language is recorded even
-with no chat on screen (once per change), and staff opening an Order with no chat yet (unpaid or
-expired Orders have none) get its lines in the customer's last known language, else English, which
-follow the customer's next switch live.
+On a backend that also advertises `welcomeLinesFallback`, the customer's language is saved even with
+no chat on screen: on connect, after each `setLocale` and when the window gets focus. Staff opening an
+Order with no chat yet (unpaid or expired Orders have none) get its lines in the customer's last known
+language, else English, which follow the customer's next switch live.
+
+A save that fails is retried like a read. If it still fails, the next view, switch or focus tries
+again, and so does a reconnect while the page is visible (a page in the background never overwrites a
+later view in another tab). After `QUOTA_EXCEEDED` nothing is sent for that chat for 60 seconds.
 
 Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps it live with
 `chatV2Inbox`. With backend release 1D, `ChatInbox` also searches every conversation (part of an
