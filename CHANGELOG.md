@@ -13,7 +13,7 @@
 - **Staff see the lines of an Order with no chat when they open it from search**, and the lines reload
   on focus, on coming back online and after a dropped connection. A language switch while they first
   load is no longer missed.
-- **Older answers no longer replace newer ones.** A slow inbox page or search can't bring back a
+- **Older welcome lines no longer replace newer ones.** A slow inbox page or search can't bring back a
   conversation's earlier welcome lines, and one language switch reloads the chat at most twice, never
   in parallel.
 - **Reconnecting is safer.** `disconnect` during `connect` stops it, connecting again as the same user

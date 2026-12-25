@@ -79,10 +79,10 @@ const transport = createChatV2Transport({
 
 On a backend that advertises `welcomeLines`, a customer's chat saves `locale` each time it comes on
 screen, after each `setLocale` while it is there, when the window gets focus, and once when it is
-created while on screen (its first message). So the latest view wins, also between tabs, as with TalkJS. Staff conversations
-carry `welcomeLines`: the automated lines at the top of the chat in the language the customer last
-saw it in, shown instead of the staff app's own translation and updated live. Without them the chat
-keeps its translated text.
+created while on screen (its first message; on focus if the page is in the background). So the
+latest view wins, also between tabs, as with TalkJS. Staff conversations carry `welcomeLines`: the
+automated lines at the top of the chat in the language the customer last saw it in, shown instead of
+the staff app's own translation and updated live. Without them the chat keeps its translated text.
 
 On a backend that also advertises `welcomeLinesFallback`, the customer's language is saved even with
 no chat on screen: on connect, after each `setLocale` and when the window gets focus. Staff opening an
