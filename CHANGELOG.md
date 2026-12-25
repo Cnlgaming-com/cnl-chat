@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.16 - 2026-12-25
+
+- **More room between lines of text.** Lines of a message sit 22.75px apart (was 19.25px, for 14px text).
+- **More room under a photo or file.** Text sent with an attachment sits 12px below it (was 8px).
+
 ## 0.7.15 - 2026-12-25
 
 - **More room between messages sent in a row.** Classic look: consecutive messages from one person sit

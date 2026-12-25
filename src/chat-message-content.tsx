@@ -32,7 +32,7 @@ function Highlighted({ text, query }: { text: string; query?: string | undefined
 
 export function ChatMessageText({ text, query }: { text: string; query?: string | undefined }) {
     return (
-        <span className="whitespace-pre-wrap wrap-anywhere">
+        <span className="leading-relaxed whitespace-pre-wrap wrap-anywhere">
             {tokenizeText(text).map((token, index) => (
                 token.type === 'link'
                     ? (
@@ -277,7 +277,7 @@ export function ChatMessageContent({ message, query }: ChatMessageContentProps) 
             {message.kind === 'location' && location && <ChatLocationCard {...location} />}
             {isUploading && <UploadProgress percent={uploadProgress} />}
             {message.text && (images.length > 0 || files.length > 0
-                ? <div className="mt-2"><ChatMessageText text={message.text} query={query} /></div>
+                ? <div className="mt-3"><ChatMessageText text={message.text} query={query} /></div>
                 : <ChatMessageText text={message.text} query={query} />)}
         </>
     );
