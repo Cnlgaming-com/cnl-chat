@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.19 - 2026-12-25
+
+- **An Order with no chat shows staff its welcome lines in the customer's language too.** On a
+  backend that answers `chatV2Capabilities.welcomeLinesFallback`, the customer transport records the
+  storefront language with `setChatV2CustomerLocale({ locale })` on connect and on every
+  `setLocale` (once per change), with or without a chat on screen. When staff open an Order that has
+  no chat yet (unpaid or expired Orders have none), the transport reads `chatV2StaffWelcomeLines`,
+  so `ChatConversation.welcomeLines` holds the lines in the customer's last known language (English
+  when none is known), and a `CUSTOMER_LOCALE` hint on the staff inbox for that customer reloads them
+  live without refreshing the inbox. Older backends keep the 0.7.18 behaviour (the capability probe
+  falls back to `welcomeLines`).
+
 ## 0.7.18 - 2026-12-25
 
 - **Staff see the welcome lines in the customer's language, live, as with TalkJS.** New transport
