@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.15 - 2026-12-25
+
+- **More room between messages sent in a row.** Classic look: consecutive messages from one person sit
+  10px apart (was 6px), so each bubble reads on its own.
+- **Wider bubbles on phones.** Below 640px a bubble may take 85% of the row (was 78%), and in the classic
+  look the messages' side padding is 8px (was 16px), so short sentences no longer break into three
+  lines. Wider screens are unchanged.
+- **Space between a photo or file and its text.** Text sent with an attachment sits 8px below it; it
+  used to touch the bottom edge of the image.
+
 ## 0.7.14 - 2026-12-24
 
 - **The message toolbar no longer covers the sender's name.** The react / reply / more buttons that
