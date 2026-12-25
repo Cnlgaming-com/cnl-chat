@@ -1001,6 +1001,45 @@ describe('Order and General chat display', () => {
         return t;
     }
 
+    it('shows the backend welcome lines (the customer\'s language) instead of its own, and its own text without them', async () => {
+        const orderConv: ChatConversation = {
+            id: 'ORDER-1',
+            kind: 'order',
+            title: 'CNL-100',
+            orderCode: 'CNL-100',
+            participants: [ME, { id: 'cust-1', name: 'Customer Jane' }],
+            unreadCount: 0,
+            updatedAt: '2026-12-18T00:00:00.000Z',
+        };
+        const message = makeMessage('m-1', { conversationId: 'ORDER-1', text: 'Hello' });
+        const withLines = setupTransport({
+            isStaff: true,
+            conversation: { ...orderConv, welcomeLines: ['Заказ создан: CNL-100.', 'Мы получили ваш заказ.'] },
+            messages: [message],
+        });
+        const { unmount } = render(
+            <ChatProvider transport={withLines} me={ME} appearance="classic">
+                <ChatBox orderId="1" orderCode="CNL-100" />
+            </ChatProvider>,
+        );
+
+        expect(await screen.findByText('Заказ создан: CNL-100.')).toBeTruthy();
+        expect(screen.getByText('Мы получили ваш заказ.')).toBeTruthy();
+        expect(screen.queryByText('Your order was created: CNL-100.')).toBeNull();
+        unmount();
+        withLines.disconnect();
+
+        const without = setupTransport({ isStaff: true, conversation: orderConv, messages: [message] });
+        render(
+            <ChatProvider transport={without} me={ME} appearance="classic">
+                <ChatBox orderId="1" orderCode="CNL-100" />
+            </ChatProvider>,
+        );
+
+        expect(await screen.findByText('Your order was created: CNL-100.')).toBeTruthy();
+        without.disconnect();
+    });
+
     it('renders team avatar ("CS", ignoring own avatar URL) with real name for staff messages in Order chats on both sides, while customer messages and optimistic messages follow role rules', async () => {
         const orderConv: ChatConversation = {
             id: 'ORDER-1',

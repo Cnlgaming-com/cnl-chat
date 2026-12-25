@@ -50,6 +50,7 @@ import {
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_CUSTOMER_ID,
     GET_CAPABILITIES_FOLLOWERS,
+    GET_CAPABILITIES_WELCOME_LINES,
     GET_CONVERSATION,
     GET_CONVERSATION_1D,
     GET_CONVERSATIONS,
@@ -69,6 +70,7 @@ import {
     SEND_MESSAGE,
     SET_REACTION,
     withCustomerIdConversationField,
+    withWelcomeLinesConversationField,
     withFollowerConversationFields,
 } from './chat-v2.operations.ts';
 
@@ -265,6 +267,12 @@ export interface ChatV2TransportOptions {
     supportTeamName?: string;
     /** Names a conversation. Return `undefined` for the default: the order code, or `peerName`. */
     conversationTitle?: (info: ChatV2ConversationInfo) => string | undefined;
+    /**
+     * Customers: the storefront content locale (`ru`, `sp` …), or a function returning the current one
+     * so a language switch needs no new transport. Sent with messages and read marks on a backend that
+     * advertises `welcomeLines`, so staff see the welcome lines in the customer's language.
+     */
+    locale?: string | (() => string | undefined);
     fetch?: typeof fetch;
     createWsClient?: (options: ClientOptions) => ChatV2WsClient;
     /**
@@ -487,6 +495,9 @@ export class ChatV2Transport implements ChatTransport {
     private hasFollowerNames = false;
     /** Staff: the backend advertises `customerId`, so conversation queries ask for it. */
     private hasCustomerId = false;
+    /** The backend advertises `welcomeLines`: staff ask for them, customers send their locale. */
+    private hasWelcomeLines = false;
+    private readonly locale: ChatV2TransportOptions['locale'];
     private staffStart = false;
     private customerUnread = false;
     /** Staff: the Order tab searches with `chatV2InboxOrderSearch`, which finds Orders without a chat too. */
@@ -503,6 +514,7 @@ export class ChatV2Transport implements ChatTransport {
         this.supportTeamName = options.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
         this.peer = { id: PEER_ID, name: options.peerName ?? (this.isStaff ? 'Customer' : 'Support') };
         this.conversationTitle = options.conversationTitle;
+        this.locale = options.locale;
         this.options = {
             graphqlUrl: options.graphqlUrl,
             graphqlWsUrl: options.graphqlWsUrl,
@@ -691,6 +703,7 @@ export class ChatV2Transport implements ChatTransport {
                 text: draft.text,
                 attachmentIds: images.flatMap(image => (image.id ? [image.id] : [])),
                 ...(replyToId ? { replyToMessageId: replyToId } : {}),
+                ...this.localeInput(),
             },
         }, { write: true });
         const result = this.unwrap(data.sendChatV2Message);
@@ -793,7 +806,7 @@ export class ChatV2Transport implements ChatTransport {
 
         // "Read up to this sequence" is set-style: repeating it is safe, so a busy answer is retried.
         await this.request(MARK_READ, {
-            input: { audience: this.audience, conversationId: scope.remoteId, sequence: upTo.sequence },
+            input: { audience: this.audience, conversationId: scope.remoteId, sequence: upTo.sequence, ...this.localeInput() },
         }, { idempotent: true });
         await this.refreshConversation(scope);
         if (this.customerUnread) {
@@ -1213,6 +1226,7 @@ export class ChatV2Transport implements ChatTransport {
         this.has1D = false;
         this.hasFollowerNames = false;
         this.hasCustomerId = false;
+        this.hasWelcomeLines = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1360,7 +1374,8 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     private withConversationFields<TResult, TVariables>(operation: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
-        const withCustomerId = this.hasCustomerId ? withCustomerIdConversationField(operation) : operation;
+        const withWelcomeLines = this.isStaff && this.hasWelcomeLines ? withWelcomeLinesConversationField(operation) : operation;
+        const withCustomerId = this.hasCustomerId ? withCustomerIdConversationField(withWelcomeLines) : withWelcomeLines;
 
         return this.hasFollowerNames ? withFollowerConversationFields(withCustomerId) : withCustomerId;
     }
@@ -1390,7 +1405,18 @@ export class ChatV2Transport implements ChatTransport {
             ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
             ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
             ...(this.isStaff && remote?.customerId ? { customerId: remote.customerId } : {}),
+            ...(this.isStaff && remote?.welcomeLines?.length ? { welcomeLines: remote.welcomeLines } : {}),
         };
+    }
+
+    /** Customers on a backend with `welcomeLines`: the storefront locale, so staff see the welcome lines in it. */
+    private localeInput(): { locale?: string } {
+        if (this.isStaff || !this.hasWelcomeLines) {
+            return {};
+        }
+        const locale = (typeof this.locale === 'function' ? this.locale() : this.locale)?.trim();
+
+        return locale ? { locale } : {};
     }
 
     private async refreshConversation(scope: Scope): Promise<void> {
@@ -1649,7 +1675,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      */
     /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
     private recheckCapabilities(): Promise<void> {
@@ -1666,6 +1692,7 @@ export class ChatV2Transport implements ChatTransport {
         this.has1D = false;
         this.hasFollowerNames = false;
         this.hasCustomerId = false;
+        this.hasWelcomeLines = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1674,7 +1701,13 @@ export class ChatV2Transport implements ChatTransport {
                 try {
                     try {
                         try {
-                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } })).chatV2Capabilities);
+                            try {
+                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } })).chatV2Capabilities);
+                                this.hasWelcomeLines = !!result?.welcomeLines;
+                            }
+                            catch {
+                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } })).chatV2Capabilities);
+                            }
                             this.hasCustomerId = this.isStaff && !!result?.customerId;
                         }
                         catch {

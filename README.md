@@ -51,6 +51,7 @@ const transport = createChatV2Transport({
     graphqlWsUrl: `${API_WS}/graphql`,
     apiOrigin: API,
     peerName: t('chat.support'), // shown for support when the backend has no name
+    locale: () => contentLocale, // e.g. 'ru' (or a fixed string): staff then see the welcome lines in the customer's language
 });
 
 <ChatProvider transport={transport} me={user ? { id: user.id, name: user.fullName } : null} translate={translate} loginPrompt={<LoginForm />}>
@@ -75,6 +76,11 @@ const transport = createChatV2Transport({
     <ChatBox orderId={order.id} orderCode={order.code} customerName={order.customerName} />
 </ChatProvider>
 ```
+
+On a backend that advertises `welcomeLines`, the customer's `locale` goes with each message and
+read mark, and staff conversations carry `welcomeLines`: the automated lines at the top of the chat
+in the customer's language, shown instead of the staff app's own translation (as TalkJS showed
+them). Without them the chat keeps its translated text.
 
 Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps it live with
 `chatV2Inbox`. With backend release 1D, `ChatInbox` also searches every conversation (part of an

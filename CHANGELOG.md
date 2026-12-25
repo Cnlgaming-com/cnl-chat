@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Staff see the welcome lines in the customer's language, as with TalkJS.** New transport option
+  `locale` (the storefront content locale, e.g. `ru`, or a function returning the current one so a
+  language switch needs no new transport): on a backend that answers
+  `chatV2Capabilities.welcomeLines`, a customer's messages and read marks carry it, and the backend
+  records it on the conversation. Staff conversation queries then ask for `welcomeLines` and
+  `ChatConversation.welcomeLines` holds the automated lines at the top of the chat ("Order Created:
+  ORDER-... .", the order-support sentence, or the General welcome) in that language; the chat shows
+  them instead of the staff app's own translation. Older backends, chats with no recorded language
+  and customers keep the translated text (the capability probe falls back to `customerId`, then the
+  earlier flags).
+
 ## 0.7.17 - 2026-12-25
 
 - **Long names stay inside the bubble.** A sender's name with one very long part (a username, say) ran

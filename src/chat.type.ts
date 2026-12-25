@@ -192,6 +192,8 @@ export interface ChatConversation {
     following?: boolean;
     /** Staff: the customer's user id. Undefined when the backend does not supply it. */
     customerId?: string;
+    /** Staff: the welcome lines the customer saw, in their language. Undefined until the backend has recorded it. */
+    welcomeLines?: string[];
     /** Staff: Mark done is available now. */
     markDoneAvailable?: boolean;
 }

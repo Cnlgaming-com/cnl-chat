@@ -92,6 +92,8 @@ export interface ChatV2Conversation {
     orderCode?: string | null;
     /** Staff only: the customer's user id. Asked for only when `capabilities.customerId` is true. */
     customerId?: string | null;
+    /** Staff only: the welcome lines in the customer's language. Asked for only when `capabilities.welcomeLines` is true. */
+    welcomeLines?: string[] | null;
 }
 
 export interface ChatV2Attachment {
@@ -159,6 +161,8 @@ export interface ChatV2Capabilities {
     inboxOrderSearch?: boolean;
     /** Staff conversations carry `customerId`. Missing on older backends. */
     customerId?: boolean;
+    /** Customers may send `locale`; staff conversations carry `welcomeLines`. Missing on older backends. */
+    welcomeLines?: boolean;
 }
 
 /** Staff: Order search over every Order, with or without a chat. */
@@ -372,6 +376,25 @@ query GetChatV2CapabilitiesOrderSearch($input: Input_ChatV2Capabilities!) {
   }
 }`);
 
+/** Added to conversation queries only when the backend advertises `capabilities.welcomeLines`. */
+export function withWelcomeLinesConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence welcomeLines') }
+        : op;
+}
+
+/** The same with `welcomeLines`. An older backend rejects it, so ask with `GET_CAPABILITIES_CUSTOMER_ID` next. */
+export const GET_CAPABILITIES_WELCOME_LINES = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesWelcomeLines', `
+query GetChatV2CapabilitiesWelcomeLines($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines }
+  }
+}`);
+
 /** The same with `customerId`. An older backend rejects it, so ask with `GET_CAPABILITIES_ORDER_SEARCH` next. */
 export const GET_CAPABILITIES_CUSTOMER_ID = operation<
     { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
@@ -418,7 +441,7 @@ query GetChatV2MediaCapabilities($input: Input_ChatV2Scope!) {
 
 export const SEND_MESSAGE = operation<
     { sendChatV2Message: ChatV2Response<{ kind: ChatV2SendResultKind; conversationId: string; messageId: string; sequence: string; sentAt: string }> },
-    { input: ChatV2ScopeInput & { sendKey: string; text: string; attachmentIds: string[]; replyToMessageId?: string } }
+    { input: ChatV2ScopeInput & { sendKey: string; text: string; attachmentIds: string[]; replyToMessageId?: string; locale?: string } }
 >('SendChatV2Message', `
 mutation SendChatV2Message($input: Input_SendChatV2Message!) {
   sendChatV2Message(input: $input) { success message result { kind conversationId messageId sequence sentAt } }
@@ -426,7 +449,7 @@ mutation SendChatV2Message($input: Input_SendChatV2Message!) {
 
 export const MARK_READ = operation<
     { markChatV2Read: ChatV2Response<{ lastReadSequence: string }> },
-    { input: { audience: ChatV2Audience; conversationId: string; sequence: string } }
+    { input: { audience: ChatV2Audience; conversationId: string; sequence: string; locale?: string } }
 >('MarkChatV2Read', `
 mutation MarkChatV2Read($input: Input_MarkChatV2Read!) {
   markChatV2Read(input: $input) { success message result { lastReadSequence } }
@@ -516,6 +539,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_WELCOME_LINES,
     GET_CAPABILITIES_CUSTOMER_ID,
     INBOX_ORDER_SEARCH,
     CUSTOMER_INBOX_UPDATES,
