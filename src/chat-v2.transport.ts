@@ -203,6 +203,8 @@ interface LocaleSave {
     wanted: string;
     /** What the last save stored. Unset while one runs and after a failure. */
     saved?: string | undefined;
+    /** Send `wanted` once more after the running save, even if it is the same language. */
+    again?: boolean;
     /** Nothing is sent before this time. */
     notBefore: number;
 }
@@ -746,7 +748,10 @@ export class ChatV2Transport implements ChatTransport {
 
         await this.refreshConversation(scope);
         // Already on screen and only now with an id, or not saved so far. Otherwise `watch` saves it.
-        void this.saveLocale(scope, true);
+        // The window also reopens its chat after a reconnect; in the background that waits for focus.
+        if (!isPageHidden()) {
+            void this.saveLocale(scope, true);
+        }
         // Staff upload limits need a conversation to ask about.
         if (!this.mediaLoaded && scope.remoteId) {
             await this.loadMediaCapabilities(this.scopeInput(scope));
@@ -1234,6 +1239,7 @@ export class ChatV2Transport implements ChatTransport {
                 if (customerName) {
                     scope.peerName = customerName;
                 }
+                this.renewForOwner(scope, row.customerId ?? null);
                 this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
             }
             if (!found.has(scope.key)) {
@@ -1587,8 +1593,11 @@ export class ChatV2Transport implements ChatTransport {
      * be the last language shown. One save at a time for each chat on screen, and for the customer (no
      * `scope`), whose language staff see on an Order with no chat yet. A switch meanwhile is saved
      * after it, even if the customer has left the chat by then.
+     *
+     * The backend also takes a chat's language as the customer's own. So when a chat's save ends after
+     * the page moved on to another language, the customer's is saved again (`again`).
      */
-    private async saveLocale(scope?: Scope, onlyUnsaved = false): Promise<void> {
+    private async saveLocale(scope?: Scope, onlyUnsaved = false, again = false): Promise<void> {
         const { generation, locale } = this;
         const key = scope ? scope.remoteId : CUSTOMER_LOCALE_KEY;
 
@@ -1600,6 +1609,7 @@ export class ChatV2Transport implements ChatTransport {
 
         this.localeSaves.set(key, save);
         save.wanted = locale;
+        save.again ||= again && save.running;
         if (save.running || Date.now() < save.notBefore || (onlyUnsaved && save.saved === locale)) {
             return;
         }
@@ -1610,6 +1620,7 @@ export class ChatV2Transport implements ChatTransport {
         do {
             sent = save.wanted;
             save.saved = undefined;
+            save.again = false;
             try {
                 const data = await this.request(SET_CUSTOMER_LOCALE, {
                     input: { ...(scope ? { conversationId: key } : {}), locale: sent },
@@ -1627,8 +1638,11 @@ export class ChatV2Transport implements ChatTransport {
                     save.notBefore = Date.now() + LOCALE_QUOTA_WAIT_MS;
                 }
             }
-        } while (generation === this.generation && save.wanted !== sent && Date.now() >= save.notBefore);
+        } while (generation === this.generation && (save.again || save.wanted !== sent) && Date.now() >= save.notBefore);
         save.running = false;
+        if (scope && generation === this.generation && sent !== this.locale) {
+            void this.saveLocale(undefined, false, true);
+        }
     }
 
     /** Staff: an Order with no chat yet shows its welcome lines in the customer's last known language. */
@@ -1679,6 +1693,21 @@ export class ChatV2Transport implements ChatTransport {
                 scope.fallbackWelcome = undefined;
             }
         });
+    }
+
+    /** Staff: an Order can move to another customer; the former owner's lines must not stay. */
+    private renewForOwner(scope: Scope, customerId: string | null): void {
+        const isLoading = this.isLoadingFallback(scope);
+
+        if (!isLoading && (!scope.fallbackWelcome || scope.fallbackWelcome.customerId === customerId)) {
+            return;
+        }
+        if (scope.fallbackWelcome?.customerId !== customerId) {
+            scope.fallbackWelcome = undefined;
+        }
+        if (isLoading || this.watchers.get(scope.key)) {
+            void this.loadFallbackWelcome(scope);
+        }
     }
 
     /** Staff: the backend no longer has these lines, so nothing would keep them up to date. */

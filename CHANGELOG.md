@@ -6,13 +6,14 @@
   language every time it comes on screen and when the window gets focus, not only once per change, so
   going back to a tab in another language counts. A chat that starts with its first message saves it
   too. Saves for one chat go out one at a time and end on the newest language, an old one is never
-  sent after a switch or a logout, and they are routed as writes (`X-Chat-Route: write`).
+  sent after a switch or a logout, and they are routed as writes (`X-Chat-Route: write`). A tab in the
+  background waits for focus.
 - **Failed saves no longer repeat on every hint.** A failed save is tried again on the next view,
   switch or focus, or on a reconnect while the page is visible, and `QUOTA_EXCEEDED` pauses it for 60
   seconds.
 - **Staff see the lines of an Order with no chat when they open it from search**, and the lines reload
-  on focus, on coming back online and after a dropped connection. A language switch while they first
-  load is no longer missed.
+  on focus, on coming back online, after a dropped connection and when the Order moved to another
+  customer. A language switch while they first load is no longer missed.
 - **Older welcome lines no longer replace newer ones.** A slow inbox page or search can't bring back a
   conversation's earlier welcome lines, and one language switch reloads the chat at most twice, never
   in parallel.

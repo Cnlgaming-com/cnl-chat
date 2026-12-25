@@ -854,4 +854,86 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
         const page = await transport.listConversationPage(SEARCH);
         expect(page.conversations[0]?.welcomeLines).toBeUndefined();
     });
+
+    it('C27 reopening a watched chat while hidden, as after a reconnect, waits for focus to save', async () => {
+        await transport.connect(ME);
+        await watchOrder();
+        backend.on(SAVE, () => busy);
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+        transport.setLocale('ja');
+        await vi.advanceTimersByTimeAsync(20_000);
+        backend.on(SAVE, () => saved);
+        const before = backend.count(SAVE);
+        visibility.mockReturnValue('hidden');
+        await transport.openConversation(ORDER);
+        await flush();
+
+        expect.soft(backend.count(SAVE)).toBe(before);
+        visibility.mockReturnValue('visible');
+        await fire('focus');
+        expect(backend.saves.slice(before).filter(input => input?.['conversationId'])).toEqual([chat('ja')]);
+    });
+
+    it.each(['left', 'on screen', 'still loading'])('C28 a search row with a new owner replaces the former owner\'s lines — %s', async (state) => {
+        const first = deferred();
+        backend.on(FALLBACK, () => state === 'still loading' ? first.promise : fallback(FR));
+        await staff();
+        const order = (await transport.listConversationPage(SEARCH)).conversations[0]!;
+        const leave = transport.watch(order.id);
+        await flush();
+        if (state === 'left') {
+            leave();
+        }
+        backend.on(FALLBACK, () => ok('chatV2StaffWelcomeLines', { customerId: 'user-2', lines: JA }));
+        backend.on('InboxOrderSearch', () => ok('chatV2InboxOrderSearch', {
+            items: [{ ...ORDER, orderCode: 'CNL-9', customerId: 'user-2', customerName: 'Aiko', conversation: null }],
+            nextCursor: null,
+        }));
+        const row = (await transport.listConversationPage(SEARCH)).conversations[0]!;
+        first.resolve(fallback(FR));
+        expect.soft(row.welcomeLines).toBeUndefined();
+        if (state === 'left') {
+            transport.watch(order.id);
+        }
+        await flush();
+
+        expect(backend.count(FALLBACK)).toBe(2);
+        expect(lines().at(-1)).toEqual(JA);
+    });
+
+    it('C28 a search row with the same owner keeps the loaded lines', async () => {
+        await staff();
+        await watchSearchResult();
+        const row = (await transport.listConversationPage(SEARCH)).conversations[0]!;
+        await flush();
+
+        expect(row.welcomeLines).toEqual(FR);
+        expect(backend.count(FALLBACK)).toBe(1);
+    });
+
+    it.each(['settled', 'in flight'])('C29 a chat save finishing after a later switch is followed by the current customer language — %s', async (korean) => {
+        await transport.connect(ME);
+        const french = deferred();
+        const account = deferred();
+        backend.on(SAVE, ({ variables: { input } }) => {
+            if (input?.['conversationId']) {
+                return input['locale'] === 'fr' ? french.promise : saved;
+            }
+
+            return input?.['locale'] === 'ko' && korean === 'in flight' ? account.promise : saved;
+        });
+        const leave = await watchOrder();
+        transport.setLocale('ja');
+        leave();
+        transport.setLocale('ko');
+        await flush();
+        french.resolve(saved);
+        await flush();
+        account.resolve(saved);
+        await flush();
+
+        expect(backend.saves).toEqual([
+            customer('fr'), chat('fr'), customer('ja'), customer('ko'), chat('ja'), customer('ko'),
+        ]);
+    });
 });
