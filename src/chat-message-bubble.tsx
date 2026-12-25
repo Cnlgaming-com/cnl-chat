@@ -202,7 +202,7 @@ function ChatMessageBubbleComponent({
                 >
                     {showName && (
                         <div
-                            className={`mb-2 text-xs font-semibold ${isClassic || isOnMySide ? '' : 'text-(--cnl-chat-accent)'}`}
+                            className={`mb-2 text-xs font-semibold wrap-anywhere ${isClassic || isOnMySide ? '' : 'text-(--cnl-chat-accent)'}`}
                             style={isOnMySide ? { color: 'var(--cnl-chat-mine-name)' } : isClassic ? { color: personColor(message.senderName) } : undefined}
                         >
                             {message.senderName}
@@ -222,7 +222,7 @@ function ChatMessageBubbleComponent({
                                     className="mb-1.5 block w-full cursor-pointer rounded border-0 border-l-2 border-solid border-(--cnl-chat-accent) bg-(--cnl-chat-quote-bg) px-2 py-1 text-left text-xs text-inherit"
                                     style={isOnMySide ? QUOTE_IN_MINE : undefined}
                                 >
-                                    <span className="block font-semibold text-(--cnl-chat-accent)" style={isOnMySide ? { color: 'var(--cnl-chat-mine-name)' } : undefined}>
+                                    <span className="block truncate font-semibold text-(--cnl-chat-accent)" style={isOnMySide ? { color: 'var(--cnl-chat-mine-name)' } : undefined}>
                                         {message.replyTo.senderName}
                                     </span>
                                     <span className="line-clamp-2 opacity-85">
