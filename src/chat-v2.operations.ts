@@ -234,6 +234,8 @@ export interface ChatV2StaffAlertsPage {
     /** Sent back as the next `since`. */
     watermark: string;
     serverTime: string;
+    /** The agent this answer was made for. */
+    viewerId: string;
 }
 
 /** Staff: Order search over every Order, with or without a chat. */
@@ -278,6 +280,7 @@ export interface ChatV2CustomerUnread {
 export interface ChatV2Signal {
     kind: ChatV2SignalKind;
     conversationId?: string | null;
+    /** A notice's `READ_STATE`: what this agent read through, or `null` when a reply or Done cleared it. */
     sequence?: string | null;
     /** `MESSAGE` and `MESSAGE_UPDATED`: the message concerned. */
     messageId?: string | null;
@@ -525,7 +528,7 @@ query GetChatV2StaffAlerts($input: Input_ChatV2StaffAlerts!) {
       waiting { conversationId channel orderId orderCode customerName waitingSince isNewSession revision }
       unread { conversationId channel count version lastSequence audibleSequence }
       changed { ${CONVERSATION_FIELDS_1D} }
-      tooManyChanged nextCursor watermark serverTime
+      tooManyChanged nextCursor watermark serverTime viewerId
     }
   }
 }`);

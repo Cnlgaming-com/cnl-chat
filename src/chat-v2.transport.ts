@@ -235,6 +235,14 @@ function welcomeKey(scope: Scope): string {
     return `welcome:${scope.key}`;
 }
 
+/** The user and session some work was started for. */
+interface Ticket {
+    user: number;
+    generation: number;
+    /** Another session of the same user counts too. */
+    isStrict: boolean;
+}
+
 type LivePayload = { query: string; variables: Record<string, unknown> };
 
 interface LiveListener {
@@ -600,6 +608,8 @@ export class ChatV2Transport implements ChatTransport {
     private readonly messages = new Map<string, ChatMessage>();
     /** Bumped on every connect and disconnect, so late results from an old session are dropped. */
     private generation = 0;
+    /** Bumped when another user takes over or the user is forgotten: nothing asked before may be kept or handed out. */
+    private userCount = 0;
     private removeWindowListeners: (() => void) | null = null;
 
     constructor(options: ChatV2TransportOptions) {
@@ -652,7 +662,7 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
 
-        if (this.hasStaffAlerts && this.isSignedOut) {
+        if (this.isStaff && this.isSignedOut) {
             this.signOutStaff();
             throw new ChatTransportError('signedOut');
         }
@@ -664,7 +674,7 @@ export class ChatV2Transport implements ChatTransport {
             this.listenToInbox();
         }
         else if (this.isStaff) {
-            this.alertState.reset(this.isSignedOut ? 'signedOut' : 'off');
+            this.alertState.reset('off');
             await this.refreshInbox(generation);
             if (generation !== this.generation) {
                 return;
@@ -723,6 +733,12 @@ export class ChatV2Transport implements ChatTransport {
         this.removeWindowListeners = null;
     }
 
+    /** The user is gone: ends the session and forgets everything loaded for them. */
+    forget(): void {
+        this.resetState();
+        this.me = null;
+    }
+
     /** Work of the session so far stops at its next step, and none of its state holds up the next session. */
     private endSession(): void {
         this.generation += 1;
@@ -749,7 +765,7 @@ export class ChatV2Transport implements ChatTransport {
             const generation = this.generation;
             const read = this.startRead();
             // The same query and bookkeeping as the inbox pages, so results keep the customer's name and order code.
-            const endRead = this.alertSync.beginRead();
+            const endRead = this.beginRead();
 
             try {
                 const page = await this.fetchConversations({ filter: 'ALL', limit: this.inboxPage, search });
@@ -780,39 +796,47 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     async openConversation(params: ChatOpenParams): Promise<ChatConversation> {
+        const ticket = this.takeTicket();
+
         // Release 1D reads an Order's chat by its Order below, and the first message starts a missing one.
         if (this.isStaff && !params.conversationId && (params.orderId || params.customerId) && !(this.staffStart && params.orderId)) {
-            const generation = this.generation;
             const input: ChatV2StaffConversationInput = params.orderId
                 ? { audience: this.audience, channel: 'ORDER', orderId: params.orderId }
                 : { audience: this.audience, channel: 'GENERAL', customerId: params.customerId! };
             const read = this.startRead();
-            const endRead = this.alertSync.beginRead();
-            const data = await this.request(GET_STAFF_CONVERSATION, { input }).finally(endRead);
-            const remote = this.unwrapNullable(data.chatV2StaffConversation);
+            const endRead = this.beginRead();
+            let scope: Scope;
 
-            if (!remote) {
-                throw new ChatTransportError('notStarted', params.orderId
-                    ? `No conversation yet for Order ${params.orderId}.`
-                    : `No conversation yet for customer ${params.customerId}.`);
-            }
+            try {
+                const data = await this.request(GET_STAFF_CONVERSATION, { input });
+                const remote = this.unwrapNullable(data.chatV2StaffConversation);
 
-            const scope = this.scopeForRemote(remote);
-
-            scope.isPinned = true;
-            if (params.orderCode) {
-                scope.orderCode = params.orderCode;
-            }
-            this.setGivenPeerName(scope, params);
-            if (remote.customerName?.trim()) {
-                scope.peerName = remote.customerName.trim();
-            }
-            if (generation === this.generation) {
-                this.takeAlertRows([remote]);
-                this.applyRemote(scope, remote, read);
-                if (!this.mediaLoaded && scope.remoteId) {
-                    await this.loadMediaCapabilities(this.scopeInput(scope));
+                if (!remote) {
+                    throw new ChatTransportError('notStarted', params.orderId
+                        ? `No conversation yet for Order ${params.orderId}.`
+                        : `No conversation yet for customer ${params.customerId}.`);
                 }
+
+                scope = this.scopeForRemote(remote);
+                scope.isPinned = true;
+                if (params.orderCode) {
+                    scope.orderCode = params.orderCode;
+                }
+                this.setGivenPeerName(scope, params);
+                if (remote.customerName?.trim()) {
+                    scope.peerName = remote.customerName.trim();
+                }
+                if (ticket.generation === this.generation) {
+                    this.takeAlertRows([remote]);
+                    this.applyRemote(scope, remote, read);
+                }
+            }
+            finally {
+                endRead();
+            }
+            if (ticket.generation === this.generation && !this.mediaLoaded && scope.remoteId) {
+                await this.loadMediaCapabilities(this.scopeInput(scope));
+                this.assertCurrent(ticket);
             }
 
             return this.toConversation(scope);
@@ -822,6 +846,7 @@ export class ChatV2Transport implements ChatTransport {
 
         scope.isPinned = true;
         await this.refreshConversation(scope);
+        this.assertCurrent(ticket);
         // Already on screen and only now with an id, or not saved so far. Otherwise `watch` saves it.
         // The window also reopens its chat after a reconnect; in the background that waits for focus.
         if (!isPageHidden()) {
@@ -830,6 +855,7 @@ export class ChatV2Transport implements ChatTransport {
         // Staff upload limits need a conversation to ask about.
         if (!this.mediaLoaded && scope.remoteId) {
             await this.loadMediaCapabilities(this.scopeInput(scope));
+            this.assertCurrent(ticket);
         }
 
         return this.toConversation(scope);
@@ -943,6 +969,7 @@ export class ChatV2Transport implements ChatTransport {
      */
     async toggleReaction(conversationId: string, messageId: string, emoji: string): Promise<ChatMessage> {
         const scope = this.requireScope(conversationId);
+        const ticket = this.takeTicket();
 
         if (!this.has1C || !scope.remoteId) {
             throw new ChatTransportError('invalidInput', 'Chat v2 reactions need release 1C.');
@@ -971,7 +998,9 @@ export class ChatV2Transport implements ChatTransport {
             return message;
         }
         catch (error) {
-            this.remember(current);
+            if (ticket.user === this.userCount) {
+                this.remember(current);
+            }
             throw error;
         }
     }
@@ -1010,6 +1039,7 @@ export class ChatV2Transport implements ChatTransport {
      */
     async uploadAttachment(conversationId: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal): Promise<ChatAttachment> {
         const scope = this.requireScope(conversationId);
+        const ticket = this.takeTicket();
 
         await this.startForStaff(scope);
 
@@ -1055,7 +1085,10 @@ export class ChatV2Transport implements ChatTransport {
         }
         catch (error) {
             // A cancelled or failed intent is never sent, and it holds one of the account's upload slots.
-            void this.discardAttachment(conversationId, intent.id);
+            // Another user can't give it up; the backend's cleanup does.
+            if (ticket.user === this.userCount) {
+                void this.discardAttachment(conversationId, intent.id);
+            }
             throw isChatCancelled(error) ? new ChatCancelledError() : error;
         }
     }
@@ -1084,6 +1117,7 @@ export class ChatV2Transport implements ChatTransport {
         };
 
         const { generation } = this;
+        const ticket = this.takeTicket();
 
         throwIfAborted();
         onProgress(5);
@@ -1094,6 +1128,7 @@ export class ChatV2Transport implements ChatTransport {
             );
 
             throwIfAborted();
+            this.assertCurrent(ticket);
             if (response.status === 204) {
                 break;
             }
@@ -1105,6 +1140,7 @@ export class ChatV2Transport implements ChatTransport {
                 throw error;
             }
             await untilAborted(this.sleep(uploadRetryWait(attempt, response.retryAfter)), signal);
+            this.assertCurrent(ticket);
         }
 
         const done = this.unwrap((await this.request(COMPLETE_IMAGE_UPLOAD, {
@@ -1119,7 +1155,13 @@ export class ChatV2Transport implements ChatTransport {
 
     async loadAttachment(url: string): Promise<Blob> {
         const { generation } = this;
+        const ticket = this.takeTicket();
+
+        this.assertCurrent(ticket);
+
         const response = await this.fetchImpl(url, { credentials: 'include' });
+
+        this.assertCurrent(ticket);
 
         if (!response.ok) {
             const error = uploadStatusError({ status: response.status });
@@ -1128,7 +1170,11 @@ export class ChatV2Transport implements ChatTransport {
             throw error;
         }
 
-        return response.blob();
+        const blob = await response.blob();
+
+        this.assertCurrent(ticket);
+
+        return blob;
     }
 
     watch(conversationId: string): () => void {
@@ -1295,7 +1341,7 @@ export class ChatV2Transport implements ChatTransport {
 
         const list = this.lists.get(listKey);
         const read = this.startRead();
-        const endRead = this.alertSync.beginRead();
+        const endRead = this.beginRead();
 
         try {
             const page = await this.fetchConversations({
@@ -1374,12 +1420,22 @@ export class ChatV2Transport implements ChatTransport {
      * An Order without a chat is listed under `ORDER-<orderId>` and only made on the first send.
      */
     private async searchOrders(term: string, cursor: string | undefined): Promise<ChatConversationPage> {
+        const endRead = this.beginRead();
+
+        try {
+            return await this.readOrderSearch(term, cursor);
+        }
+        finally {
+            endRead();
+        }
+    }
+
+    private async readOrderSearch(term: string, cursor: string | undefined): Promise<ChatConversationPage> {
         const generation = this.generation;
         const read = this.startRead();
-        const endRead = this.alertSync.beginRead();
         const data = await this.request(INBOX_ORDER_SEARCH, {
             input: { audience: this.audience, search: term, filter: 'ALL', limit: this.inboxPage, ...(cursor ? { cursor } : {}) },
-        }).finally(endRead);
+        });
         const page = this.unwrap(data.chatV2InboxOrderSearch);
 
         if (generation !== this.generation) {
@@ -1447,22 +1503,53 @@ export class ChatV2Transport implements ChatTransport {
 
         const generation = this.generation;
         const read = this.startRead();
-        // Get-or-create, so asking a busy backend again is safe.
-        const data = await this.request(OPEN_CONVERSATION, {
-            input: { audience: this.audience, channel: 'ORDER', orderId: scope.orderId },
-        }, { idempotent: true });
-        const remote = this.unwrap(data.openChatV2Conversation);
+        const endRead = this.beginRead();
 
-        if (generation !== this.generation) {
-            throw new ChatTransportError('temporary', 'The chat session changed.');
+        try {
+            // Get-or-create, so asking a busy backend again is safe.
+            const data = await this.request(OPEN_CONVERSATION, {
+                input: { audience: this.audience, channel: 'ORDER', orderId: scope.orderId },
+            }, { idempotent: true });
+            const remote = this.unwrap(data.openChatV2Conversation);
+
+            if (generation !== this.generation) {
+                throw new ChatTransportError('temporary', 'The chat session changed.');
+            }
+            this.takeAlertRows([remote]);
+            this.applyRemote(scope, remote, read);
         }
-        this.takeAlertRows([remote]);
-        this.applyRemote(scope, remote, read);
+        finally {
+            endRead();
+        }
     }
 
     /** Staff: nobody has written in this conversation, or it doesn't exist yet. */
     private isNotStarted(scope: Scope): boolean {
         return this.isStaff && !scope.lastMessage && !(scope.remote ? scope.remote.latestMessageSequence : scope.remoteId);
+    }
+
+    /** Call when a conversation read starts, and the result once its answer is applied. */
+    private beginRead(): () => void {
+        return this.alertSync.beginRead();
+    }
+
+    private takeTicket(): Ticket {
+        return { user: this.userCount, generation: this.generation, isStrict: this.hasStaffAlerts };
+    }
+
+    /** The answer belongs to another user, or with `hasStaffAlerts` to a session that is over. */
+    private isLate(ticket: Ticket): boolean {
+        return ticket.user !== this.userCount || (ticket.isStrict && ticket.generation !== this.generation);
+    }
+
+    private assertCurrent(ticket: Ticket): void {
+        // Nothing is asked for a session that is over. `connect` starts the next one.
+        if (this.hasStaffAlerts && this.isSignedOut) {
+            throw new ChatTransportError('signedOut');
+        }
+        if (this.isLate(ticket)) {
+            throw new ChatTransportError('temporary', 'The chat session changed.');
+        }
     }
 
     /** Call before a request whose answer goes to `applyRemote`, which orders welcome lines by it. */
@@ -1638,7 +1725,15 @@ export class ChatV2Transport implements ChatTransport {
             isCurrent: () => this.hasStaffAlerts && !signal.aborted,
         }), signal);
 
-        return this.unwrap(data.chatV2StaffAlerts);
+        const page = this.unwrap(data.chatV2StaffAlerts);
+
+        // Someone else signed in here: the cookie is theirs by now, and so are these chats.
+        if (page.viewerId !== this.me?.id) {
+            this.signOutStaff();
+            throw new ChatTransportError('signedOut');
+        }
+
+        return page;
     }
 
     private applySnapshot(snapshot: Parameters<StaffAlertSyncHooks['onSnapshot']>[0], startedMark: number): void {
@@ -1738,7 +1833,7 @@ export class ChatV2Transport implements ChatTransport {
         }
         for (const key of [...this.lists.keys()]) {
             const read = this.startRead();
-            const endRead = this.alertSync.beginRead();
+            const endRead = this.beginRead();
 
             try {
                 const page = await this.fetchConversations({
@@ -1811,6 +1906,10 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     private resetState(): void {
+        // The first user has nobody before them.
+        if (this.me) {
+            this.userCount += 1;
+        }
         this.disconnect();
         this.scopes.clear();
         this.cursors.clear();
@@ -2180,7 +2279,7 @@ export class ChatV2Transport implements ChatTransport {
     private async refreshConversation(scope: Scope): Promise<void> {
         const generation = this.generation;
         const read = this.startRead();
-        const endRead = this.alertSync.beginRead();
+        const endRead = this.beginRead();
 
         try {
             const data = await this.request(this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION, { input: this.scopeInput(scope) });
@@ -2496,10 +2595,27 @@ export class ChatV2Transport implements ChatTransport {
         let capabilities: Partial<ChatCapabilities> = { reply: false, reactions: false };
         let result: ChatV2Capabilities | null;
         let newest: ChatV2Capabilities | null | undefined;
+        const ticket = this.takeTicket();
+        /** Set once no other question can help: staff are signed out, or this is about a user before. */
+        let end: unknown;
+        const ask = async (operation: typeof GET_CAPABILITIES): Promise<ChatV2Capabilities | null> => {
+            if (end) {
+                throw end;
+            }
+            try {
+                return this.unwrapNullable((await this.request(operation, { input: { audience: this.audience } })).chatV2Capabilities);
+            }
+            catch (error) {
+                if (this.isLate(ticket) || (this.isStaff && getFailureReason(error) === 'signedOut')) {
+                    end = error;
+                }
+                throw error;
+            }
+        };
 
         if (this.isStaff) {
             try {
-                newest = this.unwrapNullable((await this.request(GET_CAPABILITIES_STAFF_ALERTS, { input: { audience: this.audience } })).chatV2Capabilities);
+                newest = await ask(GET_CAPABILITIES_STAFF_ALERTS);
                 found.hasStaffAlerts = !!newest?.staffAlerts;
             }
             catch (error) {
@@ -2519,38 +2635,38 @@ export class ChatV2Transport implements ChatTransport {
                                 try {
                                     result = newest !== undefined
                                         ? newest
-                                        : this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } })).chatV2Capabilities);
+                                        : await ask(GET_CAPABILITIES_WELCOME_FALLBACK);
                                     found.hasWelcomeLinesFallback = !!result?.welcomeLinesFallback;
                                 }
                                 catch {
-                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } })).chatV2Capabilities);
+                                    result = await ask(GET_CAPABILITIES_WELCOME_LINES);
                                 }
                                 found.hasWelcomeLines = !!result?.welcomeLines;
                             }
                             catch {
-                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } })).chatV2Capabilities);
+                                result = await ask(GET_CAPABILITIES_CUSTOMER_ID);
                             }
                             found.hasCustomerId = this.isStaff && !!result?.customerId;
                         }
                         catch {
-                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_ORDER_SEARCH, { input: { audience: this.audience } })).chatV2Capabilities);
+                            result = await ask(GET_CAPABILITIES_ORDER_SEARCH);
                         }
                         found.orderSearch = this.isStaff && !!result?.inboxOrderSearch;
                     }
                     catch {
-                        result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } })).chatV2Capabilities);
+                        result = await ask(GET_CAPABILITIES_FOLLOWERS);
                     }
                     found.hasFollowerNames = !!result?.followerNames;
                 }
                 catch {
-                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } })).chatV2Capabilities);
+                    result = await ask(GET_CAPABILITIES_1D);
                 }
                 found.has1D = true;
                 found.staffStart = this.isStaff && !!result?.staffStart;
                 found.customerUnread = !this.isStaff && !!result?.customerUnread;
             }
             catch {
-                result = this.unwrapNullable((await this.request(GET_CAPABILITIES, { input: { audience: this.audience } })).chatV2Capabilities);
+                result = await ask(GET_CAPABILITIES);
             }
             found.has1C = true;
             capabilities = {
@@ -2563,7 +2679,8 @@ export class ChatV2Transport implements ChatTransport {
         catch {
             // Before release 1C, or chat can't be reached.
         }
-        if (generation === this.generation) {
+        // Without an answer, what is known stays.
+        if (!end && generation === this.generation) {
             const hadStaffAlerts = this.hasStaffAlerts;
 
             Object.assign(this, found);
@@ -2996,24 +3113,25 @@ export class ChatV2Transport implements ChatTransport {
     ): Promise<TResult> {
         const isWrite = write || idempotent;
         const { generation } = this;
+        const ticket = this.takeTicket();
         let rechecked = false;
 
         for (let attempt = 0; ; attempt++) {
             if (isCurrent && !isCurrent(attempt)) {
                 throw new ChatCancelledError('No longer needed.');
             }
-            // Nothing is asked for a session that is over. `connect` starts the next one.
-            if (this.hasStaffAlerts && this.isSignedOut) {
-                throw new ChatTransportError('signedOut');
-            }
+            this.assertCurrent(ticket);
+
+            let result: TResult;
+
             try {
-                return await this.requestOnce(this.withConversationFields(operation), variables, isWrite, signal);
+                result = await this.requestOnce(this.withConversationFields(operation), variables, isWrite, signal);
             }
             catch (error) {
                 this.noteSignedOut(error, generation);
                 // The backend no longer knows a field we asked for (rolled back while open): learn what it
                 // supports now and send this request once more. A rejected query ran nothing, so a write may repeat.
-                if (error instanceof SchemaMismatch && !rechecked && !isCapabilityProbe(operation)) {
+                if (error instanceof SchemaMismatch && !rechecked && !isCapabilityProbe(operation) && !this.isLate(ticket)) {
                     rechecked = true;
                     await this.recheckCapabilities();
                     attempt -= 1;
@@ -3023,7 +3141,11 @@ export class ChatV2Transport implements ChatTransport {
                     throw error;
                 }
                 await this.sleep(jitteredWait(attempt + 1));
+                continue;
             }
+            this.assertCurrent(ticket);
+
+            return result;
         }
     }
 

@@ -10,7 +10,7 @@ const START = Date.parse('2026-12-27T03:00:00.000Z');
 function page(extra: Partial<ChatV2StaffAlertsPage> = {}): ChatV2StaffAlertsPage {
     const now = new Date(Date.now()).toISOString();
 
-    return { waiting: [], unread: [], changed: [], tooManyChanged: false, nextCursor: null, watermark: now, serverTime: now, ...extra };
+    return { waiting: [], unread: [], changed: [], tooManyChanged: false, nextCursor: null, watermark: now, serverTime: now, viewerId: 'agent-1', ...extra };
 }
 
 describe('StaffAlertSync', () => {

@@ -44,6 +44,8 @@ class FakeBackend {
     /** Snapshot page size, per list. */
     page = 500;
     override = new Map<string, (call: Call) => unknown>();
+    /** Who the session cookie says is asking. */
+    viewer: (input: Input) => string = () => ME.id;
     private sequence = 1000;
     private version = 1;
 
@@ -168,17 +170,17 @@ class FakeBackend {
         return ok('chatV2StaffAlerts', {
             waiting: waiting.slice(from, from + this.page), unread: unread.slice(from, from + this.page),
             changed: changed.length > 100 ? [] : changed.map(chat => this.view(chat)), tooManyChanged: changed.length > 100,
-            nextCursor: hasMore ? String(from + this.page) : null, watermark: iso(Date.now()), serverTime: iso(Date.now()),
+            nextCursor: hasMore ? String(from + this.page) : null, watermark: iso(Date.now()), serverTime: iso(Date.now()), viewerId: this.viewer({ since, cursor }),
         });
     }
 
     private answer(call: Call): unknown {
-        const { name, input } = call;
-        const override = this.override.get(name);
+        const override = this.override.get(call.name);
 
-        if (override) {
-            return override(call);
-        }
+        return override ? override(call) : this.defaultAnswer(call);
+    }
+
+    private defaultAnswer({ name, input }: Call): unknown {
         switch (name) {
             case 'GetChatV2CapabilitiesStaffAlerts':
                 return this.staffAlerts === 'unknown' ? failed('GRAPHQL_VALIDATION_FAILED') : ok('chatV2Capabilities', { ...FLAGS, staffAlerts: this.staffAlerts });
@@ -205,6 +207,29 @@ class FakeBackend {
             default:
                 throw new Error(`No handler for ${name}`);
         }
+    }
+
+    /** Answers `name` as things are when it is asked, but only once released. */
+    hold(name: string): () => void {
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+
+        const before = this.override.get(name);
+
+        this.override.set(name, async (call) => {
+            const answer = structuredClone(before ? before(call) : this.defaultAnswer(call));
+
+            await released;
+
+            return answer;
+        });
+
+        return () => {
+            this.override.delete(name);
+            release();
+        };
     }
 
     fetch: typeof fetch = async (_url, init) => {
@@ -336,7 +361,7 @@ describe('ChatV2Transport with staffAlerts', () => {
                 inboxOrderSearch: Boolean! customerId: Boolean! welcomeLines: Boolean! welcomeLinesFallback: Boolean! staffAlerts: Boolean! }
             type T_ChatV2WaitingChat { conversationId: String! channel: E_ChatV2Channel! orderId: String orderCode: String customerName: String waitingSince: DateTime! isNewSession: Boolean! revision: Int! }
             type T_ChatV2UnreadChat { conversationId: String! channel: E_ChatV2Channel! count: Int! version: Float! lastSequence: String! audibleSequence: String }
-            type T_ChatV2StaffAlerts { waiting: [T_ChatV2WaitingChat!]! unread: [T_ChatV2UnreadChat!]! changed: [T_ChatV2Conversation!]! tooManyChanged: Boolean! nextCursor: String watermark: DateTime! serverTime: DateTime! }
+            type T_ChatV2StaffAlerts { waiting: [T_ChatV2WaitingChat!]! unread: [T_ChatV2UnreadChat!]! changed: [T_ChatV2Conversation!]! tooManyChanged: Boolean! nextCursor: String watermark: DateTime! serverTime: DateTime! viewerId: ID! }
             type T_ChatV2ConversationPage { items: [T_ChatV2Conversation!]! nextCursor: String }
             type R1 { success: Boolean! message: String result: T_ChatV2StaffAlerts } type R2 { success: Boolean! message: String result: T_ChatV2Capabilities }
             type R3 { success: Boolean! message: String result: T_ChatV2ConversationPage } type R4 { success: Boolean! message: String result: T_ChatV2Conversation }
@@ -597,6 +622,76 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(store().waiting.size).toBe(2);
         });
 
+        it.each([
+            ['the first answer says so', true, ['GetChatV2CapabilitiesStaffAlerts']],
+            ['a backend that lacks the newest field says so', 'unknown', ['GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesWelcomeFallback']],
+        ] as const)('asks nothing more on connect when %s', async (_name, staffAlerts, asked) => {
+            backend.staffAlerts = staffAlerts;
+            backend.override.set(asked.at(-1)!, () => failed('UNAUTHENTICATED'));
+
+            await expect(transport.connect(ME)).rejects.toMatchObject({ reason: 'signedOut' });
+            await minutes(5);
+            expect(backend.names).toEqual(asked);
+            expect(store().status).toBe('signedOut');
+        });
+
+        it('still falls back when the newest question fails for a passing reason', async () => {
+            backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('RETRYABLE_DEPENDENCY'));
+            await transport.connect(ME);
+
+            expect(backend.names).toEqual([...Array.from({ length: 3 }, () => 'GetChatV2CapabilitiesStaffAlerts'), 'GetChatV2CapabilitiesWelcomeFallback', LIST]);
+            expect(store().status).toBe('off');
+        });
+
+        it.each(['the first page', 'a later page'])('takes nothing of a snapshot made for another agent, told by %s', async (which) => {
+            const mine = { waitingSince: iso(START), isNewSession: true };
+
+            fill(2, { alert: mine });
+            await start();
+            await load();
+            backend.page = 1;
+            backend.write('009', 'For the other agent');
+            backend.viewer = ({ cursor }) => (which === 'the first page' || cursor ? 'agent-2' : ME.id);
+            backend.calls.length = 0;
+            arrivals.length = 0;
+            await minutes(3);
+
+            expect(backend.names).toEqual(which === 'the first page' ? [ALERTS] : [ALERTS, ALERTS]);
+            expect(ids()).not.toContain('009');
+            expect(arrivals).toEqual([]);
+            await expectSilence();
+        });
+
+        it('drops late answers but keeps the open chat for the same agent, who may sign in again', async () => {
+            fill(3);
+            await start();
+            await load();
+            transport.watch('ORDER-o-002');
+            await transport.listMessages('ORDER-o-002');
+
+            const names = ['GetChatV2MessagesWithReactions', LIST, 'GetChatV2ConversationWithReceipts'];
+            const releases = names.map(name => backend.hold(name));
+            const reads = [transport.listMessages('ORDER-o-002'), transport.listConversationPage(), transport.openConversation({ conversationId: '003' })];
+            const late = Promise.allSettled(reads);
+
+            await settle();
+            ws.inbox.sink.error({ code: 4401, reason: 'Unauthorized' });
+            events.length = 0;
+            await expect(transport.loadAttachment('http://api.test/rest/a.jpg')).rejects.toMatchObject({ reason: 'signedOut' });
+            expect(backend.calls.at(-1)!.name).toBe('GetChatV2ConversationWithReceipts');
+
+            // The same agent is back, and the chat moved on, before the old answers arrive.
+            backend.write('002', 'Newer');
+            backend.override.clear();
+            await start();
+            await load();
+            events.length = 0;
+            releases.forEach(release => release());
+            expect((await late).map(({ status }) => status)).toEqual(['rejected', 'rejected', 'rejected']);
+            expect(events).toEqual([]);
+            expect((await transport.listConversations()).find(({ remoteId }) => remoteId === '002')).toMatchObject({ id: 'ORDER-o-002', lastMessage: { text: 'Newer' } });
+        });
+
         it('says so when the session is over before the page opens', async () => {
             backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('UNAUTHENTICATED'));
             backend.override.set('GetChatV2CapabilitiesWelcomeFallback', () => failed('UNAUTHENTICATED'));
@@ -653,6 +748,126 @@ describe('ChatV2Transport with staffAlerts', () => {
         await settle();
         expect(store()).toMatchObject({ status: 'loading' });
         expect(store().waiting.size).toBe(0);
+    });
+
+    describe('another user (78)', () => {
+        const messages = 'GetChatV2MessagesWithReactions';
+        const single = 'GetChatV2ConversationWithReceipts';
+
+        it.each([
+            ['the thread', messages, () => transport.listMessages('ORDER-o-001')],
+            ['saved messages', 'GetChatV2Messages', () => transport.fetchMessagePage('001')],
+            ['a message by id', 'GetChatV2MessagesByIds', () => transport.toggleReaction('ORDER-o-001', 'm-unknown', '👍')],
+            ['a reaction', 'SetChatV2Reaction', () => transport.toggleReaction('ORDER-o-001', backend.chats.get('001')!.lastMessage!.id, '👍')],
+            ['a chat', single, () => transport.openConversation({ conversationId: '001' })],
+            ['a chat\'s state', 'GetChatV2Conversation', () => transport.fetchConversationState('001')],
+            ['the list', LIST, () => transport.listConversationPage()],
+            ['a search', LIST, () => transport.listConversations({ search: 'ORD-001' })],
+            ['an Order search', 'InboxOrderSearch', () => transport.listConversationPage({ kind: 'order', search: 'ORD-001' })],
+        ] as const)('never lets in a late answer about %s, and keeps nothing', async (_name, name, ask) => {
+            const answers: Record<string, () => unknown> = {
+                GetChatV2Messages: () => ok('chatV2Messages', { items: [], nextCursor: null }),
+                GetChatV2MessagesByIds: () => ok('chatV2MessagesByIds', [{ id: 'm-unknown', authorId: 'c', authorName: 'Secret', kind: 'CUSTOMER', sequence: 's1', sentAt: iso(START), contentFormat: 'PLAIN', body: 'Secret', attachments: [] }]),
+                SetChatV2Reaction: () => ok('setChatV2Reaction', { reactions: [] }),
+                GetChatV2Conversation: () => ok('chatV2Conversation', backend.chats.get('001')),
+                InboxOrderSearch: () => ok('chatV2InboxOrderSearch', { items: [{ orderId: 'o-001', orderCode: 'ORD-001', customerName: 'Secret', conversation: backend.view(backend.chats.get('001')!) }], nextCursor: null }),
+            };
+
+            fill(2);
+            await start();
+            await load();
+            await transport.listMessages('ORDER-o-001');
+            if (answers[name]) {
+                backend.override.set(name, answers[name]);
+            }
+
+            const release = backend.hold(name);
+            const late = Promise.allSettled([ask()]);
+
+            await settle();
+            expect(backend.count(name)).toBeGreaterThan(0);
+            backend.viewer = () => 'agent-2';
+            await transport.connect({ id: 'agent-2', name: 'Bao' });
+            events.length = 0;
+            backend.calls.length = 0;
+            release();
+            expect((await late)[0]!.status).toBe('rejected');
+            await settle();
+
+            expect(events).toEqual([]);
+            expect(backend.names).toEqual([]);
+            expect(await transport.listConversations()).toEqual([]);
+            expect((await transport.listMessages('ORDER-o-001')).messages).toEqual([]);
+            expect((transport as unknown as { messages: Map<string, unknown> }).messages.size).toBe(0);
+        });
+
+        it('stops an upload and an image download between their steps', async () => {
+            let answer!: (response: Response) => void;
+            const uploads = vi.fn(async () => {
+                await transport.connect({ id: 'agent-2', name: 'Bao' });
+
+                return { status: 204 };
+            });
+
+            backend.add('001', 1);
+            transport.disconnect();
+            transport = new ChatV2Transport({
+                audience: 'STAFF', graphqlUrl: 'http://api.test/graphql', graphqlWsUrl: 'ws://api.test/graphql', apiOrigin: 'http://api.test', createWsClient: ws.create, sleep: async () => undefined, uploadBytes: uploads,
+                fetch: (url, init) => (init?.method === 'POST' ? backend.fetch(url, init) : new Promise((resolve) => {
+                    answer = resolve;
+                })),
+            });
+            await start();
+            await load();
+            backend.override.set('CreateChatV2ImageIntent', () => ok('createChatV2ImageIntent', { id: 'image-1' }));
+
+            const image = Promise.allSettled([transport.loadAttachment('http://api.test/rest/a.jpg')]);
+
+            await expect(transport.uploadAttachment('ORDER-o-001', new File(['x'], 'a.jpg', { type: 'image/jpeg' }), () => undefined)).rejects.toMatchObject({ reason: 'temporary' });
+            expect(uploads).toHaveBeenCalledTimes(1);
+            expect(backend.names.filter(name => /Complete|Discard/.test(name))).toEqual([]);
+            answer(new Response('private'));
+            expect((await image)[0]!.status).toBe('rejected');
+        });
+
+        it('forgets the user on request, with every answer still on its way', async () => {
+            fill(2);
+            await start();
+            await load();
+            await transport.listMessages('ORDER-o-001');
+
+            const release = backend.hold(messages);
+            const late = Promise.allSettled([transport.listMessages('ORDER-o-001')]);
+
+            await settle();
+            transport.forget();
+            events.length = 0;
+            release();
+            expect((await late)[0]!.status).toBe('rejected');
+            expect(events).toEqual([]);
+            expect(await transport.listConversations()).toEqual([]);
+            expect(ws.active).toHaveLength(0);
+            expect(store()).toMatchObject({ status: 'loading', unread: { total: 0 } });
+        });
+
+        it('drops a customer\'s late answer for another customer, not for the same one', async () => {
+            const customer = new ChatV2Transport({ audience: 'CUSTOMER', graphqlUrl: 'http://api.test/graphql', graphqlWsUrl: 'ws://api.test/graphql', apiOrigin: 'http://api.test', fetch: backend.fetch, createWsClient: ws.create, sleep: async () => undefined });
+
+            backend.add('general', 1, { channel: 'GENERAL', orderId: null });
+            backend.override.set(single, () => ok('chatV2Conversation', backend.view(backend.chats.get('general')!)));
+            for (const [next, status] of [['customer-1', 'fulfilled'], ['customer-2', 'rejected']] as const) {
+                await customer.connect({ id: 'customer-1', name: 'An' });
+
+                const release = backend.hold(messages);
+                const late = Promise.allSettled([customer.listMessages('GENERAL-customer-1')]);
+
+                await settle();
+                await customer.connect({ id: next, name: 'An' });
+                release();
+                expect((await late)[0]!.status).toBe(status);
+            }
+            customer.disconnect();
+        });
     });
 
     describe('catching up without reloading the list', () => {

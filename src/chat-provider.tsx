@@ -128,6 +128,18 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     const preferencesRef = useRef(alertPreferences);
     const meId = me?.id;
     const meRef = useRef(me);
+    const isStaff = !!transport.isStaff;
+    const [shownFor, setShownFor] = useState(meId);
+    /** Whose data `conversations` holds, and from which transport. */
+    const loadedFor = useRef({ transport, meId });
+
+    // Another agent, or nobody: not even one frame of the former agent's chats.
+    if (isStaff && shownFor !== meId) {
+        setShownFor(meId);
+        setConversations([]);
+        setConnection('connecting');
+    }
+
     const chatText = useMemo(() => createChatText(translate, locale), [translate, locale]);
     const chatTextRef = useRef(chatText);
     const alertsRef = useRef(alerts);
@@ -210,7 +222,19 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     }, [transport]);
 
     useEffect(() => {
+        const { current: before } = loadedFor;
+
+        loadedFor.current = { transport, meId };
+        // Events of the former agent may have come in since that render.
+        if (isStaff && (before.transport !== transport || before.meId !== meId)) {
+            // eslint-disable-next-line react-hooks/set-state-in-effect
+            setConversations([]);
+        }
         if (!meId) {
+            if (isStaff) {
+                transport.forget?.();
+            }
+
             return;
         }
 
@@ -237,10 +261,13 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         return () => {
             cancelled = true;
             transport.disconnect();
-            setConversations([]);
+            // The same agent signs in again: the open chat stays. The next run clears it for anyone else.
+            if (!isStaff || !transport.capabilities.staffAlerts) {
+                setConversations([]);
+            }
             setUnread(null);
         };
-    }, [transport, meId, attempt]);
+    }, [transport, isStaff, meId, attempt]);
 
     const watchConversation = useCallback((conversationId: string) => {
         const map = watched.current;
@@ -254,7 +281,6 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         };
     }, [transport]);
 
-    const isStaff = !!transport.isStaff;
     const resolvedSupportTeamName = supportTeamName?.trim() || transport.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
 
     const value = useMemo<ChatContextValue>(() => ({

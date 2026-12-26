@@ -1,10 +1,13 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { ChatEvent, ChatMessage, ChatTransport, StaffAlertSnapshot, StaffAlertStore } from './chat.type.ts';
+import type { ChatConversation, ChatEvent, ChatMessage, ChatTransport, ChatUser, StaffAlertSnapshot, StaffAlertStore } from './chat.type.ts';
 
+import { ChatBox } from './chat-box.tsx';
+import { ChatInbox } from './chat-inbox.tsx';
 import { createMockChatTransport } from './chat-mock.transport.ts';
 import { ChatProvider, useChat } from './chat-provider.tsx';
+import { ChatTransportError } from './chat-transport.error.ts';
 
 const ME = { id: 'me', name: 'Me' };
 
@@ -114,4 +117,131 @@ describe('ChatProvider with staffAlerts', () => {
         expect(notify).toHaveBeenCalledTimes(1);
         expect(notify).toHaveBeenCalledWith('Customer', { body: 'Hello?', icon: '/favicon.ico', ...tag });
     });
+});
+
+describe('ChatProvider when the staff session ends (33, 78)', () => {
+    const SECRET: ChatConversation = { id: 'ORDER-1', remoteId: 'r1', orderId: '1', kind: 'order', title: 'ORD-1', participants: [], unreadCount: 2, updatedAt: '2026-12-01T00:00:00.000Z' };
+    const box = <ChatBox orderId="1" />;
+    const inbox = <ChatInbox openGeneral={false} selectFirst onConversationSelected={conversation => shown.push(conversation?.id ?? null)} />;
+    let shown: Array<string | null> = [];
+
+    beforeEach(() => {
+        window.matchMedia ??= vi.fn().mockImplementation(() => ({
+            matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(),
+        }));
+        globalThis.ResizeObserver ??= class {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+    });
+
+    afterEach(() => {
+        cleanup();
+        vi.restoreAllMocks();
+        shown = [];
+    });
+
+    /** A transport that keeps `rows` for one user, like the Chat v2 one. */
+    async function open(children: React.ReactNode, staffAlerts = true) {
+        const mock = createMockChatTransport({ latencyMs: 0, autoReply: false });
+        const listeners = new Set<(event: ChatEvent) => void>();
+        const connect = vi.fn(async (_me: ChatUser) => undefined as void);
+        const forget = vi.fn();
+        let rows = [SECRET];
+        const transport: ChatTransport = {
+            ...mock,
+            isStaff: true,
+            capabilities: { ...mock.capabilities, staffAlerts },
+            connect,
+            forget,
+            disconnect: vi.fn(),
+            openConversation: async () => {
+                if (!rows[0]) {
+                    throw new ChatTransportError('notStarted');
+                }
+
+                return rows[0];
+            },
+            listConversations: async () => rows,
+            listMessages: async () => ({ messages: [], hasMore: false }),
+            subscribe: (listener) => {
+                listeners.add(listener);
+
+                return () => {
+                    listeners.delete(listener);
+                };
+            },
+        };
+        const view = (me: ChatUser | null) => <ChatProvider transport={transport} me={me} alerts={false}>{children}</ChatProvider>;
+        const { rerender } = render(view(ME));
+        const draft = await screen.findByRole('textbox', { name: /message/i }, { timeout: 10_000 });
+
+        fireEvent.change(draft, { target: { value: 'Half a sentence' } });
+
+        return {
+            connect, forget,
+            emit: (event: ChatEvent) => act(() => listeners.forEach(listener => listener(event))),
+            show: (me: ChatUser | null) => act(async () => rerender(view(me))),
+            setRows: (next: ChatConversation[]) => {
+                rows = next;
+            },
+        };
+    }
+
+    const draftText = () => (screen.getByRole('textbox', { name: /message/i }) as HTMLTextAreaElement).value;
+
+    it.each([['inbox', inbox], ['box', box]])('keeps the open chat and its draft in the %s until the same agent is back', async (_name, children) => {
+        const { emit, connect } = await open(children);
+
+        emit({ type: 'connection', status: 'failed' });
+        expect(draftText()).toBe('Half a sentence');
+
+        // Not signed in yet, then signed in.
+        connect.mockRejectedValueOnce(new ChatTransportError('signedOut'));
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry' })));
+        await waitFor(() => expect(connect).toHaveBeenCalledTimes(2));
+        expect(draftText()).toBe('Half a sentence');
+
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry' })));
+        await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull());
+        expect(connect).toHaveBeenCalledTimes(3);
+        expect(draftText()).toBe('Half a sentence');
+        expect(shown.includes(null)).toBe(false);
+    }, 20_000);
+
+    it.each([
+        ['inbox', 'another agent', inbox, { id: 'other', name: 'Other' }],
+        ['inbox', 'nobody', inbox, null],
+        ['box', 'another agent', box, { id: 'other', name: 'Other' }],
+        ['box', 'nobody', box, null],
+    ])('leaves nothing in the %s for %s', async (name, _who, children, next) => {
+        const { show, setRows, forget } = await open(children);
+
+        if (name === 'inbox') {
+            // Picked by hand, which the inbox remembers apart from the list.
+            fireEvent.click(screen.getAllByText('ORD-1')[0]!);
+        }
+
+        setRows([]);
+        await show(next);
+
+        expect(screen.queryAllByText(/ORD-1/)).toEqual([]);
+        expect(screen.queryByRole('textbox', { name: /message/i })).toBeNull();
+        expect(shown).toEqual(name === 'inbox' ? ['ORDER-1', null] : []);
+        expect(forget).toHaveBeenCalledTimes(next ? 0 : 1);
+
+        // Back as the first agent: loaded again, not remembered.
+        setRows([SECRET]);
+        await show(ME);
+        await waitFor(() => expect(draftText()).toBe(''));
+    }, 20_000);
+
+    it('shows the retry page as before without the capability (26)', async () => {
+        const { emit } = await open(inbox, false);
+
+        emit({ type: 'connection', status: 'failed' });
+        expect(screen.queryByRole('textbox', { name: /message/i })).toBeNull();
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    }, 20_000);
 });

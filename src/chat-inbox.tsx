@@ -184,7 +184,7 @@ export function ChatInbox({
     onConversationSelected,
     onSelectConversation,
 }: ChatInboxProps) {
-    const { transport, me, connection, conversations, retryConnection, appearance, capabilities } = useChat();
+    const { transport, me, connection, conversations, retryConnection, appearance, capabilities, isStaff } = useChat();
     const isClassic = appearance === 'classic';
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
@@ -195,6 +195,19 @@ export function ChatInbox({
     const [searchResults, setSearchResults] = useState<ChatConversation[] | null>(null);
     const [searchFailure, setSearchFailure] = useState<ChatFailureReason | 'unknown' | null>(null);
     const searchSeqRef = useRef(0);
+    const meId = me?.id;
+    const [shownFor, setShownFor] = useState(meId);
+
+    // Nothing the former agent opened, typed or searched for stays.
+    if (isStaff && shownFor !== meId) {
+        setShownFor(meId);
+        setSelectedId(null);
+        setPicked(null);
+        setQuery('');
+        setSearchResults(null);
+        setSearchFailure(null);
+    }
+
     const activeKind = kind ?? filter;
     // Release 1D: search and page every conversation. Otherwise staff search by Order code or email.
     const pages = useConversationPages(query, activeKind);
@@ -211,7 +224,8 @@ export function ChatInbox({
         ?? (picked?.id === selectedId ? picked : undefined);
     const keepsPlace = !!capabilities.staffAlerts;
     const listRef = useListPlace(keepsPlace, `${activeKind}|${pages.foundIds ? query.trim() : ''}`, visible);
-    const meId = me?.id;
+    /** A lost session must not take the open chat and its unsent draft away: the same agent may sign in again. */
+    const keepsOpen = !!capabilities.staffAlerts && !!selected;
     const firstVisibleId = visible[0]?.id;
     const shownRef = useRef<{ key: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ key: null, callback: onConversationSelected });
 
@@ -325,7 +339,7 @@ export function ChatInbox({
         };
     }, [transport, meId, connection, openGeneral]);
 
-    if (connection === 'failed' || connection === 'unavailable' || connection === 'migrating') {
+    if ((connection === 'failed' && !keepsOpen) || connection === 'unavailable' || connection === 'migrating') {
         const messageKey = connection === 'unavailable' ? 'chatUnavailable' : connection === 'migrating' ? 'chatMigrating' : 'loadFailed';
 
         return (
@@ -338,7 +352,7 @@ export function ChatInbox({
         );
     }
 
-    if (connection === 'connecting') {
+    if (connection === 'connecting' && !keepsOpen) {
         return <div style={themeStyle} className={`flex h-full items-center justify-center bg-(--cnl-chat-surface) ${className}`}><Spin /></div>;
     }
 
