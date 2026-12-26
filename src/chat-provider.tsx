@@ -3,7 +3,7 @@
 import type { ReactNode } from 'react';
 
 import { message as antdMessage } from 'antd';
-import { createContext, use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, use, useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { ChatAlertPreferences } from './chat-alert.util.ts';
 import type { ChatTranslate } from './chat-text.ts';
@@ -58,6 +58,9 @@ const DEFAULT_NOTIFY: ChatNotify = {
     success: text => void antdMessage.success(text),
 };
 
+const subscribeToNothing = () => () => undefined;
+const getNothing = () => null;
+
 const ChatContext = createContext<ChatContextValue | null>(null);
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -111,6 +114,16 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     const [onlineUsers, setOnlineUsers] = useState<ReadonlySet<string>>(() => new Set());
     const [alertPreferences, setPreferencesState] = useState<ChatAlertPreferences>(DEFAULT_ALERT_PREFERENCES);
     const [attempt, setAttempt] = useState(0);
+    /** Counts list restarts, after which the transport's `capabilities` may be others. */
+    const [restarts, countRestart] = useReducer((count: number) => count + 1, 0);
+    const { staffAlerts } = transport;
+    // Every chat's unread messages, also of chats no list has loaded.
+    const getStaffUnread = useCallback(() => {
+        const alertSnapshot = staffAlerts?.getSnapshot();
+
+        return alertSnapshot?.status === 'ready' ? alertSnapshot.unread.total : null;
+    }, [staffAlerts]);
+    const staffUnread = useSyncExternalStore(staffAlerts?.subscribe ?? subscribeToNothing, getStaffUnread, getNothing);
     const watched = useRef(new Map<string, number>());
     const preferencesRef = useRef(alertPreferences);
     const meId = me?.id;
@@ -144,7 +157,16 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
                     setConnection(event.status);
                     break;
                 case 'conversation':
-                    setConversations(current => upsertConversation(current, event.conversation));
+                    setConversations(current => upsertConversation(current, event.conversation, !!transport.capabilities.staffAlerts));
+                    break;
+                case 'conversation:removed': {
+                    const removed = new Set(event.conversationIds);
+
+                    setConversations(current => current.filter(conversation => !removed.has(conversation.id)));
+                    break;
+                }
+                case 'conversations:restart':
+                    countRestart();
                     break;
                 case 'unread':
                     setUnread(event.unread);
@@ -172,7 +194,11 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
                             playMessageSound();
                         }
                         if (desktop && document.hidden) {
-                            showDesktopNotification(event.message.senderName, getMessagePreview(event.message, chatTextRef.current));
+                            showDesktopNotification(
+                                event.message.senderName,
+                                getMessagePreview(event.message, chatTextRef.current),
+                                transport.capabilities.staffAlerts ? `cnl-chat:${event.message.conversationId}` : undefined,
+                            );
                         }
                     }
                     break;
@@ -238,7 +264,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         connection,
         conversations,
         // The summary also counts chats this page has never opened.
-        totalUnread: unread?.total ?? conversations.reduce((total, conversation) => total + conversation.unreadCount, 0),
+        totalUnread: unread?.total ?? staffUnread ?? conversations.reduce((total, conversation) => total + conversation.unreadCount, 0),
         unread,
         isUserOnline: userId => onlineUsers.has(userId),
         retryConnection: () => setAttempt(current => current + 1),
@@ -252,7 +278,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         isStaff,
         supportTeamName: resolvedSupportTeamName,
         onMessageSent,
-    }), [transport, me, connection, conversations, unread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
+    }), [transport, restarts, me, connection, conversations, unread, staffUnread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
 
     return (
         <ChatContext value={value}>
