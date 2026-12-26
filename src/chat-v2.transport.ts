@@ -49,6 +49,7 @@ import {
     GET_CAPABILITIES,
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_CUSTOMER_ID,
+    GET_CAPABILITIES_DONE_AT,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
@@ -74,6 +75,7 @@ import {
     SET_CUSTOMER_LOCALE,
     SET_REACTION,
     withCustomerIdConversationField,
+    withDoneAtConversationField,
     withWelcomeLinesConversationField,
     withFollowerConversationFields,
 } from './chat-v2.operations.ts';
@@ -496,6 +498,19 @@ function isCapabilityProbe(operation: { name: string }): boolean {
 }
 
 /**
+ * Answers can arrive out of order. Messages only raise `latestMessageSequence`, and Done and reopening
+ * only raise `doneRevision`, so an answer behind on either is older: it must not undo a Done or a reopening.
+ */
+function keepNewerDoneState(known: ChatV2Conversation, next: ChatV2Conversation): ChatV2Conversation {
+    if (known.id !== next.id || (next.latestMessageSequence >= known.latestMessageSequence && next.doneRevision >= known.doneRevision)) {
+        return next;
+    }
+    const { done, doneAt, doneRevision, doneThroughSequence, lastMessageAt, latestMessageSequence, markDoneAvailable } = known;
+
+    return { ...next, done, doneAt: doneAt ?? null, doneRevision, doneThroughSequence: doneThroughSequence ?? null, lastMessageAt: lastMessageAt ?? null, latestMessageSequence, markDoneAvailable };
+}
+
+/**
  * A failed subscription. Over the socket the backend rejects an unknown field with a plain GraphQL
  * error, often without a code; its own errors always have one.
  */
@@ -550,6 +565,7 @@ export class ChatV2Transport implements ChatTransport {
     private hasFollowerNames = false;
     /** Staff: the backend advertises `customerId`, so conversation queries ask for it. */
     private hasCustomerId = false;
+    private hasDoneAt = false;
     /** The backend advertises `welcomeLines`: staff ask for them, customers record their locale. */
     private hasWelcomeLines = false;
     /** The backend advertises `welcomeLinesFallback`: Orders with no chat get lines, customers record their language without one. */
@@ -1302,7 +1318,7 @@ export class ChatV2Transport implements ChatTransport {
 
         const previousRead = scope.remote?.peerLastReadSequence;
 
-        scope.remote = remote;
+        scope.remote = this.isStaff && remote && scope.remote ? keepNewerDoneState(scope.remote, remote) : remote;
         // Opened by id, a conversation only says it belongs to an Order once loaded.
         if (remote?.channel === 'ORDER' && remote.orderId && !scope.orderId) {
             scope.kind = 'order';
@@ -1382,6 +1398,7 @@ export class ChatV2Transport implements ChatTransport {
         this.has1D = false;
         this.hasFollowerNames = false;
         this.hasCustomerId = false;
+        this.hasDoneAt = false;
         this.hasWelcomeLines = false;
         this.hasWelcomeLinesFallback = false;
         this.staffStart = false;
@@ -1538,8 +1555,10 @@ export class ChatV2Transport implements ChatTransport {
     private withConversationFields<TResult, TVariables>(operation: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
         const withWelcomeLines = this.isStaff && this.hasWelcomeLines ? withWelcomeLinesConversationField(operation) : operation;
         const withCustomerId = this.hasCustomerId ? withCustomerIdConversationField(withWelcomeLines) : withWelcomeLines;
+        const withFollowers = this.hasFollowerNames ? withFollowerConversationFields(withCustomerId) : withCustomerId;
 
-        return this.hasFollowerNames ? withFollowerConversationFields(withCustomerId) : withCustomerId;
+        // Not on the open mutation: it goes to the write origin, which may run an older release than the one that answered.
+        return this.hasDoneAt && operation.name !== OPEN_CONVERSATION.name ? withDoneAtConversationField(withFollowers) : withFollowers;
     }
 
     private toConversation(scope: Scope): ChatConversation {
@@ -1564,6 +1583,8 @@ export class ChatV2Transport implements ChatTransport {
             ...(scope.remoteId ? { remoteId: scope.remoteId } : {}),
             ...(scope.orderId ? { orderId: scope.orderId } : {}),
             ...(remote ? { done: remote.done, markDoneAvailable: remote.markDoneAvailable } : {}),
+            // The backend keeps the time after a customer message opens the chat again.
+            ...(this.isStaff && remote?.done && remote.doneAt ? { doneAt: new Date(remote.doneAt).toISOString() } : {}),
             ...(remote?.doneThroughSequence ? { doneThroughSequence: remote.doneThroughSequence } : {}),
             ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
             ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
@@ -2017,7 +2038,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `welcomeLinesFallback`, then `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
+     * this asks for `doneAt` (staff only), then `welcomeLinesFallback`, then `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      * The answer is taken at once at the end, so nothing sees half of it, and only by the session that asked.
      */
     private async loadChatCapabilities(): Promise<void> {
@@ -2027,6 +2048,7 @@ export class ChatV2Transport implements ChatTransport {
             has1D: false,
             hasFollowerNames: false,
             hasCustomerId: false,
+            hasDoneAt: false,
             hasWelcomeLines: false,
             hasWelcomeLinesFallback: false,
             staffStart: false,
@@ -2043,7 +2065,9 @@ export class ChatV2Transport implements ChatTransport {
                         try {
                             try {
                                 try {
-                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } })).chatV2Capabilities);
+                                    result = (this.isStaff ? await this.loadDoneAtCapabilities() : null)
+                                        ?? this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } })).chatV2Capabilities);
+                                    found.hasDoneAt = !!result?.doneAt;
                                     found.hasWelcomeLinesFallback = !!result?.welcomeLinesFallback;
                                 }
                                 catch {
@@ -2093,6 +2117,16 @@ export class ChatV2Transport implements ChatTransport {
             if (!this.hasWelcomeLinesFallback) {
                 this.dropFallbackWelcome();
             }
+        }
+    }
+
+    /** Staff: the newest flags, or `null` on a backend without `doneAt`. */
+    private async loadDoneAtCapabilities(): Promise<ChatV2Capabilities | null> {
+        try {
+            return this.unwrapNullable((await this.request(GET_CAPABILITIES_DONE_AT, { input: { audience: this.audience } })).chatV2Capabilities);
+        }
+        catch {
+            return null;
         }
     }
 

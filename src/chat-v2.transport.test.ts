@@ -70,6 +70,7 @@ class FakeBackend {
     constructor() {
         this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
         // Before welcomeLinesFallback, welcomeLines, customerId, inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
+        this.on('GetChatV2CapabilitiesDoneAt', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "doneAt" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesWelcomeFallback', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "welcomeLinesFallback" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesWelcomeLines', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "welcomeLines" on type "T_ChatV2Capabilities".'));
         this.on('GetChatV2CapabilitiesCustomerId', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "customerId" on type "T_ChatV2Capabilities".'));
@@ -2313,7 +2314,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.listConversations();
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
         let conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -2357,11 +2358,59 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         const conversations = await transport.listConversations();
 
-        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId']);
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId']);
         const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId'))).toBe(true);
         expect(conversations.find(item => item.remoteId === inbox[0]!.id)?.customerId).toBe(`user-${inbox[0]!.id}`);
+    });
+
+    it('asks for doneAt on staff conversation queries only when capabilities.doneAt is true, and exposes it while done', async () => {
+        const doneAt = '2026-12-27T01:05:00.000Z';
+        const [first, second] = inbox;
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: [{ ...first!, done: true, doneAt }, { ...second!, done: false, doneAt }], nextCursor: null }));
+        await transport.connect(ME);
+        await transport.listConversations();
+        expect(backend.calls.some(call => call.operationName !== 'GetChatV2CapabilitiesDoneAt' && call.query?.includes('doneAt'))).toBe(false);
+
+        backend.calls.length = 0;
+        backend.on('GetChatV2CapabilitiesDoneAt', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true, welcomeLinesFallback: true, doneAt: true,
+        }));
+        createStaffTransport();
+        await transport.connect(ME);
+        const conversations = await transport.listConversations();
+
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesDoneAt']);
+        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(conversationCalls.length).toBeGreaterThan(0);
+        expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence doneAt'))).toBe(true);
+        expect(conversations.find(item => item.remoteId === first!.id)?.doneAt).toBe(doneAt);
+        // Written in again since: the stored time no longer says anything about the chat.
+        expect(conversations.find(item => item.remoteId === second!.id)).not.toHaveProperty('doneAt');
+    });
+
+    it('keeps a newer Done or reopening when an older answer arrives late', async () => {
+        const [first] = inbox;
+        const base = { ...first!, latestMessageSequence: '01KDH000000000000000000002' };
+        let answer: Record<string, unknown> = { ...base, done: true, doneRevision: 3, markDoneAvailable: false };
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: [answer], nextCursor: null }));
+        const read = async () => (await transport.listConversations({ search: 'buyer@example.com' })).find(item => item.remoteId === first!.id);
+        createStaffTransport();
+        backend.on('GetChatV2CapabilitiesFull', () => ok('chatV2Capabilities', {
+            reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false,
+        }));
+        await transport.connect(ME);
+        expect(await read()).toMatchObject({ done: true, markDoneAvailable: false });
+
+        answer = { ...base, done: false, doneRevision: 2, markDoneAvailable: true };
+        expect(await read()).toMatchObject({ done: true, markDoneAvailable: false });
+
+        answer = { ...base, latestMessageSequence: '01KDH000000000000000000003', done: false, doneRevision: 4, markDoneAvailable: true };
+        expect(await read()).toMatchObject({ done: false, markDoneAvailable: true });
+
+        answer = { ...base, done: true, doneRevision: 3, markDoneAvailable: false };
+        expect(await read()).toMatchObject({ done: false, markDoneAvailable: true });
     });
 
     it('asks for welcomeLines on staff conversation queries only when capabilities.welcomeLines is true and exposes them', async () => {
@@ -2374,7 +2423,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         const conversations = await transport.listConversations();
 
-        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines']);
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines']);
         const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId welcomeLines'))).toBe(true);
@@ -2404,7 +2453,7 @@ describe('ChatV2Transport for staff', () => {
         const inboxCalls = backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts');
         expect(inboxCalls.map(call => call.query?.includes('followerNames'))).toEqual([true, false]);
         expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName))
-            .toEqual(['GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+            .toEqual(['GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         // Later queries leave the new fields out from the start.
         backend.calls.length = 0;

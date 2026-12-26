@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.21 - 2026-12-27
+
+- **Staff conversations carry `doneAt`**, when the chat was marked done, so every agent can see the
+  time, also after a reload. Asked for only on a backend that answers `chatV2Capabilities.doneAt`;
+  absent otherwise and once a customer writes again.
+- **A slow, older answer no longer undoes a Done or a reopening** in the staff inbox.
+
 ## 0.7.20 - 2026-12-25
 
 - **The customer's latest view decides the language staff see, as with TalkJS.** A chat saves its
