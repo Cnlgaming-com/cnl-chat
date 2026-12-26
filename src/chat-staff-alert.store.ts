@@ -39,8 +39,8 @@ interface AlertChat {
     /** The newest messages announced, or known when the store started. Kept after the chat is read. */
     announced?: string | undefined;
     announcedAudible?: string | undefined;
-    /** This agent's read mark, where a row told it. */
-    readThrough?: string;
+    /** This agent's read mark, where a row or their own `READ_STATE` told it. */
+    readThrough?: string | undefined;
 }
 
 type ChatFacts = { channel?: ChatV2Channel | null; orderId?: string | null; orderCode?: string | null; customerName?: string | null };
@@ -86,7 +86,7 @@ export class StaffAlertState {
     private readonly hooks: StaffAlertStateHooks;
     private readonly chats = new Map<string, AlertChat>();
     private readonly listeners = new Set<(value: void) => void>();
-    private readonly arrivalListeners = new Set<(arrival: StaffAlertArrival) => void>();
+    private readonly arrivalListeners = new Set<(arrivals: readonly StaffAlertArrival[]) => void>();
     /** Goes up with every newer version applied outside a snapshot. */
     private mark = 0;
     /** The first complete snapshot was applied, so what comes after it is new. */
@@ -111,7 +111,7 @@ export class StaffAlertState {
         };
     }
 
-    onArrival(listener: (arrival: StaffAlertArrival) => void): () => void {
+    onArrival(listener: (arrivals: readonly StaffAlertArrival[]) => void): () => void {
         this.arrivalListeners.add(listener);
 
         return () => {
@@ -164,9 +164,12 @@ export class StaffAlertState {
         }
 
         const chat = this.chatOf(conversationId, signal);
-        // Late, and by then the chat was read, answered or done.
-        const isOver = unreadVersion < chat.unreadVersion && chat.unread === 0;
 
+        // Read by this agent. A reply or Done that cleared the notice says no sequence: its message was
+        // never seen here, so the notice of it is still news, however late and with the number at 0.
+        if (signal.kind === 'READ_STATE') {
+            chat.readThrough = latest(chat.readThrough, signal.sequence);
+        }
         this.takeUnread(conversationId, chat, unreadCount, unreadVersion, true);
         // The badge counts per kind, which only a snapshot can tell now.
         this.isDoubtful ||= !chat.kind && chat.unread > 0;
@@ -174,7 +177,7 @@ export class StaffAlertState {
         const news = arrival ? this.takeArrival(chat, arrival.sequence, arrival.audibleSequence) : undefined;
 
         this.settle();
-        if (news && !isOver) {
+        if (news) {
             this.announce([{ conversationId, chat, preview: arrival?.preview, ...news }]);
         }
 
@@ -327,22 +330,18 @@ export class StaffAlertState {
     }
 
     private announce(news: Array<{ conversationId: string; chat: AlertChat; preview?: string | null | undefined; toast: boolean; chime: boolean }>): void {
-        const [only] = news;
-
-        if (!only) {
+        if (news.length === 0) {
             return;
         }
-        callAll(this.arrivalListeners, news.length === 1
-            ? {
-                    kind: only.chat.kind,
-                    conversationId: only.conversationId,
-                    ...(only.chat.customerName ? { customerName: only.chat.customerName } : {}),
-                    ...(only.preview ? { preview: only.preview } : {}),
-                    count: 1,
-                    toast: only.toast,
-                    chime: only.chime,
-                }
-            : { kind: null, count: news.length, toast: news.some(({ toast }) => toast), chime: news.some(({ chime }) => chime) });
+        // One per chat: only the app knows which chats the agent is active in, and leaves those out first.
+        callAll(this.arrivalListeners, news.map(({ conversationId, chat, preview, toast, chime }) => ({
+            kind: chat.kind,
+            conversationId,
+            ...(chat.customerName ? { customerName: chat.customerName } : {}),
+            ...(preview ? { preview } : {}),
+            toast,
+            chime,
+        })));
     }
 
     /** After everything of one answer or signal is applied. */

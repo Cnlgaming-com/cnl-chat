@@ -32,8 +32,9 @@ function notice(conversationId: string, unreadVersion: number, unreadCount: numb
     return { kind: 'NEW_NOTICE', conversationId, channel: 'ORDER', unreadVersion, unreadCount, arrival: { sequence, audibleSequence, preview } };
 }
 
-function readState(conversationId: string, unreadVersion: number, unreadCount: number): ChatV2Signal {
-    return { kind: 'READ_STATE', conversationId, channel: 'ORDER', unreadVersion, unreadCount };
+/** `sequence`: read through here by this agent. `null`: a reply or Done cleared it. */
+function readState(conversationId: string, unreadVersion: number, unreadCount: number, sequence: string | null): ChatV2Signal {
+    return { kind: 'READ_STATE', conversationId, channel: 'ORDER', unreadVersion, unreadCount, sequence };
 }
 
 describe('StaffAlertState', () => {
@@ -51,14 +52,14 @@ describe('StaffAlertState', () => {
         onDoubt.mockReset();
         arrivals = [];
         state = new StaffAlertState({ onUnread, onDoubt });
-        state.onArrival(arrival => arrivals.push(arrival));
+        state.onArrival(batch => arrivals.push(...batch));
     });
 
     it('keeps the highest version of signals out of order or sent twice (20)', () => {
         snapshot();
         state.applyInbox(inbox('a', 3, false));
         state.applyInbox(inbox('a', 2, true));
-        state.applyNotice(readState('a', 12, 0));
+        state.applyNotice(readState('a', 12, 0, 's1'));
         state.applyNotice(notice('a', 11, 1, 's1'));
         state.applyNotice(notice('b', 5, 1, 's1'));
         state.applyNotice(notice('b', 5, 1, 's1'));
@@ -121,7 +122,7 @@ describe('StaffAlertState', () => {
             expect(state.unreadOf('a')).toBe(0);
 
             vi.advanceTimersByTime(4000);
-            state.applyNotice(readState('a', 11, 1));
+            state.applyNotice(readState('a', 11, 1, 's2'));
             expect(state.unreadOf('a')).toBe(1);
             expect(onDoubt).toHaveBeenCalledTimes(1);
 
@@ -145,7 +146,10 @@ describe('StaffAlertState', () => {
         expect(arrivals).toEqual([]);
 
         snapshot({ unread: [unread('old', 1, 4, 's4'), unread('a', 5, 1, 's5'), unread('b', 6, 1, 's6', null)] });
-        expect(arrivals).toEqual([{ kind: null, count: 2, toast: true, chime: true }]);
+        expect(arrivals).toEqual([
+            { kind: 'order', conversationId: 'a', toast: true, chime: true },
+            { kind: 'order', conversationId: 'b', toast: true, chime: false },
+        ]);
     });
 
     it('names the chat when a snapshot finds one new message, with its text only if it is that message (37)', () => {
@@ -156,7 +160,7 @@ describe('StaffAlertState', () => {
             changed: [row('new', { channel: 'ORDER', revision: 2, alert: { waitingSince: T0, isNewSession: true }, lastMessage: { id: 'm5', kind: 'CUSTOMER', sequence: 's5', sentAt: T0, preview: 'Where is it?', hasAttachment: false } })],
         });
 
-        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Vinh', preview: 'Where is it?', count: 1, toast: true, chime: true }]);
+        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Vinh', preview: 'Where is it?', toast: true, chime: true }]);
         expect(state.getSnapshot().waiting.get('new')).toEqual({
             conversationId: 'new', kind: 'order', orderId: 'o-1', orderCode: 'ORD-1', customerName: 'Vinh', waitingSince: Date.parse(T0), isNewSession: true, revision: 2,
         });
@@ -176,19 +180,56 @@ describe('StaffAlertState', () => {
     it('ends at 0 when a question is read at once, whichever signal comes first (29)', () => {
         snapshot();
         state.applyNotice(notice('a', 5, 1, 's1'));
-        state.applyNotice(readState('a', 6, 0));
-        state.applyNotice(readState('b', 6, 0));
+        state.applyNotice(readState('a', 6, 0, 's1'));
+        state.applyNotice(readState('b', 6, 0, 's1'));
         state.applyNotice(notice('b', 5, 1, 's1'));
 
         expect(state.getSnapshot().unread.total).toBe(0);
         expect(arrivals.map(({ conversationId }) => conversationId)).toEqual(['a']);
     });
 
+    it.each([['a reply', 11], ['Done', 12]])('still announces a question whose notice comes after %s cleared it (29)', (_name, version) => {
+        snapshot();
+        state.applyNotice(readState('a', version, 0, null));
+        state.applyNotice(notice('a', 10, 1, 's1'));
+        state.applyNotice(notice('a', 10, 1, 's1'));
+
+        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'a', preview: 'Hi', toast: true, chime: true }]);
+        expect(state.getSnapshot().unread.total).toBe(0);
+    });
+
+    it('drops only what this agent has read of late notices, also after a partial read', () => {
+        snapshot();
+        state.applyNotice(readState('a', 12, 1, 's2'));
+        state.applyNotice(notice('a', 10, 2, 's2'));
+        expect(arrivals).toEqual([]);
+
+        state.applyNotice(notice('a', 11, 3, 's3', 's2'));
+        expect(arrivals).toMatchObject([{ conversationId: 'a', toast: true, chime: false }]);
+        expect(state.unreadOf('a')).toBe(1);
+    });
+
+    it('gives one batch per snapshot with an item per chat, so the app can leave out an active one (37, 60, 71)', () => {
+        const listener = vi.fn();
+
+        snapshot();
+        state.onArrival(listener);
+        snapshot({ unread: [unread('active', 5, 1, 's5'), unread('quiet', 6, 1, 's6', null)] });
+
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener.mock.calls[0]![0]).toEqual([
+            { kind: 'order', conversationId: 'active', toast: true, chime: true },
+            { kind: 'order', conversationId: 'quiet', toast: true, chime: false },
+        ]);
+        snapshot();
+        expect(listener).toHaveBeenCalledTimes(1);
+    });
+
     it('leaves the text out when the agent may not read it (30)', () => {
         snapshot();
         state.applyNotice(notice('a', 5, 1, 's1', 's1', null));
 
-        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'a', count: 1, toast: true, chime: true }]);
+        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'a', toast: true, chime: true }]);
     });
 
     it('stays silent for a lost "thanks", alone or after an announced question (60)', () => {

@@ -292,16 +292,14 @@ export interface StaffAlertSnapshot {
     clockOffsetMs: number;
 }
 
-/** New customer messages for this agent. A chat's messages are announced once. */
+/** New customer messages for this agent in one chat. A chat's messages are announced once. */
 export interface StaffAlertArrival {
-    /** `null` when several chats were merged. */
+    /** `null` when the backend didn't say. */
     kind: ChatConversationKind | null;
-    /** Backend conversation id. Unset when several chats were merged. */
-    conversationId?: string;
+    /** Backend conversation id. */
+    conversationId: string;
     customerName?: string;
     preview?: string;
-    /** Chats merged. */
-    count: number;
     toast: boolean;
     chime: boolean;
 }
@@ -310,7 +308,11 @@ export interface StaffAlertStore {
     /** The same object until something changes. */
     getSnapshot: () => StaffAlertSnapshot;
     subscribe: (listener: () => void) => () => void;
-    onArrival: (listener: (arrival: StaffAlertArrival) => void) => () => void;
+    /**
+     * Called once per signal or snapshot, with one item per chat and never none. Leave out the chats
+     * the agent is active in, then show at most one toast and play at most one chime for the rest.
+     */
+    onArrival: (listener: (arrivals: readonly StaffAlertArrival[]) => void) => () => void;
     /** Asks the server now, or once it allows it again. Never rejects. */
     refresh: () => Promise<void>;
 }

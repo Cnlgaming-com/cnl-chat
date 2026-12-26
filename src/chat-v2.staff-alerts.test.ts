@@ -282,7 +282,7 @@ describe('ChatV2Transport with staffAlerts', () => {
                 rows = rows.filter(row => !event.conversationIds.includes(row.id));
             }
         });
-        transport.staffAlerts!.onArrival(arrival => arrivals.push(arrival));
+        transport.staffAlerts!.onArrival(batch => arrivals.push(...batch));
     });
 
     afterEach(() => {
@@ -673,8 +673,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(new Set(events.flatMap(event => (event.type === 'conversation' ? [event.conversation.remoteId] : [])))).toEqual(new Set(['100', '200', '250']));
             expect(rows).toHaveLength(300);
             expect(ids().slice(0, 3)).toEqual(['200', '100', '001']);
-            // One toast and one chime for both.
-            expect(arrivals).toEqual([{ kind: null, count: 2, toast: true, chime: true }]);
+            expect(arrivals).toMatchObject([{ conversationId: '100', toast: true, chime: true }, { conversationId: '200', toast: true, chime: true }]);
         });
 
         it('finds a new customer whose signal was lost (37, 38)', async () => {
@@ -691,7 +690,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(ids()[0]).toBe('new');
             expect(rowOf('new')).toMatchObject({ unreadCount: 1, orderCode: 'ORD-new', lastMessage: { text: 'Hello?' } });
             expect(store().unread).toEqual({ order: 1, general: 0, total: 1 });
-            expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Customer new', preview: 'Hello?', count: 1, toast: true, chime: true }]);
+            expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Customer new', preview: 'Hello?', toast: true, chime: true }]);
             // Rings by when it was written, however late it was found.
             expect(store().waiting.get('new')).toMatchObject({ waitingSince: wroteAt, isNewSession: true });
         });
