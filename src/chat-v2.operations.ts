@@ -79,6 +79,8 @@ export interface ChatV2Conversation {
     doneRevision: number;
     /** Sequence of the last message the most recent Done covered. */
     doneThroughSequence?: string | null;
+    /** Staff only: when the most recent Done was saved. Asked for only when `capabilities.doneAt` is true. */
+    doneAt?: string | null;
     /** Staff viewers get followers (excluding the viewer) in first-reply order; customers get names in GENERAL (`[]` when none) and `null` in ORDER. */
     followerNames?: string[] | null;
     /** Whether the viewer follows this conversation. */
@@ -196,6 +198,8 @@ export interface ChatV2Capabilities {
      * `chatV2StaffWelcomeLines` and get `CUSTOMER_LOCALE` with `customerId` on the inbox. Missing on older backends.
      */
     welcomeLinesFallback?: boolean;
+    /** Staff conversations carry `doneAt`. Missing on older backends. */
+    doneAt?: boolean;
     /** Staff: signals carry the new values, and `chatV2StaffAlerts` answers what waits and is unread. Missing on older backends. */
     staffAlerts?: boolean;
 }
@@ -295,6 +299,8 @@ export interface ChatV2Signal {
     done?: boolean | null;
     /** Messages since the last Done, an agent's too: Mark done has something to close. */
     hasOpenWork?: boolean | null;
+    /** `INBOX`: when the most recent Done was saved. Kept after the chat opens again. */
+    doneAt?: string | null;
     alert?: ChatV2Alert | null;
     lastMessage?: ChatV2LastMessage | null;
     /** `FOLLOW`. */
@@ -333,6 +339,13 @@ export function withFollowerConversationFields<TResult, TVariables>(op: ChatV2Op
 export function withCustomerIdConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
     return op.query.includes('doneThroughSequence')
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence customerId') }
+        : op;
+}
+
+/** Added to conversation queries only when the backend advertises `capabilities.doneAt`. */
+export function withDoneAtConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence doneAt') }
         : op;
 }
 
@@ -504,7 +517,19 @@ export function withWelcomeLinesConversationField<TResult, TVariables>(op: ChatV
         : op;
 }
 
-/** Staff only: the same with `staffAlerts`. An older backend rejects it, so ask with `GET_CAPABILITIES_WELCOME_FALLBACK` next. */
+/** Staff only: the same with `doneAt`. An older backend rejects it, so ask with `GET_CAPABILITIES_WELCOME_FALLBACK` next. */
+export const GET_CAPABILITIES_DONE_AT = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesDoneAt', `
+query GetChatV2CapabilitiesDoneAt($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt }
+  }
+}`);
+
+/** Staff only: the same with `staffAlerts`. An older backend rejects it, so ask with `GET_CAPABILITIES_DONE_AT` next. */
 export const GET_CAPABILITIES_STAFF_ALERTS = operation<
     { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
     { input: { audience: ChatV2Audience } }
@@ -512,7 +537,7 @@ export const GET_CAPABILITIES_STAFF_ALERTS = operation<
 query GetChatV2CapabilitiesStaffAlerts($input: Input_ChatV2Capabilities!) {
   chatV2Capabilities(input: $input) {
     success message
-    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback staffAlerts }
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt staffAlerts }
   }
 }`);
 
@@ -722,7 +747,7 @@ export const INBOX_UPDATES_STAFF_ALERTS = operation<
 subscription ChatV2InboxUpdatesStaffAlerts($audience: E_ChatV2Audience!) {
   chatV2Inbox(audience: $audience, withNotices: true) {
     kind conversationId sequence customerId
-    revision channel orderId orderCode customerName done hasOpenWork alert { ${ALERT_FIELDS} } lastMessage { ${LAST_MESSAGE_FIELDS} }
+    revision channel orderId orderCode customerName done doneAt hasOpenWork alert { ${ALERT_FIELDS} } lastMessage { ${LAST_MESSAGE_FIELDS} }
     following followVersion
     unreadCount unreadVersion arrival { sequence audibleSequence preview }
   }
@@ -749,6 +774,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
     GET_CAPABILITIES_STAFF_ALERTS,
+    GET_CAPABILITIES_DONE_AT,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CAPABILITIES_CUSTOMER_ID,

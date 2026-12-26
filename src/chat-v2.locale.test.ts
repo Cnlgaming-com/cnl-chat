@@ -81,6 +81,7 @@ class FakeBackend {
         this.on(CAPS, () => capabilities());
         // Staff ask for this first; a backend without it rejects the field.
         this.on('GetChatV2CapabilitiesStaffAlerts', () => graphqlError('GRAPHQL_VALIDATION_FAILED'));
+        this.on('GetChatV2CapabilitiesDoneAt', () => graphqlError('GRAPHQL_VALIDATION_FAILED'));
         this.on(SAVE, () => saved);
         this.on(READ, ({ variables }) => ok('chatV2Conversation', variables.input?.['channel'] === 'GENERAL' ? null : conversation()));
         this.on(PAGE, () => ok('chatV2Conversations', { items: [], nextCursor: null }));

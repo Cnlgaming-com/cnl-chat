@@ -184,6 +184,8 @@ class FakeBackend {
         switch (name) {
             case 'GetChatV2CapabilitiesStaffAlerts':
                 return this.staffAlerts === 'unknown' ? failed('GRAPHQL_VALIDATION_FAILED') : ok('chatV2Capabilities', { ...FLAGS, staffAlerts: this.staffAlerts });
+            case 'GetChatV2CapabilitiesDoneAt':
+                return this.staffAlerts === 'unknown' ? failed('GRAPHQL_VALIDATION_FAILED') : ok('chatV2Capabilities', FLAGS);
             case 'GetChatV2CapabilitiesWelcomeFallback':
                 return ok('chatV2Capabilities', FLAGS);
             case LIST:
@@ -351,14 +353,14 @@ describe('ChatV2Transport with staffAlerts', () => {
             type T_ChatV2Alert { waitingSince: DateTime! isNewSession: Boolean! }
             type T_ChatV2LastMessage { id: String! kind: E_ChatV2AuthorKind! sequence: String! sentAt: DateTime! preview: String hasAttachment: Boolean! }
             type T_ChatV2Conversation { id: ID! channel: E_ChatV2Channel! orderId: String latestMessageSequence: String! lastMessageAt: DateTime lastReadSequence: String! unreadCount: Int! unreadCountCapped: Boolean!
-                done: Boolean! doneRevision: Int! doneThroughSequence: String markDoneAvailable: Boolean! peerLastReadSequence: String! customerName: String orderCode: String followVersion: Int!
+                done: Boolean! doneRevision: Int! doneThroughSequence: String doneAt: DateTime markDoneAvailable: Boolean! peerLastReadSequence: String! customerName: String orderCode: String followVersion: Int!
                 agentUnreadCount: Int agentUnreadVersion: Float revision: Int alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage }
             type T_ChatV2Arrival { sequence: String! audibleSequence: String preview: String }
             type T_ChatV2Signal { kind: String! conversationId: String sequence: String customerId: String
-                revision: Int channel: E_ChatV2Channel orderId: String orderCode: String customerName: String done: Boolean hasOpenWork: Boolean alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage
+                revision: Int channel: E_ChatV2Channel orderId: String orderCode: String customerName: String done: Boolean doneAt: DateTime hasOpenWork: Boolean alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage
                 following: Boolean followVersion: Int unreadCount: Int unreadVersion: Float arrival: T_ChatV2Arrival }
             type T_ChatV2Capabilities { reply: Boolean! reactions: Boolean! reactionEmojis: [String!]! staffStart: Boolean! inboxSearch: Boolean! readReceipts: Boolean! customerUnread: Boolean! followerNames: Boolean!
-                inboxOrderSearch: Boolean! customerId: Boolean! welcomeLines: Boolean! welcomeLinesFallback: Boolean! staffAlerts: Boolean! }
+                inboxOrderSearch: Boolean! customerId: Boolean! welcomeLines: Boolean! welcomeLinesFallback: Boolean! doneAt: Boolean! staffAlerts: Boolean! }
             type T_ChatV2WaitingChat { conversationId: String! channel: E_ChatV2Channel! orderId: String orderCode: String customerName: String waitingSince: DateTime! isNewSession: Boolean! revision: Int! }
             type T_ChatV2UnreadChat { conversationId: String! channel: E_ChatV2Channel! count: Int! version: Float! lastSequence: String! audibleSequence: String }
             type T_ChatV2StaffAlerts { waiting: [T_ChatV2WaitingChat!]! unread: [T_ChatV2UnreadChat!]! changed: [T_ChatV2Conversation!]! tooManyChanged: Boolean! nextCursor: String watermark: DateTime! serverTime: DateTime! viewerId: ID! }
@@ -624,7 +626,7 @@ describe('ChatV2Transport with staffAlerts', () => {
 
         it.each([
             ['the first answer says so', true, ['GetChatV2CapabilitiesStaffAlerts']],
-            ['a backend that lacks the newest field says so', 'unknown', ['GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesWelcomeFallback']],
+            ['a backend that lacks the newest field says so', 'unknown', ['GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesDoneAt']],
         ] as const)('asks nothing more on connect when %s', async (_name, staffAlerts, asked) => {
             backend.staffAlerts = staffAlerts;
             backend.override.set(asked.at(-1)!, () => failed('UNAUTHENTICATED'));
@@ -639,7 +641,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('RETRYABLE_DEPENDENCY'));
             await transport.connect(ME);
 
-            expect(backend.names).toEqual([...Array.from({ length: 3 }, () => 'GetChatV2CapabilitiesStaffAlerts'), 'GetChatV2CapabilitiesWelcomeFallback', LIST]);
+            expect(backend.names).toEqual([...Array.from({ length: 3 }, () => 'GetChatV2CapabilitiesStaffAlerts'), 'GetChatV2CapabilitiesDoneAt', LIST]);
             expect(store().status).toBe('off');
         });
 

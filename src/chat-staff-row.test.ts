@@ -39,10 +39,11 @@ describe('staff row merge', () => {
         expect(applyInboxSignal(both, message)).toBeNull();
     });
 
-    it('closes the work on Done and opens it again on the next message', () => {
-        const done = applyInboxSignal(row(), { kind: 'INBOX', conversationId: 'a', revision: 6, channel: 'GENERAL', done: true, lastMessage: { ...message.lastMessage!, sequence: 's1', sentAt: T0 } })!;
+    it('closes the work on Done, with its saved time in place of an earlier one, and opens it again on the next message', () => {
+        const DONE_AT = '2026-12-27T03:05:00.000Z';
+        const done = applyInboxSignal(row({ doneAt: '2026-12-26T00:00:00.000Z' }), { kind: 'INBOX', conversationId: 'a', revision: 6, channel: 'GENERAL', done: true, doneAt: DONE_AT, lastMessage: { ...message.lastMessage!, sequence: 's1', sentAt: T0 } })!;
 
-        expect(done).toMatchObject({ done: true, markDoneAvailable: false, doneThroughSequence: 's1' });
+        expect(done).toMatchObject({ done: true, doneAt: DONE_AT, markDoneAvailable: false, doneThroughSequence: 's1' });
         expect(applyInboxSignal(done, { ...message, revision: 7 })).toMatchObject({ done: false, markDoneAvailable: true });
     });
 

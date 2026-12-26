@@ -182,6 +182,8 @@ export interface ChatConversation {
     orderId?: string;
     /** Staff: the work in this conversation was marked done, and no customer message came after. */
     done?: boolean;
+    /** Staff: when it was marked done, while `done`. Absent on a backend without `capabilities.doneAt`. */
+    doneAt?: string;
     /** Sequence of the last message covered by the most recent Done. */
     doneThroughSequence?: string;
     /**

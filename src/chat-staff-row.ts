@@ -70,6 +70,7 @@ export function applyInboxSignal(known: ChatV2Conversation | null | undefined, s
         // Done closes the open work; the next message opens it again, an agent's included (`done` then stays true).
         markDoneAvailable: canReply && (signal.hasOpenWork ?? !done),
         ...(isNowDone && !signal.hasOpenWork && lastMessage ? { doneThroughSequence: lastMessage.sequence } : {}),
+        doneAt: signal.doneAt ?? null,
         alert: signal.alert ?? null,
         ...(lastMessage ? { lastMessage, latestMessageSequence: lastMessage.sequence, lastMessageAt: lastMessage.sentAt } : {}),
     };
