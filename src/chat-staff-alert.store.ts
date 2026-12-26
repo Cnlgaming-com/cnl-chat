@@ -165,8 +165,7 @@ export class StaffAlertState {
 
         const chat = this.chatOf(conversationId, signal);
 
-        // Read by this agent. A reply or Done that cleared the notice says no sequence: its message was
-        // never seen here, so the notice of it is still news, however late and with the number at 0.
+        // Read by this agent. A reply or Done that cleared the notice says no sequence.
         if (signal.kind === 'READ_STATE') {
             chat.readThrough = latest(chat.readThrough, signal.sequence);
         }
@@ -174,6 +173,7 @@ export class StaffAlertState {
         // The badge counts per kind, which only a snapshot can tell now.
         this.isDoubtful ||= !chat.kind && chat.unread > 0;
 
+        // News also when it was read or cleared first: an open chat reads by itself, with the agent away.
         const news = arrival ? this.takeArrival(chat, arrival.sequence, arrival.audibleSequence) : undefined;
 
         this.settle();
@@ -219,7 +219,7 @@ export class StaffAlertState {
             unreadTold.add(conversationId);
             this.takeUnread(conversationId, chat, entry.count, entry.version, false);
 
-            const found = this.takeArrival(chat, entry.lastSequence, entry.audibleSequence);
+            const found = this.takeArrival(chat, entry.lastSequence, entry.audibleSequence, chat.readThrough);
             const preview = previews.get(conversationId);
 
             if (found) {
@@ -319,9 +319,9 @@ export class StaffAlertState {
     }
 
     /** What of an arrival is new, by the newest message and the newest audible one. Remembers both. */
-    private takeArrival(chat: AlertChat, sequence: string, audibleSequence: string | null | undefined): { toast: boolean; chime: boolean } | undefined {
-        const toast = isAfter(sequence, chat.announced) && isAfter(sequence, chat.readThrough);
-        const chime = isAfter(audibleSequence, chat.announcedAudible) && isAfter(audibleSequence, chat.readThrough);
+    private takeArrival(chat: AlertChat, sequence: string, audibleSequence: string | null | undefined, readThrough?: string): { toast: boolean; chime: boolean } | undefined {
+        const toast = isAfter(sequence, chat.announced) && isAfter(sequence, readThrough);
+        const chime = isAfter(audibleSequence, chat.announcedAudible) && isAfter(audibleSequence, readThrough);
 
         chat.announced = latest(chat.announced, sequence);
         chat.announcedAudible = latest(chat.announcedAudible, audibleSequence);

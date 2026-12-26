@@ -66,8 +66,8 @@ describe('StaffAlertState', () => {
 
         expect(state.getSnapshot().waiting.size).toBe(0);
         expect(state.getSnapshot().unread).toEqual({ order: 1, general: 0, total: 1 });
-        // The late notice of a chat that was read since is not announced, and the double only once.
-        expect(arrivals).toHaveLength(1);
+        // A read does not make a message old news, and the double is announced only once.
+        expect(arrivals.map(({ conversationId }) => conversationId)).toEqual(['a', 'b']);
     });
 
     it('keeps a signal that arrives during a snapshot, and clears what the snapshot no longer has (21, 22)', () => {
@@ -185,7 +185,7 @@ describe('StaffAlertState', () => {
         state.applyNotice(notice('b', 5, 1, 's1'));
 
         expect(state.getSnapshot().unread.total).toBe(0);
-        expect(arrivals.map(({ conversationId }) => conversationId)).toEqual(['a']);
+        expect(arrivals.map(({ conversationId }) => conversationId)).toEqual(['a', 'b']);
     });
 
     it.each([['a reply', 11], ['Done', 12]])('still announces a question whose notice comes after %s cleared it (29)', (_name, version) => {
@@ -198,15 +198,23 @@ describe('StaffAlertState', () => {
         expect(state.getSnapshot().unread.total).toBe(0);
     });
 
-    it('drops only what this agent has read of late notices, also after a partial read', () => {
+    it('announces a message the open chat marked read before its notice came: the agent may be away (85)', () => {
         snapshot();
-        state.applyNotice(readState('a', 12, 1, 's2'));
-        state.applyNotice(notice('a', 10, 2, 's2'));
-        expect(arrivals).toEqual([]);
+        state.applyRows([row('a', { latestMessageSequence: 's2', lastReadSequence: 's2' })]);
+        state.applyNotice(notice('a', 10, 1, 's2'));
+        state.applyNotice(readState('a', 11, 0, 's2'));
+        state.applyNotice(notice('a', 10, 1, 's2'));
 
-        state.applyNotice(notice('a', 11, 3, 's3', 's2'));
+        expect(arrivals).toMatchObject([{ conversationId: 'a', unreadCount: 1, toast: true, chime: true }]);
+        expect(state.unreadOf('a')).toBe(0);
+    });
+
+    it('does not chime for a question read before a snapshot that has only a newer "thanks"', () => {
+        snapshot();
+        state.applyRows([row('a', { lastReadSequence: 's2' })]);
+        snapshot({ unread: [unread('a', 12, 1, 's3', 's2')] });
+
         expect(arrivals).toMatchObject([{ conversationId: 'a', toast: true, chime: false }]);
-        expect(state.unreadOf('a')).toBe(1);
     });
 
     it('gives one batch per snapshot with an item per chat, so the app can leave out an active one (37, 60, 71)', () => {
