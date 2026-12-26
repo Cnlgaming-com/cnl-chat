@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.22 - 2026-12-27
 
 Only on a backend that answers `chatV2Capabilities.staffAlerts`, and only for staff. Elsewhere nothing
 changes, except that a staff connection asks for the new capability first (one more request on an older
