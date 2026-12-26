@@ -119,7 +119,7 @@ without a request, and one snapshot about every two minutes finds what a lost si
 | :-- | :-- |
 | `getSnapshot()` | `status`, `waiting` (every chat waiting for an answer, by backend id, longest wait first), `unread` (this agent's messages: `order`, `general`, `total`) and `clockOffsetMs`. The same object until something changes |
 | `subscribe(listener)` | Called after each change; fits `useSyncExternalStore` |
-| `onArrival(listener)` | New customer messages, as one list per signal or snapshot (never empty) with one item per chat: `kind`, `conversationId`, `customerName`, `preview`, `toast`, `chime` |
+| `onArrival(listener)` | New customer messages, as one list per signal or snapshot (never empty) with one item per chat: `kind`, `conversationId`, `customerName`, `preview`, `unreadCount`, `toast`, `chime` |
 | `refresh()` | Takes a snapshot now, unless the server asked to wait |
 
 `status` is `off` when the backend lacks the capability (keep the old alerts then), `loading` until the

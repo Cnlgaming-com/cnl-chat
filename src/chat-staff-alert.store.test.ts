@@ -147,8 +147,8 @@ describe('StaffAlertState', () => {
 
         snapshot({ unread: [unread('old', 1, 4, 's4'), unread('a', 5, 1, 's5'), unread('b', 6, 1, 's6', null)] });
         expect(arrivals).toEqual([
-            { kind: 'order', conversationId: 'a', toast: true, chime: true },
-            { kind: 'order', conversationId: 'b', toast: true, chime: false },
+            { kind: 'order', conversationId: 'a', unreadCount: 1, toast: true, chime: true },
+            { kind: 'order', conversationId: 'b', unreadCount: 1, toast: true, chime: false },
         ]);
     });
 
@@ -160,7 +160,7 @@ describe('StaffAlertState', () => {
             changed: [row('new', { channel: 'ORDER', revision: 2, alert: { waitingSince: T0, isNewSession: true }, lastMessage: { id: 'm5', kind: 'CUSTOMER', sequence: 's5', sentAt: T0, preview: 'Where is it?', hasAttachment: false } })],
         });
 
-        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Vinh', preview: 'Where is it?', toast: true, chime: true }]);
+        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Vinh', preview: 'Where is it?', unreadCount: 1, toast: true, chime: true }]);
         expect(state.getSnapshot().waiting.get('new')).toEqual({
             conversationId: 'new', kind: 'order', orderId: 'o-1', orderCode: 'ORD-1', customerName: 'Vinh', waitingSince: Date.parse(T0), isNewSession: true, revision: 2,
         });
@@ -194,7 +194,7 @@ describe('StaffAlertState', () => {
         state.applyNotice(notice('a', 10, 1, 's1'));
         state.applyNotice(notice('a', 10, 1, 's1'));
 
-        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'a', preview: 'Hi', toast: true, chime: true }]);
+        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'a', preview: 'Hi', unreadCount: 0, toast: true, chime: true }]);
         expect(state.getSnapshot().unread.total).toBe(0);
     });
 
@@ -218,8 +218,8 @@ describe('StaffAlertState', () => {
 
         expect(listener).toHaveBeenCalledTimes(1);
         expect(listener.mock.calls[0]![0]).toEqual([
-            { kind: 'order', conversationId: 'active', toast: true, chime: true },
-            { kind: 'order', conversationId: 'quiet', toast: true, chime: false },
+            { kind: 'order', conversationId: 'active', unreadCount: 1, toast: true, chime: true },
+            { kind: 'order', conversationId: 'quiet', unreadCount: 1, toast: true, chime: false },
         ]);
         snapshot();
         expect(listener).toHaveBeenCalledTimes(1);
@@ -229,7 +229,7 @@ describe('StaffAlertState', () => {
         snapshot();
         state.applyNotice(notice('a', 5, 1, 's1', 's1', null));
 
-        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'a', toast: true, chime: true }]);
+        expect(arrivals).toEqual([{ kind: 'order', conversationId: 'a', unreadCount: 1, toast: true, chime: true }]);
     });
 
     it('stays silent for a lost "thanks", alone or after an announced question (60)', () => {

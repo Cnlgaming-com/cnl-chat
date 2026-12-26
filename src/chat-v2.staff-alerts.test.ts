@@ -1038,7 +1038,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(ids()[0]).toBe('new');
             expect(rowOf('new')).toMatchObject({ unreadCount: 1, orderCode: 'ORD-new', lastMessage: { text: 'Hello?' } });
             expect(store().unread).toEqual({ order: 1, general: 0, total: 1 });
-            expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Customer new', preview: 'Hello?', toast: true, chime: true }]);
+            expect(arrivals).toEqual([{ kind: 'order', conversationId: 'new', customerName: 'Customer new', preview: 'Hello?', unreadCount: 1, toast: true, chime: true }]);
             // Rings by when it was written, however late it was found.
             expect(store().waiting.get('new')).toMatchObject({ waitingSince: wroteAt, isNewSession: true });
         });

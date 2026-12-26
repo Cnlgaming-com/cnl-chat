@@ -300,6 +300,8 @@ export interface StaffAlertArrival {
     conversationId: string;
     customerName?: string;
     preview?: string;
+    /** What this agent has not read in the chat now. 0 when a colleague's reply or Done came first. */
+    unreadCount: number;
     toast: boolean;
     chime: boolean;
 }

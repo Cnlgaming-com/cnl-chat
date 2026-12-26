@@ -8,7 +8,7 @@ backend).
 
 - **Staff alerts are pushed, not polled.** `transport.staffAlerts` (`StaffAlertStore`) says which chats
   wait for an answer and since when, this agent's unread messages per kind, the server clock, and when a
-  new messages arrive (`onArrival`: a list with one item per chat, with `toast` and `chime`, so the app
+  new messages arrive (`onArrival`: a list with one item per chat, with `unreadCount`, `toast` and `chime`, so the app
   can leave out the chats the agent is active in). It covers every chat, loaded or not.
   `status` is `off` without the capability and `signedOut` once the session is over; then the transport
   stops all its requests and timers until the next `connect`.

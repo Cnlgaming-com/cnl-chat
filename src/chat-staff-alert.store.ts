@@ -339,6 +339,7 @@ export class StaffAlertState {
             conversationId,
             ...(chat.customerName ? { customerName: chat.customerName } : {}),
             ...(preview ? { preview } : {}),
+            unreadCount: chat.unread,
             toast,
             chime,
         })));
