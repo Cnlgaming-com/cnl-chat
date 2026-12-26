@@ -152,8 +152,17 @@ export function threadReducer(state: ChatThreadState, action: ChatThreadAction):
     }
 }
 
-/** Keeps the inbox newest-first and free of duplicates. */
-export function upsertConversation(conversations: ChatConversation[], incoming: ChatConversation): ChatConversation[] {
+/**
+ * Keeps the inbox newest-first and free of duplicates. `byRemoteId`: chats with the same time go by
+ * their backend id, the greater first, like the backend's pages. Otherwise the latest update goes first.
+ */
+export function upsertConversation(conversations: ChatConversation[], incoming: ChatConversation, byRemoteId = false): ChatConversation[] {
+    const tie = (a: ChatConversation, b: ChatConversation) => {
+        const [aId, bId] = [a.remoteId ?? '', b.remoteId ?? ''];
+
+        return !byRemoteId || aId === bId ? 0 : aId > bId ? -1 : 1;
+    };
+
     return [incoming, ...conversations.filter(conversation => conversation.id !== incoming.id)]
-        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || tie(a, b));
 }

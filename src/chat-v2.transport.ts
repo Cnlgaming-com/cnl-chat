@@ -20,6 +20,7 @@ import type {
     ChatSenderRole,
     ChatTransport,
     ChatUser,
+    StaffAlertStore,
 } from './chat.type.ts';
 import type {
     ChatV2Audience,
@@ -27,6 +28,7 @@ import type {
     ChatV2Capabilities,
     ChatV2Conversation,
     ChatV2DoneResultKind,
+    ChatV2LastMessage,
     ChatV2Message,
     ChatV2Operation,
     ChatV2PageInput,
@@ -36,8 +38,14 @@ import type {
     ChatV2Signal,
     ChatV2StaffConversationInput,
 } from './chat-v2.operations.ts';
+import type { StaffAlertSyncHooks } from './chat-staff-alert.sync.ts';
+import type { StaffList } from './chat-staff-row.ts';
 
-import { DEFAULT_SUPPORT_TEAM_NAME, withMyReaction } from './chat.util.ts';
+import { STAFF_ALERT_DOUBT_MS, StaffAlertState, toKind } from './chat-staff-alert.store.ts';
+import { LIVE_START_WAIT_MS, StaffAlertSync } from './chat-staff-alert.sync.ts';
+import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow, placeOf } from './chat-staff-row.ts';
+import { upsertConversation } from './chat.reducer.ts';
+import { DEFAULT_SUPPORT_TEAM_NAME, isAfter, withMyReaction } from './chat.util.ts';
 import { ChatCancelledError, ChatTransportError, getFailureReason, isChatCancelled } from './chat-transport.error.ts';
 import {
     COMPLETE_IMAGE_UPLOAD,
@@ -50,6 +58,7 @@ import {
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_CUSTOMER_ID,
     GET_CAPABILITIES_FOLLOWERS,
+    GET_CAPABILITIES_STAFF_ALERTS,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CONVERSATION,
@@ -62,10 +71,12 @@ import {
     GET_MESSAGES_1C,
     GET_MESSAGES_BY_IDS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_STAFF_ALERTS,
     GET_STAFF_CONVERSATION,
     GET_STAFF_WELCOME_LINES,
     INBOX_ORDER_SEARCH,
     INBOX_UPDATES,
+    INBOX_UPDATES_STAFF_ALERTS,
     INBOX_UPDATES_WITH_CUSTOMER,
     MARK_DONE,
     MARK_READ,
@@ -76,6 +87,7 @@ import {
     withCustomerIdConversationField,
     withWelcomeLinesConversationField,
     withFollowerConversationFields,
+    withStaffAlertConversationFields,
 } from './chat-v2.operations.ts';
 
 /**
@@ -87,6 +99,9 @@ import {
  * - `STAFF` (admin): conversations come from the shared inbox (`chatV2Conversations`) and are
  *   opened by backend id. `GENERAL-<conversationId>` / `ORDER-<orderId>`. The inbox listens for
  *   changes the whole time it is connected.
+ * - `STAFF` on a backend with `capabilities.staffAlerts`: inbox signals carry the new values with a
+ *   version, so rows, unread numbers and alerts change in place and nothing is loaded again. A
+ *   snapshot every two minutes finds what a lost signal missed (`chat-staff-alert.sync.ts`).
  * - Live updates are refetch hints, never content. `chatV2Updates` is open only for conversations
  *   on screen (`watch`), and bursts collapse into one refetch with one follow-up.
  * - Requests use their own fetch and graphql-ws client, so the host app's GraphQL client (global
@@ -103,10 +118,14 @@ const EPOCH = new Date(0).toISOString();
 const MAX_PAGE = 50;
 const LIVE_PAGE = 30;
 const INBOX_PAGE = 50;
+/** The same on a backend with `capabilities.staffAlerts`, where the list stays current by itself. */
+const STAFF_ALERTS_INBOX_PAGE = 20;
 /** A refetch pages back at most this far looking for the last message it has seen. */
 const CATCH_UP_PAGES = 10;
 /** The backend closes the socket with this when the page's Origin isn't allowed. */
 const ORIGIN_REFUSED = 4403;
+/** The backend closes the socket with this when nobody is signed in. */
+const UNAUTHORIZED = 4401;
 const INBOX_KEY = '__inbox__';
 const CUSTOMER_INBOX_KEY = '__customer_inbox__';
 /** `localeSaves` key for the customer's last known language (conversation ids are UUIDs). */
@@ -186,6 +205,8 @@ interface Scope {
     givenPeerName?: string;
     /** Staff: seen among the newest conversations, which is what alerts and badges follow. */
     inInbox?: boolean;
+    /** Opened on its own (a link, an Order, a search result) and not closed since, so a restarted list keeps it. */
+    isPinned?: boolean;
     /** `latestMessageSequence` the inbox preview was last read at. */
     previewSequence?: string | undefined;
     /** Staff, Order with no chat yet: its welcome lines in the customer's last known language. */
@@ -212,22 +233,6 @@ interface LocaleSave {
 /** `refreshing` name for loading `Scope.fallbackWelcome`. */
 function welcomeKey(scope: Scope): string {
     return `welcome:${scope.key}`;
-}
-
-/** Sequences are fixed-width sortable strings (ULID-like); decimal ones are compared as numbers. */
-function isAfter(sequence: string | undefined, than: string | undefined): boolean {
-    if (!sequence) {
-        return false;
-    }
-    if (!than) {
-        return true;
-    }
-    try {
-        return BigInt(sequence) > BigInt(than);
-    }
-    catch {
-        return sequence > than;
-    }
 }
 
 type LivePayload = { query: string; variables: Record<string, unknown> };
@@ -470,6 +475,17 @@ function isCloseCode(value: unknown, code: number): boolean {
     return typeof value === 'object' && value !== null && 'code' in value && (value as { code: unknown }).code === code;
 }
 
+/** `Retry-After` in seconds: a number, or a date. */
+function parseRetryAfter(header: string | null | undefined): number | undefined {
+    if (!header) {
+        return undefined;
+    }
+
+    const seconds = Number.isNaN(Number(header)) ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : Number(header);
+
+    return seconds > 0 ? seconds : undefined;
+}
+
 /** Tries for one read: the first plus two retries. */
 const READ_ATTEMPTS = 3;
 
@@ -521,6 +537,7 @@ export class ChatV2Transport implements ChatTransport {
     capabilities: ChatCapabilities = { ...CHAT_V2_CAPABILITIES };
     readonly isStaff: boolean;
     readonly supportTeamName: string;
+    readonly staffAlerts?: StaffAlertStore;
 
     private readonly audience: ChatV2Audience;
     private readonly peer: ChatUser;
@@ -554,6 +571,18 @@ export class ChatV2Transport implements ChatTransport {
     private hasWelcomeLines = false;
     /** The backend advertises `welcomeLinesFallback`: Orders with no chat get lines, customers record their language without one. */
     private hasWelcomeLinesFallback = false;
+    /** Staff: the backend pushes alerts, unread numbers and row changes. */
+    private hasStaffAlerts = false;
+    private readonly alertState: StaffAlertState;
+    private readonly alertSync: StaffAlertSync;
+    /** `startRead()` of the running snapshot. */
+    private snapshotRead = 0;
+    /** Staff, with `hasStaffAlerts`: the lists loaded so far. Order, general and both together each have their own. */
+    private readonly lists = new Map<ChatConversationKind | 'all', StaffList>();
+    /** Too much was missed: the lists are out of date until a first page is loaded again. */
+    private needsListRestart = false;
+    /** Holds a list's first page until live updates have started, so nothing falls between the two. */
+    private inboxStart: { opened: Promise<void>; open: () => void } | undefined;
     private locale: string | undefined;
     /** Customers: language saves by backend conversation id, plus `CUSTOMER_LOCALE_KEY`. */
     private readonly localeSaves = new Map<string, LocaleSave>();
@@ -589,6 +618,23 @@ export class ChatV2Transport implements ChatTransport {
         this.createWsClient = options.createWsClient ?? createClient;
         this.uploadBytes = options.uploadBytes ?? uploadWithXhr;
         this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+        this.alertState = new StaffAlertState({
+            onUnread: conversationIds => this.emitRows(new Set(conversationIds)),
+            onDoubt: () => this.alertSync.recheck(STAFF_ALERT_DOUBT_MS),
+        });
+        this.alertSync = new StaffAlertSync({
+            fetchPage: (input, signal) => this.fetchAlertPage(input, signal),
+            getMark: () => this.alertState.getMark(),
+            onSnapshot: (snapshot, startedMark) => this.applySnapshot(snapshot, startedMark),
+        });
+        if (this.isStaff) {
+            this.staffAlerts = {
+                getSnapshot: () => this.alertState.getSnapshot(),
+                subscribe: listener => this.alertState.subscribe(listener),
+                onArrival: listener => this.alertState.onArrival(listener),
+                refresh: () => this.alertSync.refresh(),
+            };
+        }
     }
 
     async connect(user: ChatUser): Promise<void> {
@@ -606,16 +652,24 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
 
+        if (this.hasStaffAlerts && this.isSignedOut) {
+            this.signOutStaff();
+            throw new ChatTransportError('signedOut');
+        }
+
         // Each is also the availability probe: CHAT_V2_DISABLED rejects here with `chatUnavailable`.
-        if (this.isStaff) {
+        if (this.hasStaffAlerts) {
+            // Listen, then take the snapshot. A list is loaded only when an inbox asks for it.
+            this.startAlerts();
+            this.listenToInbox();
+        }
+        else if (this.isStaff) {
+            this.alertState.reset(this.isSignedOut ? 'signedOut' : 'off');
             await this.refreshInbox(generation);
             if (generation !== this.generation) {
                 return;
             }
-            this.listen(INBOX_KEY, () => ({
-                query: (this.hasWelcomeLinesFallback ? INBOX_UPDATES_WITH_CUSTOMER : INBOX_UPDATES).query,
-                variables: { audience: this.audience },
-            }));
+            this.listenToInbox();
 
             // Upload limits are asked per conversation; any one in the inbox gives the policy.
             const first = [...this.scopes.values()].find(scope => scope.remoteId);
@@ -677,6 +731,7 @@ export class ChatV2Transport implements ChatTransport {
         this.localeSaves.clear();
         this.refreshing.clear();
         this.capabilityRecheck = undefined;
+        this.stopAlerts('loading');
     }
 
     subscribe(listener: ChatEventListener): () => void {
@@ -694,18 +749,34 @@ export class ChatV2Transport implements ChatTransport {
             const generation = this.generation;
             const read = this.startRead();
             // The same query and bookkeeping as the inbox pages, so results keep the customer's name and order code.
-            const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE, search });
+            const endRead = this.alertSync.beginRead();
 
-            return page.items.map((remote) => {
-                const scope = this.scopeForRemote(remote);
+            try {
+                const page = await this.fetchConversations({ filter: 'ALL', limit: this.inboxPage, search });
 
-                return this.toConversation(generation === this.generation ? this.applyRemote(scope, remote, read) : scope);
-            });
+                if (generation === this.generation) {
+                    this.takeAlertRows(page.items);
+                }
+
+                return page.items.map((remote) => {
+                    const scope = this.scopeForRemote(remote);
+
+                    return this.toConversation(generation === this.generation ? this.applyRemote(scope, remote, read) : scope);
+                });
+            }
+            finally {
+                endRead();
+            }
         }
 
-        return [...this.scopes.values()]
+        const conversations = [...this.scopes.values()]
             .filter(scope => !this.isStaff || (scope.remoteId && !this.isNotStarted(scope)))
             .map(scope => this.toConversation(scope));
+
+        // Rows moved in place since they were filed.
+        return this.hasStaffAlerts
+            ? conversations.reduce<ChatConversation[]>((sorted, conversation) => upsertConversation(sorted, conversation, true), [])
+            : conversations;
     }
 
     async openConversation(params: ChatOpenParams): Promise<ChatConversation> {
@@ -716,7 +787,8 @@ export class ChatV2Transport implements ChatTransport {
                 ? { audience: this.audience, channel: 'ORDER', orderId: params.orderId }
                 : { audience: this.audience, channel: 'GENERAL', customerId: params.customerId! };
             const read = this.startRead();
-            const data = await this.request(GET_STAFF_CONVERSATION, { input });
+            const endRead = this.alertSync.beginRead();
+            const data = await this.request(GET_STAFF_CONVERSATION, { input }).finally(endRead);
             const remote = this.unwrapNullable(data.chatV2StaffConversation);
 
             if (!remote) {
@@ -727,6 +799,7 @@ export class ChatV2Transport implements ChatTransport {
 
             const scope = this.scopeForRemote(remote);
 
+            scope.isPinned = true;
             if (params.orderCode) {
                 scope.orderCode = params.orderCode;
             }
@@ -735,6 +808,7 @@ export class ChatV2Transport implements ChatTransport {
                 scope.peerName = remote.customerName.trim();
             }
             if (generation === this.generation) {
+                this.takeAlertRows([remote]);
                 this.applyRemote(scope, remote, read);
                 if (!this.mediaLoaded && scope.remoteId) {
                     await this.loadMediaCapabilities(this.scopeInput(scope));
@@ -746,6 +820,7 @@ export class ChatV2Transport implements ChatTransport {
 
         const scope = this.scopeFor(params);
 
+        scope.isPinned = true;
         await this.refreshConversation(scope);
         // Already on screen and only now with an id, or not saved so far. Otherwise `watch` saves it.
         // The window also reopens its chat after a reconnect; in the background that waits for focus.
@@ -789,7 +864,7 @@ export class ChatV2Transport implements ChatTransport {
         });
         if (!beforeId) {
             this.baselined.add(conversationId);
-            scope.lastMessage = messages.at(-1) ?? scope.lastMessage;
+            this.setLastMessage(scope, messages.at(-1));
             // Anything that arrived between this read and the listener's first refetch is caught here.
             if (this.live.has(conversationId)) {
                 void this.refresh(conversationId);
@@ -1087,6 +1162,9 @@ export class ChatV2Transport implements ChatTransport {
             this.watchers.set(conversationId, remaining);
             if (remaining === 0) {
                 this.stopLive(conversationId);
+                if (scope) {
+                    scope.isPinned = false;
+                }
             }
         };
     }
@@ -1129,8 +1207,9 @@ export class ChatV2Transport implements ChatTransport {
     /** Staff: the conversation as the backend sees it now, or `null` when it doesn't exist. */
     async fetchConversationState(remoteId: string): Promise<ChatV2ConversationState | null> {
         const data = await this.request(GET_CONVERSATION, { input: { audience: this.audience, conversationId: remoteId } });
+        const state = this.unwrapNullable(data.chatV2Conversation);
 
-        return this.unwrapNullable(data.chatV2Conversation);
+        return state && this.hasStaffAlerts ? { ...state, unreadCount: state.agentUnreadCount ?? 0, unreadCountCapped: false } : state;
     }
 
     /** Staff: one page of saved messages, oldest first. Pass `nextCursor` back for the page before it. */
@@ -1170,6 +1249,10 @@ export class ChatV2Transport implements ChatTransport {
             throw new ChatTransportError('invalidInput', 'The page cursor is invalid.');
         }
 
+        if (this.hasStaffAlerts) {
+            return this.listStaffPage(term, kind, cursor);
+        }
+
         const generation = this.generation;
         const read = this.startRead();
         const page = await this.fetchConversations({
@@ -1195,20 +1278,115 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     /**
+     * The same with `hasStaffAlerts`. A first page starts its list again: rows below it are dropped,
+     * except a chat that is open. Later changes keep the loaded rows current, wherever they are.
+     */
+    private async listStaffPage(term: string | undefined, kind: ChatConversationKind | undefined, cursor: string | undefined): Promise<ChatConversationPage> {
+        const { generation } = this;
+        const listKey = kind ?? 'all';
+        const isFirstPage = !term && !cursor;
+
+        if (isFirstPage) {
+            await this.inboxStart?.opened;
+        }
+        if (generation !== this.generation) {
+            return { conversations: [] };
+        }
+
+        const list = this.lists.get(listKey);
+        const read = this.startRead();
+        const endRead = this.alertSync.beginRead();
+
+        try {
+            const page = await this.fetchConversations({
+                filter: 'ALL',
+                limit: this.inboxPage,
+                ...(kind ? { channel: kind === 'order' ? 'ORDER' : 'GENERAL' } : {}),
+                ...(term ? { search: term } : {}),
+                ...(cursor ? { cursor } : {}),
+            });
+
+            // The list started again meanwhile: this page belongs below rows that are gone.
+            if (generation !== this.generation || (!term && cursor && this.lists.get(listKey) !== list)) {
+                return { conversations: [] };
+            }
+            this.takeAlertRows(page.items);
+
+            const scopes = page.items.map((remote) => {
+                const scope = this.scopeForRemote(remote);
+
+                scope.inInbox ||= !term;
+
+                return this.applyRemote(scope, remote, read);
+            });
+            const last = page.items.at(-1);
+
+            if (!term) {
+                const loaded: StaffList = { bottom: page.nextCursor && last ? placeOf(last) : null };
+
+                this.lists.set(listKey, loaded);
+                if (isFirstPage) {
+                    // Both share rows with this one, and those below it go.
+                    (kind ? ['all'] as const : ['order', 'general'] as const).forEach(other => this.lists.delete(other));
+                    this.needsListRestart = false;
+                    this.dropRowsBelow(loaded, kind, new Set(scopes));
+                }
+            }
+            if (!this.mediaLoaded && scopes[0]) {
+                void this.loadStaffMedia(scopes[0], generation);
+            }
+
+            return {
+                conversations: scopes.map(scope => this.toConversation(scope)),
+                ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+            };
+        }
+        finally {
+            endRead();
+        }
+    }
+
+    private dropRowsBelow(list: StaffList, kind: ChatConversationKind | undefined, shown: ReadonlySet<Scope>): void {
+        const dropped = [...this.scopes.values()].filter(scope => scope.remote
+            && (!kind || scope.kind === kind)
+            && !shown.has(scope)
+            && !scope.isPinned
+            && !this.watchers.get(scope.key)
+            && !isWithinList(list, placeOf(scope.remote)));
+
+        if (dropped.length > 0) {
+            dropped.forEach(scope => this.scopes.delete(scope.key));
+            this.emit({ type: 'conversation:removed', conversationIds: dropped.map(scope => scope.key) });
+        }
+    }
+
+    /** Upload limits are asked per conversation; any one in the inbox gives the policy. */
+    private async loadStaffMedia(scope: Scope, generation: number): Promise<void> {
+        await this.loadMediaCapabilities(this.scopeInput(scope));
+        if (generation === this.generation) {
+            // The UI reads the capabilities again with the next conversation.
+            this.emitRow(scope);
+        }
+    }
+
+    /**
      * Staff Order tab: every Order matching `term`, chats first, then paid Orders nobody has written in.
      * An Order without a chat is listed under `ORDER-<orderId>` and only made on the first send.
      */
     private async searchOrders(term: string, cursor: string | undefined): Promise<ChatConversationPage> {
         const generation = this.generation;
         const read = this.startRead();
+        const endRead = this.alertSync.beginRead();
         const data = await this.request(INBOX_ORDER_SEARCH, {
-            input: { audience: this.audience, search: term, filter: 'ALL', limit: INBOX_PAGE, ...(cursor ? { cursor } : {}) },
-        });
+            input: { audience: this.audience, search: term, filter: 'ALL', limit: this.inboxPage, ...(cursor ? { cursor } : {}) },
+        }).finally(endRead);
         const page = this.unwrap(data.chatV2InboxOrderSearch);
 
         if (generation !== this.generation) {
             return { conversations: [] };
         }
+
+        this.takeAlertRows(page.items.flatMap(row => row.conversation ?? []));
 
         // An Order that got its first message while staff scroll can come back on a later page.
         const found = new Map<string, Scope>();
@@ -1278,6 +1456,7 @@ export class ChatV2Transport implements ChatTransport {
         if (generation !== this.generation) {
             throw new ChatTransportError('temporary', 'The chat session changed.');
         }
+        this.takeAlertRows([remote]);
         this.applyRemote(scope, remote, read);
     }
 
@@ -1293,16 +1472,31 @@ export class ChatV2Transport implements ChatTransport {
         return this.reads;
     }
 
-    /** Takes the backend's copy of a conversation and tells the UI. The last answer wins, but welcome lines never go back to an older read's. */
+    /**
+     * Takes the backend's copy of a conversation and tells the UI. The last answer wins, or with
+     * `hasStaffAlerts` the newer version of each part, but welcome lines never go back to an older read's.
+     */
     private applyRemote(scope: Scope, remote: ChatV2Conversation | null, read: number): Scope {
         if (read >= (scope.linesRead ?? 0)) {
             scope.linesRead = read;
             scope.chatLines = remote ? remote.welcomeLines ?? [] : undefined;
         }
 
+        if (!this.hasStaffAlerts) {
+            return this.setRemote(scope, remote);
+        }
+
+        // "No chat yet" from a read that a signal about its first message overtook changes nothing.
+        return this.setRemote(scope, remote ? mergeStaffRow(scope.remote, remote) : scope.remote ?? null);
+    }
+
+    private setRemote(scope: Scope, remote: ChatV2Conversation | null): Scope {
         const previousRead = scope.remote?.peerLastReadSequence;
 
         scope.remote = remote;
+        if (this.hasStaffAlerts && remote?.lastMessage && isAfter(remote.lastMessage.sequence, scope.lastMessage?.sequence)) {
+            scope.lastMessage = this.toRowMessage(scope, remote.lastMessage);
+        }
         // Opened by id, a conversation only says it belongs to an Order once loaded.
         if (remote?.channel === 'ORDER' && remote.orderId && !scope.orderId) {
             scope.kind = 'order';
@@ -1317,12 +1511,257 @@ export class ChatV2Transport implements ChatTransport {
         if (remote?.id) {
             this.setRemoteId(scope, remote.id);
         }
-        this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+        this.emitRow(scope);
         if (remote?.peerLastReadSequence && isAfter(remote.peerLastReadSequence, previousRead ?? undefined)) {
             this.emit({ type: 'read', conversationId: scope.key, userId: PEER_ID, sequence: remote.peerLastReadSequence });
         }
 
         return scope;
+    }
+
+    private emitRow(scope: Scope): void {
+        // A late answer must not bring back a row the restarted list dropped.
+        if (!this.hasStaffAlerts || this.isOwnScope(scope)) {
+            this.emit({ type: 'conversation', conversation: this.toConversation(scope) });
+        }
+    }
+
+    private emitRows(remoteIds: ReadonlySet<string>): void {
+        this.scopes.forEach((scope) => {
+            if (scope.remote && scope.remoteId && remoteIds.has(scope.remoteId)) {
+                this.emitRow(scope);
+            }
+        });
+    }
+
+    /** The newest message, for the row. A slow read never replaces a newer one that a signal brought. */
+    private setLastMessage(scope: Scope, message: ChatMessage | undefined): void {
+        if (message && !(this.hasStaffAlerts && isAfter(scope.lastMessage?.sequence, message.sequence))) {
+            scope.lastMessage = message;
+        }
+    }
+
+    /** What a row shows of its newest message, before the message itself is read. */
+    private toRowMessage(scope: Scope, { id, kind, sequence, sentAt, preview, hasAttachment }: ChatV2LastMessage): ChatMessage {
+        return {
+            id,
+            conversationId: scope.key,
+            // The preview doesn't say who wrote it, only from which side.
+            senderId: kind,
+            senderName: kind === 'CUSTOMER' ? this.peerNameOf(scope) ?? this.peer.name : TEAMMATE_NAME,
+            senderRole: kind === 'AGENT' ? 'staff' : kind === 'SYSTEM' ? 'system' : 'customer',
+            ...(kind === 'AGENT' ? { fromMySide: true } : {}),
+            kind: hasAttachment ? 'image' : 'text',
+            text: preview ?? '',
+            reactions: [],
+            createdAt: new Date(sentAt).toISOString(),
+            delivery: 'sent',
+            sequence,
+        };
+    }
+
+    private get inboxPage(): number {
+        return this.hasStaffAlerts ? STAFF_ALERTS_INBOX_PAGE : INBOX_PAGE;
+    }
+
+    private listenToInbox(): void {
+        this.listen(INBOX_KEY, () => ({
+            query: (this.hasStaffAlerts ? INBOX_UPDATES_STAFF_ALERTS : this.hasWelcomeLinesFallback ? INBOX_UPDATES_WITH_CUSTOMER : INBOX_UPDATES).query,
+            variables: { audience: this.audience },
+        }));
+    }
+
+    private startAlerts(): void {
+        let open = () => undefined as void;
+        const opened = new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, LIVE_START_WAIT_MS);
+
+            open = () => {
+                clearTimeout(timer);
+                resolve();
+            };
+        });
+
+        this.inboxStart = { opened, open };
+        this.lists.clear();
+        this.alertState.reset('loading');
+        this.alertSync.start();
+    }
+
+    private stopAlerts(status: 'loading' | 'off' | 'signedOut'): void {
+        this.alertSync.stop();
+        this.inboxStart?.open();
+        this.inboxStart = undefined;
+        this.lists.clear();
+        this.needsListRestart = false;
+        this.alertState.reset(status);
+    }
+
+    /** The backend gained or lost `staffAlerts` while the chat is open (a deploy, a rollback or its switch). */
+    private changeAlertMode(): void {
+        if (this.hasStaffAlerts) {
+            this.startAlerts();
+        }
+        else {
+            this.stopAlerts('off');
+            void this.refresh(INBOX_KEY);
+        }
+        // Rows loaded the other way have no versions, or no previews.
+        this.restartLists();
+    }
+
+    private restartLists(): void {
+        this.needsListRestart = this.hasStaffAlerts;
+        this.emit({ type: 'conversations:restart' });
+    }
+
+    /**
+     * The session is over: no request, timer or subscription is left, also in a hidden tab, until the
+     * next `connect`. Only for a clear answer; a network error, 429 or 5xx never comes here.
+     */
+    private signOutStaff(): void {
+        this.disconnect();
+        this.isSignedOut = true;
+        this.alertState.reset('signedOut');
+        this.emit({ type: 'connection', status: 'failed' });
+    }
+
+    /** `StaffAlertSync` is the only one that repeats this request. */
+    private async fetchAlertPage(input: Parameters<StaffAlertSyncHooks['fetchPage']>[0], signal: AbortSignal) {
+        if (!input.cursor) {
+            this.snapshotRead = this.startRead();
+        }
+
+        const data = await untilAborted(this.request(GET_STAFF_ALERTS, { input: { audience: this.audience, ...input } }, {
+            once: true,
+            signal,
+            isCurrent: () => this.hasStaffAlerts && !signal.aborted,
+        }), signal);
+
+        return this.unwrap(data.chatV2StaffAlerts);
+    }
+
+    private applySnapshot(snapshot: Parameters<StaffAlertSyncHooks['onSnapshot']>[0], startedMark: number): void {
+        const read = this.snapshotRead;
+
+        snapshot.changed.forEach((remote) => {
+            const scope = this.findRow(remote) ?? (this.isInLists(remote) ? this.scopeForRemote(remote) : undefined);
+
+            if (scope) {
+                scope.inInbox ||= this.isInLists(remote);
+                this.applyRemote(scope, remote, read);
+            }
+        });
+        this.alertState.applySnapshot(snapshot, startedMark);
+        // Asked again with every snapshot until a list has loaded.
+        if (snapshot.tooManyChanged || this.needsListRestart) {
+            this.restartLists();
+        }
+    }
+
+    private takeAlertRows(rows: ChatV2Conversation[]): void {
+        if (this.hasStaffAlerts) {
+            this.alertState.applyRows(rows);
+        }
+    }
+
+    /** The loaded chat a row or signal is about, also an open Order whose chat has only started now. */
+    private findRow(row: { id: string; orderId?: string | null | undefined }): Scope | undefined {
+        return [...this.scopes.values()].find(scope => scope.remoteId === row.id)
+            ?? (row.orderId ? this.scopes.get(`ORDER-${row.orderId}`) : undefined);
+    }
+
+    private isInLists(row: ChatV2Conversation): boolean {
+        return ([toKind(row.channel), 'all'] as const).some((key) => {
+            const list = this.lists.get(key);
+
+            return !!list && isWithinList(list, placeOf(row));
+        });
+    }
+
+    /** An inbox signal with `hasStaffAlerts`: its values are applied, and nothing is requested. */
+    private applyStaffSignal(signal: ChatV2Signal): void {
+        const { conversationId } = signal;
+
+        switch (signal.kind) {
+            case 'NEW_NOTICE':
+            case 'READ_STATE':
+                if (!this.alertState.applyNotice(signal)) {
+                    this.alertSync.recheck(0);
+                }
+
+                return;
+            case 'FOLLOW': {
+                if (!conversationId || signal.followVersion == null) {
+                    break;
+                }
+
+                const scope = this.findRow({ id: conversationId });
+                const row = scope?.remote && applyFollowSignal(scope.remote, signal);
+
+                if (scope && row) {
+                    this.setRemote(scope, row);
+                }
+
+                return;
+            }
+            case 'INBOX': {
+                if (!conversationId || signal.revision == null) {
+                    break;
+                }
+
+                const known = this.findRow({ id: conversationId, orderId: signal.orderId });
+                const row = applyInboxSignal(known?.remote, signal);
+                const scope = known ?? (row && this.isInLists(row) ? this.scopeForRemote(row) : undefined);
+
+                if (row && scope) {
+                    scope.inInbox = true;
+                    this.setRemote(scope, row);
+                }
+                this.alertState.applyInbox(signal);
+
+                return;
+            }
+            default:
+                break;
+        }
+        // From an old worker, or of a kind that carries no values: reload the list.
+        void this.refresh(INBOX_KEY);
+    }
+
+    /** Reloads the newest rows of every loaded list, without starting it again. */
+    private async reloadStaffLists(generation: number): Promise<void> {
+        if (this.lists.size === 0) {
+            this.alertSync.recheck(0);
+
+            return;
+        }
+        for (const key of [...this.lists.keys()]) {
+            const read = this.startRead();
+            const endRead = this.alertSync.beginRead();
+
+            try {
+                const page = await this.fetchConversations({
+                    filter: 'ALL',
+                    limit: this.inboxPage,
+                    ...(key === 'all' ? {} : { channel: key === 'order' ? 'ORDER' : 'GENERAL' }),
+                });
+
+                if (generation !== this.generation) {
+                    return;
+                }
+                this.takeAlertRows(page.items);
+                page.items.forEach((remote) => {
+                    const scope = this.scopeForRemote(remote);
+
+                    scope.inInbox = true;
+                    this.applyRemote(scope, remote, read);
+                });
+            }
+            finally {
+                endRead();
+            }
+        }
     }
 
     /** The conversation exists: on screen it goes live and, the first time its id is known, records the language. */
@@ -1384,6 +1823,7 @@ export class ChatV2Transport implements ChatTransport {
         this.hasCustomerId = false;
         this.hasWelcomeLines = false;
         this.hasWelcomeLinesFallback = false;
+        this.hasStaffAlerts = false;
         this.staffStart = false;
         this.customerUnread = false;
         this.orderSearch = false;
@@ -1539,7 +1979,9 @@ export class ChatV2Transport implements ChatTransport {
         const withWelcomeLines = this.isStaff && this.hasWelcomeLines ? withWelcomeLinesConversationField(operation) : operation;
         const withCustomerId = this.hasCustomerId ? withCustomerIdConversationField(withWelcomeLines) : withWelcomeLines;
 
-        return this.hasFollowerNames ? withFollowerConversationFields(withCustomerId) : withCustomerId;
+        const withFollowers = this.hasFollowerNames ? withFollowerConversationFields(withCustomerId) : withCustomerId;
+
+        return this.hasStaffAlerts ? withStaffAlertConversationFields(withFollowers) : withFollowers;
     }
 
     private toConversation(scope: Scope): ChatConversation {
@@ -1553,7 +1995,7 @@ export class ChatV2Transport implements ChatTransport {
             ...(scope.orderCode ? { orderCode: scope.orderCode } : {}),
             participants: [this.requireMe(), this.peerNameOf(scope) ? { ...this.peer, name: this.peerNameOf(scope)! } : this.peer],
             ...(scope.lastMessage ? { lastMessage: scope.lastMessage } : {}),
-            unreadCount: remote?.unreadCount ?? 0,
+            unreadCount: (this.hasStaffAlerts ? scope.remoteId && this.alertState.unreadOf(scope.remoteId) : remote?.unreadCount) || 0,
             ...(remote?.unreadCountCapped ? { unreadCountCapped: true } : {}),
             // An unset read mark comes back as an empty string.
             ...(remote?.lastReadSequence ? { myLastReadSequence: remote.lastReadSequence } : {}),
@@ -1738,13 +2180,21 @@ export class ChatV2Transport implements ChatTransport {
     private async refreshConversation(scope: Scope): Promise<void> {
         const generation = this.generation;
         const read = this.startRead();
-        const data = await this.request(this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION, { input: this.scopeInput(scope) });
-        const remote = this.unwrapNullable(data.chatV2Conversation);
+        const endRead = this.alertSync.beginRead();
 
-        if (generation !== this.generation) {
-            return;
+        try {
+            const data = await this.request(this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION, { input: this.scopeInput(scope) });
+            const remote = this.unwrapNullable(data.chatV2Conversation);
+
+            if (generation !== this.generation) {
+                return;
+            }
+            this.takeAlertRows(remote ? [remote] : []);
+            this.applyRemote(scope, remote, read);
         }
-        this.applyRemote(scope, remote, read);
+        finally {
+            endRead();
+        }
         if (!this.isLoadingFallback(scope)) {
             // With no chat and without its lines the window shows the client's own, in the staff language.
             await this.loadFallbackWelcome(scope);
@@ -1753,6 +2203,10 @@ export class ChatV2Transport implements ChatTransport {
 
     /** Staff: the newest page of the shared inbox. */
     private async refreshInbox(generation: number): Promise<void> {
+        if (this.hasStaffAlerts) {
+            return this.reloadStaffLists(generation);
+        }
+
         const read = this.startRead();
         const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE });
 
@@ -1774,6 +2228,11 @@ export class ChatV2Transport implements ChatTransport {
      * doesn't return. Reads a short page for each conversation that changed since its last read.
      */
     private async loadPreviews(generation: number): Promise<void> {
+        // Rows bring their own newest message.
+        if (this.hasStaffAlerts) {
+            return;
+        }
+
         const stale = [...this.scopes.values()].filter(scope => scope.remoteId
             && scope.remote?.latestMessageSequence
             && scope.previewSequence !== scope.remote.latestMessageSequence
@@ -2017,7 +2476,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `welcomeLinesFallback`, then `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
+     * this asks (staff only) for `staffAlerts`, then for `welcomeLinesFallback`, then `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
      * The answer is taken at once at the end, so nothing sees half of it, and only by the session that asked.
      */
     private async loadChatCapabilities(): Promise<void> {
@@ -2029,12 +2488,27 @@ export class ChatV2Transport implements ChatTransport {
             hasCustomerId: false,
             hasWelcomeLines: false,
             hasWelcomeLinesFallback: false,
+            hasStaffAlerts: false,
             staffStart: false,
             customerUnread: false,
             orderSearch: false,
         };
         let capabilities: Partial<ChatCapabilities> = { reply: false, reactions: false };
         let result: ChatV2Capabilities | null;
+        let newest: ChatV2Capabilities | null | undefined;
+
+        if (this.isStaff) {
+            try {
+                newest = this.unwrapNullable((await this.request(GET_CAPABILITIES_STAFF_ALERTS, { input: { audience: this.audience } })).chatV2Capabilities);
+                found.hasStaffAlerts = !!newest?.staffAlerts;
+            }
+            catch (error) {
+                // Only the schema says the capability is gone. While the backend can't answer, alerts go on as they are.
+                if (this.hasStaffAlerts && !(error instanceof SchemaMismatch)) {
+                    return;
+                }
+            }
+        }
 
         try {
             try {
@@ -2043,7 +2517,9 @@ export class ChatV2Transport implements ChatTransport {
                         try {
                             try {
                                 try {
-                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } })).chatV2Capabilities);
+                                    result = newest !== undefined
+                                        ? newest
+                                        : this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } })).chatV2Capabilities);
                                     found.hasWelcomeLinesFallback = !!result?.welcomeLinesFallback;
                                 }
                                 catch {
@@ -2088,10 +2564,16 @@ export class ChatV2Transport implements ChatTransport {
             // Before release 1C, or chat can't be reached.
         }
         if (generation === this.generation) {
+            const hadStaffAlerts = this.hasStaffAlerts;
+
             Object.assign(this, found);
-            this.capabilities = { ...this.capabilities, ...capabilities };
+            this.capabilities = { ...this.capabilities, ...capabilities, ...(this.isStaff ? { staffAlerts: found.hasStaffAlerts } : {}) };
             if (!this.hasWelcomeLinesFallback) {
                 this.dropFallbackWelcome();
+            }
+            // Before `isReady`, `connect` starts what the backend supports.
+            if (this.isReady && hadStaffAlerts !== this.hasStaffAlerts) {
+                this.changeAlertMode();
             }
         }
     }
@@ -2206,6 +2688,11 @@ export class ChatV2Transport implements ChatTransport {
 
                     return;
                 }
+                if (key === INBOX_KEY && signal && this.hasStaffAlerts) {
+                    this.applyStaffSignal(signal);
+
+                    return;
+                }
                 // Every other hint means "refetch".
                 void this.refresh(key);
             },
@@ -2218,6 +2705,9 @@ export class ChatV2Transport implements ChatTransport {
                 else if (isCloseCode(error, ORIGIN_REFUSED)) {
                     // graphql-ws already gave up on this socket. Reconnecting can't fix an Origin.
                     fail(new ChatTransportError('chatUnavailable', 'This site is not allowed to open chat.'));
+                }
+                else if (this.hasStaffAlerts && isCloseCode(error, UNAUTHORIZED)) {
+                    fail(new ChatTransportError('signedOut'));
                 }
                 else {
                     fail(error);
@@ -2250,6 +2740,10 @@ export class ChatV2Transport implements ChatTransport {
                 dispose?.();
                 listener.isChecked = true;
                 this.startLive(key, payload, listener);
+                // The new subscription's own READY takes the snapshot.
+                if (key === INBOX_KEY && this.hasStaffAlerts) {
+                    return;
+                }
             }
         }
         if (isBack) {
@@ -2257,6 +2751,12 @@ export class ChatV2Transport implements ChatTransport {
         }
         if (key === INBOX_KEY) {
             this.renewFallbackWelcome();
+            if (this.hasStaffAlerts) {
+                this.inboxStart?.open();
+                this.alertSync.live(isBack);
+
+                return;
+            }
         }
         void this.refresh(key);
     }
@@ -2273,6 +2773,11 @@ export class ChatV2Transport implements ChatTransport {
         const reason = getFailureReason(error) ?? 'temporary';
         const dispose = listener.dispose;
 
+        if (reason === 'signedOut' && this.hasStaffAlerts) {
+            this.signOutStaff();
+
+            return;
+        }
         this.isSignedOut ||= reason === 'signedOut';
         listener.isChecked = false;
         listener.run = undefined;
@@ -2421,7 +2926,7 @@ export class ChatV2Transport implements ChatTransport {
             this.remember(message);
             this.emit({ type: 'message:new', message });
         });
-        scope.lastMessage = latest ?? scope.lastMessage;
+        this.setLastMessage(scope, latest);
         await this.refreshConversation(scope);
     }
 
@@ -2432,7 +2937,8 @@ export class ChatV2Transport implements ChatTransport {
         }
 
         const reload = () => {
-            [...this.live.keys()].forEach(key => void this.refresh(key));
+            [...this.live.keys()].filter(key => !this.hasStaffAlerts || key !== INBOX_KEY).forEach(key => void this.refresh(key));
+            this.alertSync.focus();
             this.renewFallbackWelcome();
         };
         // Focus is a new view of the chat; coming back online only makes up for a failed save.
@@ -2474,12 +2980,19 @@ export class ChatV2Transport implements ChatTransport {
      * error) is tried again with backoff, as the backend guide asks; writes are not, so the UI's
      * Retry stays the user's choice. An `idempotent` write (set-style, like a reaction) is a write
      * that may be repeated, so it is retried like a read. `isCurrent` is asked before every try
-     * (`attempt` 0 is the first); `false` cancels the operation without sending it.
+     * (`attempt` 0 is the first); `false` cancels the operation without sending it. `once`: the caller
+     * repeats it on its own terms.
      */
     private async request<TResult, TVariables>(
         operation: ChatV2Operation<TResult, TVariables>,
         variables: TVariables,
-        { write = false, idempotent = false, isCurrent }: { write?: boolean; idempotent?: boolean; isCurrent?: (attempt: number) => boolean } = {},
+        { write = false, idempotent = false, once = false, isCurrent, signal }: {
+            write?: boolean;
+            idempotent?: boolean;
+            once?: boolean;
+            isCurrent?: (attempt: number) => boolean;
+            signal?: AbortSignal;
+        } = {},
     ): Promise<TResult> {
         const isWrite = write || idempotent;
         const { generation } = this;
@@ -2489,8 +3002,12 @@ export class ChatV2Transport implements ChatTransport {
             if (isCurrent && !isCurrent(attempt)) {
                 throw new ChatCancelledError('No longer needed.');
             }
+            // Nothing is asked for a session that is over. `connect` starts the next one.
+            if (this.hasStaffAlerts && this.isSignedOut) {
+                throw new ChatTransportError('signedOut');
+            }
             try {
-                return await this.requestOnce(this.withConversationFields(operation), variables, isWrite);
+                return await this.requestOnce(this.withConversationFields(operation), variables, isWrite, signal);
             }
             catch (error) {
                 this.noteSignedOut(error, generation);
@@ -2502,7 +3019,7 @@ export class ChatV2Transport implements ChatTransport {
                     attempt -= 1;
                     continue;
                 }
-                if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
+                if (once || (write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
                     throw error;
                 }
                 await this.sleep(jitteredWait(attempt + 1));
@@ -2514,6 +3031,10 @@ export class ChatV2Transport implements ChatTransport {
     private noteSignedOut(error: unknown, generation: number): void {
         if (generation === this.generation && getFailureReason(error) === 'signedOut') {
             this.isSignedOut = true;
+            // Before that, `connect` is still asking and reports it.
+            if (this.alertSync.isRunning) {
+                this.signOutStaff();
+            }
         }
     }
 
@@ -2521,8 +3042,13 @@ export class ChatV2Transport implements ChatTransport {
         operation: ChatV2Operation<TResult, TVariables>,
         variables: TVariables,
         write: boolean,
+        signal?: AbortSignal,
     ): Promise<TResult> {
         let payload: { data?: TResult | null; errors?: GraphQLErrorShape[] };
+        let retryAfter: number | undefined;
+        const fail = (error: ChatTransportError): never => {
+            throw retryAfter ? Object.assign(error, { retryAfter }) : error;
+        };
 
         try {
             const response = await this.fetchImpl(this.options.graphqlUrl, {
@@ -2537,12 +3063,14 @@ export class ChatV2Transport implements ChatTransport {
                     ...(write ? { 'X-Chat-Route': 'write' } : {}),
                 },
                 body: JSON.stringify({ query: operation.query, operationName: operation.name, variables }),
+                ...(signal ? { signal } : {}),
             });
 
+            retryAfter = parseRetryAfter(response.headers?.get('Retry-After'));
             payload = await response.json() as typeof payload;
         }
         catch {
-            throw new PassingFailure('Chat request did not complete.');
+            return fail(new PassingFailure('Chat request did not complete.'));
         }
 
         const [firstError] = payload.errors ?? [];
@@ -2552,15 +3080,15 @@ export class ChatV2Transport implements ChatTransport {
 
             // INDETERMINATE_COMMIT: a write whose outcome is unknown. Only idempotent writes repeat it.
             if (code === 'RETRYABLE_DEPENDENCY' || code === 'INDETERMINATE_COMMIT' || code === '503') {
-                throw new PassingFailure(firstError.message ?? 'Chat is busy.');
+                return fail(new PassingFailure(firstError.message ?? 'Chat is busy.'));
             }
             if (code === 'GRAPHQL_VALIDATION_FAILED') {
                 throw new SchemaMismatch(firstError.message ?? 'Chat request was not understood.');
             }
-            throw toChatV2Error(code, firstError.message);
+            return fail(toChatV2Error(code, firstError.message));
         }
         if (!payload.data) {
-            throw new ChatTransportError('temporary', 'Chat response had no data.');
+            return fail(new ChatTransportError('temporary', 'Chat response had no data.'));
         }
 
         return payload.data;

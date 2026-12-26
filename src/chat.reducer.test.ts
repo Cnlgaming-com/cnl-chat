@@ -188,4 +188,15 @@ describe('upsertConversation', () => {
 
         expect(next.map(item => item.id)).toEqual(['b', 'a']);
     });
+
+    it('puts chats with the same time in the backend\'s order only when asked (44)', () => {
+        const at = '2026-11-01T12:00:00Z';
+        const [a, b, c] = ['a', 'b', 'c'].map(id => ({ ...conversation(id, at), remoteId: id })) as [ChatConversation, ChatConversation, ChatConversation];
+
+        for (const order of [[a, b, c], [c, a, b], [b, c, a]]) {
+            expect(order.reduce<ChatConversation[]>((list, item) => upsertConversation(list, item, true), []).map(item => item.id)).toEqual(['c', 'b', 'a']);
+        }
+        // As before: the latest update first.
+        expect([c, b, a].reduce<ChatConversation[]>((list, item) => upsertConversation(list, item), []).map(item => item.id)).toEqual(['a', 'b', 'c']);
+    });
 });
