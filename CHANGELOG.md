@@ -8,7 +8,8 @@ backend).
 
 - **Staff alerts are pushed, not polled.** `transport.staffAlerts` (`StaffAlertStore`) says which chats
   wait for an answer and since when, this agent's unread messages per kind, the server clock, and when a
-  new message arrives (`onArrival`, with `toast` and `chime`). It covers every chat, loaded or not.
+  new messages arrive (`onArrival`: a list with one item per chat, with `toast` and `chime`, so the app
+  can leave out the chats the agent is active in). It covers every chat, loaded or not.
   `status` is `off` without the capability and `signedOut` once the session is over; then the transport
   stops all its requests and timers until the next `connect`.
 - **A message, reply, read, follow or Done makes no request for the list, badge or alerts.** Signals
@@ -23,6 +24,13 @@ backend).
 - `useChat().totalUnread` is the store's total for staff, and desktop notifications carry a `tag` per
   chat, so several tabs show one.
 - New transport events `conversation:removed` and `conversations:restart`.
+- **One agent's chats never show for another.** A snapshot made for someone else (`viewerId`) counts as
+  signed out and nothing of it is used. When staff `me` changes or becomes `null`, chats, messages, drafts
+  and answers still on their way are dropped (new transport method `forget()`). An expired session keeps
+  the open chat and its draft for the same agent. For customers only late answers of another user are
+  dropped.
+- A signed-out answer to the first staff question ends the connect at once, instead of trying every older
+  way to ask.
 
 ## 0.7.20 - 2026-12-25
 

@@ -119,14 +119,22 @@ without a request, and one snapshot about every two minutes finds what a lost si
 | :-- | :-- |
 | `getSnapshot()` | `status`, `waiting` (every chat waiting for an answer, by backend id, longest wait first), `unread` (this agent's messages: `order`, `general`, `total`) and `clockOffsetMs`. The same object until something changes |
 | `subscribe(listener)` | Called after each change; fits `useSyncExternalStore` |
-| `onArrival(listener)` | New customer messages: show a toast when `toast`, play the chime when `chime`. A snapshot that finds several gives one arrival with their `count` |
+| `onArrival(listener)` | New customer messages, as one list per signal or snapshot (never empty) with one item per chat: `kind`, `conversationId`, `customerName`, `preview`, `toast`, `chime` |
 | `refresh()` | Takes a snapshot now, unless the server asked to wait |
 
 `status` is `off` when the backend lacks the capability (keep the old alerts then), `loading` until the
 first snapshot, and `signedOut` when the session is over: chat requests stop until the next `connect`.
-`waitingSince` is server time; compare it with `Date.now() + clockOffsetMs`. Arrivals also come for the
-chat the agent is looking at, so the app leaves those out by `conversationId`. `preview` and
-`customerName` are missing when the agent may not read them or they aren't known.
+It is also `signedOut` when the backend answers for another agent (`viewerId`), because someone else
+signed in with the same browser: check who is signed in then. `waitingSince` is server time; compare it
+with `Date.now() + clockOffsetMs`. Arrivals also come for the chat the agent is looking at: leave those
+out by `conversationId` first, then show one toast if any item left has `toast` and play one chime if any
+has `chime`. `preview` and `customerName` are missing when the agent may not read them or they aren't
+known.
+
+After a sign-out the open chat and its unsent draft stay on screen, with a Retry, for the same agent to
+sign in again. When `me` becomes another agent or `null`, `ChatProvider` clears everything (for `null`
+with the transport's `forget()`), and no answer asked for the former agent comes in any more. Without
+`ChatProvider`, call `forget()` on logout yourself; `disconnect()` keeps the data for the same user.
 
 Staff-only transport methods:
 
