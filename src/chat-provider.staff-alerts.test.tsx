@@ -186,6 +186,9 @@ describe('ChatProvider when the staff session ends (33, 78)', () => {
             setRows: (next: ChatConversation[]) => {
                 rows = next;
             },
+            loseCapabilities: () => {
+                transport.capabilities = mock.capabilities;
+            },
         };
     }
 
@@ -235,6 +238,21 @@ describe('ChatProvider when the staff session ends (33, 78)', () => {
         setRows([SECRET]);
         await show(ME);
         await waitFor(() => expect(draftText()).toBe(''));
+    }, 20_000);
+
+    it.each([['inbox', inbox], ['box', box]])('leaves nothing in the %s once the transport says another agent is signed in', async (name, children) => {
+        const { emit, loseCapabilities } = await open(children);
+
+        if (name === 'inbox') {
+            fireEvent.click(screen.getAllByText('ORD-1')[0]!);
+        }
+        // What the Chat v2 transport does then; the app still names the former agent.
+        loseCapabilities();
+        emit({ type: 'conversation:removed', conversationIds: ['ORDER-1'] });
+        emit({ type: 'connection', status: 'failed' });
+
+        expect(screen.queryAllByText(/ORD-1/)).toEqual([]);
+        expect(screen.queryByRole('textbox', { name: /message/i })).toBeNull();
     }, 20_000);
 
     it('shows the retry page as before without the capability (26)', async () => {

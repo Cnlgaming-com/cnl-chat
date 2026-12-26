@@ -1735,6 +1735,17 @@ export class ChatV2Transport implements ChatTransport {
         this.emit({ type: 'connection', status: 'failed' });
     }
 
+    /** Another agent is signed in now: unlike after an expired session, nothing of this one stays, on screen either. */
+    private dropUser(): void {
+        const conversationIds = [...this.scopes.keys()];
+
+        this.resetState();
+        // Still the staff of a backend with alerts, so a session that is over asks for nothing.
+        this.hasStaffAlerts = true;
+        this.emit({ type: 'conversation:removed', conversationIds });
+        this.signOutStaff();
+    }
+
     /** `StaffAlertSync` is the only one that repeats this request. */
     private async fetchAlertPage(input: Parameters<StaffAlertSyncHooks['fetchPage']>[0], signal: AbortSignal) {
         if (!input.cursor) {
@@ -1751,7 +1762,7 @@ export class ChatV2Transport implements ChatTransport {
 
         // Someone else signed in here: the cookie is theirs by now, and so are these chats.
         if (page.viewerId !== this.me?.id) {
-            this.signOutStaff();
+            this.dropUser();
             throw new ChatTransportError('signedOut');
         }
 

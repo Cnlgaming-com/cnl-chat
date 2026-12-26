@@ -662,6 +662,24 @@ describe('ChatV2Transport with staffAlerts', () => {
             await expectSilence();
         });
 
+        it('told that another agent is signed in, forgets the chats of this one at once', async () => {
+            fill(2);
+            await start();
+            await load();
+            await transport.listMessages('ORDER-o-001');
+            events.length = 0;
+            backend.viewer = () => 'agent-2';
+            await minutes(3);
+
+            const removed = events.flatMap(event => event.type === 'conversation:removed' ? event.conversationIds : []);
+
+            expect(removed).toEqual(expect.arrayContaining(['ORDER-o-001', 'ORDER-o-002']));
+            // Without it the inbox, the Order chat and the admin's page keep nothing open.
+            expect(transport.capabilities.staffAlerts).toBeFalsy();
+            expect(store().status).toBe('signedOut');
+            await expectSilence();
+        });
+
         it('drops late answers but keeps the open chat for the same agent, who may sign in again', async () => {
             fill(3);
             await start();
