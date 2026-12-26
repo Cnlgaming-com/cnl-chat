@@ -331,3 +331,19 @@ export function withMyReaction(message: ChatMessage, emoji: string, meId: string
             : [...message.reactions, next],
     };
 }
+
+/** Sequences are fixed-width sortable strings (ULID-like); decimal ones are compared as numbers. */
+export function isAfter(sequence: string | null | undefined, than: string | null | undefined): boolean {
+    if (!sequence) {
+        return false;
+    }
+    if (!than) {
+        return true;
+    }
+    try {
+        return BigInt(sequence) > BigInt(than);
+    }
+    catch {
+        return sequence > than;
+    }
+}

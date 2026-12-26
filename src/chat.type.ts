@@ -59,6 +59,8 @@ export interface ChatCapabilities {
     maxAttachmentsPerMessage?: number;
     /** Staff: every conversation can be searched and paged (`ChatTransport.listConversationPage`). */
     conversationSearch?: boolean;
+    /** Staff: alerts and unread numbers are pushed (`ChatTransport.staffAlerts`). */
+    staffAlerts?: boolean;
 }
 
 export interface ChatUser {
@@ -253,6 +255,10 @@ export type ChatEvent
     = | { type: 'message:new'; message: ChatMessage }
         | { type: 'message:updated'; message: ChatMessage }
         | { type: 'conversation'; conversation: ChatConversation }
+        /** Staff, with `capabilities.staffAlerts`: no longer part of the loaded list. */
+        | { type: 'conversation:removed'; conversationIds: string[] }
+        /** Staff, with `capabilities.staffAlerts`: too much was missed, so lists on screen load again from the top. */
+        | { type: 'conversations:restart' }
         | { type: 'typing'; conversationId: string; user: ChatUser; isTyping: boolean }
         | { type: 'read'; conversationId: string; userId: string; readAt?: string; sequence?: string }
         | { type: 'unread'; unread: ChatUnreadSummary }
@@ -261,12 +267,62 @@ export type ChatEvent
 
 export type ChatEventListener = (event: ChatEvent) => void;
 
+/** A chat whose customer waits for an answer. */
+export interface StaffWaitingChat {
+    /** Backend conversation id. */
+    conversationId: string;
+    kind: ChatConversationKind;
+    orderId?: string;
+    orderCode?: string;
+    customerName?: string;
+    /** When the first unanswered message was sent, in ms on the server's clock. */
+    waitingSince: number;
+    isNewSession: boolean;
+    revision: number;
+}
+
+export interface StaffAlertSnapshot {
+    /** `off`: the backend lacks the capability. `signedOut`: the session is over, so nothing rings until the next `connect`. */
+    status: 'off' | 'loading' | 'ready' | 'signedOut';
+    /** By backend conversation id. */
+    waiting: ReadonlyMap<string, StaffWaitingChat>;
+    /** This agent's unread customer messages over every chat, loaded or not. */
+    unread: { order: number; general: number; total: number };
+    /** Add to `Date.now()` for the server's time. */
+    clockOffsetMs: number;
+}
+
+/** New customer messages for this agent. A chat's messages are announced once. */
+export interface StaffAlertArrival {
+    /** `null` when several chats were merged. */
+    kind: ChatConversationKind | null;
+    /** Backend conversation id. Unset when several chats were merged. */
+    conversationId?: string;
+    customerName?: string;
+    preview?: string;
+    /** Chats merged. */
+    count: number;
+    toast: boolean;
+    chime: boolean;
+}
+
+export interface StaffAlertStore {
+    /** The same object until something changes. */
+    getSnapshot: () => StaffAlertSnapshot;
+    subscribe: (listener: () => void) => () => void;
+    onArrival: (listener: (arrival: StaffAlertArrival) => void) => () => void;
+    /** Asks the server now, or once it allows it again. Never rejects. */
+    refresh: () => Promise<void>;
+}
+
 export interface ChatTransport {
     capabilities: ChatCapabilities;
     /** `true` when the local user is staff (admin); `false` or omitted for customers. */
     readonly isStaff?: boolean;
     /** Display name for the support team identity (defaults to `'Cnlgaming Support'`). */
     readonly supportTeamName?: string;
+    /** Staff: who waits, unread numbers and arrivals. `off` when the backend lacks the capability. */
+    readonly staffAlerts?: StaffAlertStore;
     connect: (me: ChatUser) => Promise<void>;
     disconnect: () => void;
     /** Returns the unsubscribe function. */

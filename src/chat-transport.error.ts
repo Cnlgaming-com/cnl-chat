@@ -3,6 +3,8 @@ import type { ChatFailureReason } from './chat.type.ts';
 /** A transport failure the UI can explain. Anything else is shown as a generic failure. */
 export class ChatTransportError extends Error {
     readonly reason: ChatFailureReason;
+    /** Seconds the server asked to wait (`Retry-After`). */
+    retryAfter?: number;
 
     constructor(reason: ChatFailureReason, message?: string) {
         super(message ?? reason);
