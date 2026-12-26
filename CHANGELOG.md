@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+Only on a backend that answers `chatV2Capabilities.staffAlerts`, and only for staff. Elsewhere nothing
+changes, except that a staff connection asks for the new capability first (one more request on an older
+backend).
+
+- **Staff alerts are pushed, not polled.** `transport.staffAlerts` (`StaffAlertStore`) says which chats
+  wait for an answer and since when, this agent's unread messages per kind, the server clock, and when a
+  new message arrives (`onArrival`, with `toast` and `chime`). It covers every chat, loaded or not.
+  `status` is `off` without the capability and `signedOut` once the session is over; then the transport
+  stops all its requests and timers until the next `connect`.
+- **A message, reply, read, follow or Done makes no request for the list, badge or alerts.** Signals
+  carry the new values and rows change in place; the higher version wins, whatever order they come in.
+  Rows show `lastMessage` and `agentUnreadCount`, so previews are no longer loaded chat by chat.
+- **Nothing stays lost.** One snapshot (`chatV2StaffAlerts`) at the start, after a dropped connection, on
+  focus when older than 2 minutes and every 105 to 135 seconds brings every waiting and unread chat and
+  the rows that changed since the last one. Failures back off from 2 seconds to 2 minutes and honour
+  `Retry-After`.
+- **The inbox loads 20 rows, once**, and more on scroll. The list keeps its place when rows move, the
+  open chat and its draft stay, and only after more than 100 missed changes does the list start again.
+- `useChat().totalUnread` is the store's total for staff, and desktop notifications carry a `tag` per
+  chat, so several tabs show one.
+- New transport events `conversation:removed` and `conversations:restart`.
+
 ## 0.7.20 - 2026-12-25
 
 - **The customer's latest view decides the language staff see, as with TalkJS.** A chat saves its

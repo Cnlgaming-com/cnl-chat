@@ -93,9 +93,10 @@ A save that fails is retried like a read. If it still fails, the next view, swit
 again, and so does a reconnect while the page is visible (a page in the background never overwrites a
 later view in another tab). After `QUOTA_EXCEEDED` nothing is sent for that chat for 60 seconds.
 
-Staff mode loads the shared inbox (`chatV2Conversations`, newest 50) and keeps it live with
+Staff mode loads the shared inbox (`chatV2Conversations`, newest 50, or 20 with
+[staff alerts](#staff-alerts)) and keeps it live with
 `chatV2Inbox`. With backend release 1D, `ChatInbox` also searches every conversation (part of an
-Order code or email, any letter case, from 3 characters) and pages past the newest 50, and
+Order code or email, any letter case, from 3 characters) and pages past those, and
 `ChatBox orderId` opens any paid or refunded Order's chat: if
 nobody has written yet, the first message or image from staff starts it. On an older backend
 `ChatBox orderId` looks through the inbox (up to 500 conversations deep) and says when the customer
@@ -107,6 +108,25 @@ so they never alert or count as unread, and still show whether the customer has 
 
 Conversations loaded by search, paging or Order have `isOutsideInbox: true`. Leave them out of alerts
 and unread badges, or opening an old chat looks like a new message.
+
+### Staff alerts
+
+On a backend that advertises `staffAlerts`, use `transport.staffAlerts` for the ring, toast and badge
+instead of watching conversations. The inbox then loads 20 rows, its signals change rows in place
+without a request, and one snapshot about every two minutes finds what a lost signal missed.
+
+| `StaffAlertStore` | |
+| :-- | :-- |
+| `getSnapshot()` | `status`, `waiting` (every chat waiting for an answer, by backend id, longest wait first), `unread` (this agent's messages: `order`, `general`, `total`) and `clockOffsetMs`. The same object until something changes |
+| `subscribe(listener)` | Called after each change; fits `useSyncExternalStore` |
+| `onArrival(listener)` | New customer messages: show a toast when `toast`, play the chime when `chime`. A snapshot that finds several gives one arrival with their `count` |
+| `refresh()` | Takes a snapshot now, unless the server asked to wait |
+
+`status` is `off` when the backend lacks the capability (keep the old alerts then), `loading` until the
+first snapshot, and `signedOut` when the session is over: chat requests stop until the next `connect`.
+`waitingSince` is server time; compare it with `Date.now() + clockOffsetMs`. Arrivals also come for the
+chat the agent is looking at, so the app leaves those out by `conversationId`. `preview` and
+`customerName` are missing when the agent may not read them or they aren't known.
 
 Staff-only transport methods:
 
