@@ -330,7 +330,7 @@ describe('ChatV2Transport with staffAlerts', () => {
                 agentUnreadCount: Int agentUnreadVersion: Float revision: Int alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage }
             type T_ChatV2Arrival { sequence: String! audibleSequence: String preview: String }
             type T_ChatV2Signal { kind: String! conversationId: String sequence: String customerId: String
-                revision: Int channel: E_ChatV2Channel orderId: String orderCode: String customerName: String done: Boolean alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage
+                revision: Int channel: E_ChatV2Channel orderId: String orderCode: String customerName: String done: Boolean hasOpenWork: Boolean alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage
                 following: Boolean followVersion: Int unreadCount: Int unreadVersion: Float arrival: T_ChatV2Arrival }
             type T_ChatV2Capabilities { reply: Boolean! reactions: Boolean! reactionEmojis: [String!]! staffStart: Boolean! inboxSearch: Boolean! readReceipts: Boolean! customerUnread: Boolean! followerNames: Boolean!
                 inboxOrderSearch: Boolean! customerId: Boolean! welcomeLines: Boolean! welcomeLinesFallback: Boolean! staffAlerts: Boolean! }

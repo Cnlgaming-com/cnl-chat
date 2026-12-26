@@ -1711,7 +1711,7 @@ export class ChatV2Transport implements ChatTransport {
                 }
 
                 const known = this.findRow({ id: conversationId, orderId: signal.orderId });
-                const row = applyInboxSignal(known?.remote, signal);
+                const row = applyInboxSignal(known?.remote, signal, this.capabilities.reply);
                 const scope = known ?? (row && this.isInLists(row) ? this.scopeForRemote(row) : undefined);
 
                 if (row && scope) {

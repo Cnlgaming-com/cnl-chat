@@ -44,7 +44,7 @@ export function mergeStaffRow(known: ChatV2Conversation | null | undefined, next
 }
 
 /** The row after an `INBOX` signal, or `null` when the signal says nothing new (or can't fill a new row). */
-export function applyInboxSignal(known: ChatV2Conversation | null | undefined, signal: ChatV2Signal): ChatV2Conversation | null {
+export function applyInboxSignal(known: ChatV2Conversation | null | undefined, signal: ChatV2Signal, canReply = true): ChatV2Conversation | null {
     const { conversationId, revision, lastMessage } = signal;
     const channel = signal.channel ?? known?.channel;
 
@@ -67,9 +67,9 @@ export function applyInboxSignal(known: ChatV2Conversation | null | undefined, s
         ...(customerName ? { customerName } : {}),
         revision,
         done,
-        // Done closes the open work and covers every message so far; a customer message opens it again.
-        markDoneAvailable: isNowDone ? false : !done && (!known || known.done) ? true : known?.markDoneAvailable ?? false,
-        ...(isNowDone && lastMessage ? { doneThroughSequence: lastMessage.sequence } : {}),
+        // Done closes the open work; the next message opens it again, an agent's included (`done` then stays true).
+        markDoneAvailable: canReply && (signal.hasOpenWork ?? !done),
+        ...(isNowDone && !signal.hasOpenWork && lastMessage ? { doneThroughSequence: lastMessage.sequence } : {}),
         alert: signal.alert ?? null,
         ...(lastMessage ? { lastMessage, latestMessageSequence: lastMessage.sequence, lastMessageAt: lastMessage.sentAt } : {}),
     };

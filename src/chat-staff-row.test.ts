@@ -46,6 +46,17 @@ describe('staff row merge', () => {
         expect(applyInboxSignal(done, { ...message, revision: 7 })).toMatchObject({ done: false, markDoneAvailable: true });
     });
 
+    it('opens the work again when an agent writes in a done chat, which stays done', () => {
+        const done = row({ done: true, markDoneAvailable: false, doneThroughSequence: 's1' });
+        const reply: ChatV2Signal = { ...message, done: true, hasOpenWork: true, lastMessage: { ...message.lastMessage!, kind: 'AGENT' } };
+
+        expect(applyInboxSignal(done, reply)).toMatchObject({ done: true, markDoneAvailable: true, doneThroughSequence: 's1' });
+        expect(applyInboxSignal(done, reply, false)).toMatchObject({ markDoneAvailable: false });
+        // Done and the reply after it merged into one signal.
+        expect(applyInboxSignal(row(), reply)).toMatchObject({ done: true, markDoneAvailable: true });
+        expect(applyInboxSignal(row(), { ...reply, hasOpenWork: false })).toMatchObject({ markDoneAvailable: false, doneThroughSequence: 's2' });
+    });
+
     it('adds a chat only at or above the loaded part of its list, in the backend\'s order (44)', () => {
         const list = { bottom: { at: Date.parse(T0), id: 'm' } };
 

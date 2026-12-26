@@ -290,6 +290,8 @@ export interface ChatV2Signal {
     orderCode?: string | null;
     customerName?: string | null;
     done?: boolean | null;
+    /** Messages since the last Done, an agent's too: Mark done has something to close. */
+    hasOpenWork?: boolean | null;
     alert?: ChatV2Alert | null;
     lastMessage?: ChatV2LastMessage | null;
     /** `FOLLOW`. */
@@ -717,7 +719,7 @@ export const INBOX_UPDATES_STAFF_ALERTS = operation<
 subscription ChatV2InboxUpdatesStaffAlerts($audience: E_ChatV2Audience!) {
   chatV2Inbox(audience: $audience, withNotices: true) {
     kind conversationId sequence customerId
-    revision channel orderId orderCode customerName done alert { ${ALERT_FIELDS} } lastMessage { ${LAST_MESSAGE_FIELDS} }
+    revision channel orderId orderCode customerName done hasOpenWork alert { ${ALERT_FIELDS} } lastMessage { ${LAST_MESSAGE_FIELDS} }
     following followVersion
     unreadCount unreadVersion arrival { sequence audibleSequence preview }
   }
