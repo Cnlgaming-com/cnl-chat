@@ -870,6 +870,121 @@ describe('ChatV2Transport with staffAlerts', () => {
         });
     });
 
+    describe('signals that overtake a read (20, 41, 65)', () => {
+        const follow = (id: string, followVersion = 5): ChatV2Signal => ({ kind: 'FOLLOW', conversationId: id, following: true, followVersion });
+
+        it('puts a message and a follow that arrive during the first page into it, once', async () => {
+            fill(3);
+            await start();
+
+            const release = backend.hold(LIST);
+            const page = transport.listConversationPage();
+
+            await settle();
+            ws.send(backend.write('002', 'Second').inbox, follow('003'), backend.write('009', 'A new customer').inbox, follow('009'));
+            release();
+            await page;
+
+            expect(ids()).toEqual(expect.arrayContaining(['009', '002', '001', '003']));
+            expect(rows).toHaveLength(4);
+            expect(rowOf('002').lastMessage?.text).toBe('Second');
+            expect(rowOf('003').following).toBe(true);
+            expect(rowOf('009')).toMatchObject({ following: true, lastMessage: { text: 'A new customer' } });
+        });
+
+        it('keeps the server\'s cursor, and what arrives during the next page', async () => {
+            fill(25);
+            await start();
+
+            const cursor = await load();
+            const release = backend.hold(LIST);
+            const page = transport.listConversationPage({ cursor: cursor! });
+
+            await settle();
+            ws.send(backend.markDone('023'), follow('024'), backend.write('025', 'Up').inbox);
+            release();
+            await page;
+
+            expect(rows).toHaveLength(25);
+            expect(rowOf('023').done).toBe(true);
+            expect(rowOf('024').following).toBe(true);
+            expect(ids()[0]).toBe('025');
+
+            backend.calls.length = 0;
+            expect((await transport.listConversationPage({ cursor: cursor! })).conversations.map(({ remoteId }) => remoteId)).toEqual(['021', '022', '023', '024']);
+        });
+
+        it.each([
+            ['a search', LIST, () => transport.listConversationPage({ search: 'ORD-023' })],
+            ['the old search', LIST, () => transport.listConversations({ search: 'ORD-023' })],
+            ['an Order search', 'InboxOrderSearch', () => transport.listConversationPage({ kind: 'order', search: 'ORD-023' })],
+            ['opening the chat', 'GetChatV2ConversationWithReceipts', () => transport.openConversation({ conversationId: '023' })],
+        ] as const)('keeps what arrives about a chat not loaded during %s', async (_name, name, ask) => {
+            fill(25);
+            await start();
+            await load();
+            backend.override.set('InboxOrderSearch', () => ok('chatV2InboxOrderSearch', { items: [{ orderId: 'o-023', orderCode: 'ORD-023', conversation: backend.view(backend.chats.get('023')!) }], nextCursor: null }));
+
+            const release = backend.hold(name);
+            const asked = ask();
+
+            await settle();
+            ws.send(follow('023'), backend.markDone('023'));
+            release();
+            await asked;
+
+            expect(rowOf('023')).toMatchObject({ done: true, following: true });
+        });
+
+        it('keeps what arrives while the lists start again', async () => {
+            fill(3);
+            await start();
+            await load();
+
+            const release = backend.hold(LIST);
+            const page = transport.listConversationPage();
+
+            await settle();
+            ws.send(backend.write('009', 'New').inbox, backend.markDone('003'));
+            release();
+            await page;
+
+            expect(rows).toHaveLength(4);
+            expect(rowOf('009').lastMessage?.text).toBe('New');
+            expect(rowOf('003').done).toBe(true);
+        });
+
+        it('keeps what a snapshot tells during the first page', async () => {
+            fill(3);
+            await start();
+
+            const release = backend.hold(LIST);
+            const page = transport.listConversationPage();
+
+            await settle();
+            await vi.advanceTimersByTimeAsync(5000);
+            backend.write('002', 'Its signal was lost');
+            backend.write('009', 'This one too');
+            void transport.staffAlerts!.refresh();
+            await settle();
+            release();
+            await page;
+
+            expect(rows).toHaveLength(4);
+            expect(rowOf('002').lastMessage?.text).toBe('Its signal was lost');
+            expect(rowOf('009').lastMessage?.text).toBe('This one too');
+        });
+
+        it('remembers a follow of a chat that is not loaded until its message brings the row', async () => {
+            fill(25);
+            await start();
+            await load();
+            ws.send(follow('025'), backend.write('025', 'Hello').inbox);
+
+            expect(rowOf('025')).toMatchObject({ following: true, lastMessage: { text: 'Hello' } });
+        });
+    });
+
     describe('catching up without reloading the list', () => {
         it('updates only what changed after a reconnect with 300 rows loaded (36)', async () => {
             fill(300);
@@ -1005,9 +1120,11 @@ describe('ChatV2Transport with staffAlerts', () => {
             await minutes(0.2);
             finish();
             await page;
-            expect(rowOf('002').following).toBe(false);
+            expect(rowOf('002').following).toBe(true);
             await minutes(2);
             expect(rowOf('002').following).toBe(true);
+            // The list was asked at 114 s, 6 s before the snapshot.
+            expect(backend.calls.findLast(call => call.name === ALERTS)!.input['since']).toBe(iso(START + 114_000));
         });
 
         it('starts the list again when over 100 chats changed, and keeps the open one (43, 45)', async () => {

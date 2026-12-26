@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { ChatV2Conversation, ChatV2Signal } from './chat-v2.operations.ts';
 
 import { keepListPlace } from './chat-list-scroll.ts';
-import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow } from './chat-staff-row.ts';
+import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow, StaffRowBuffer } from './chat-staff-row.ts';
 
 const T0 = '2026-12-27T03:00:00.000Z';
 const T1 = '2026-12-27T04:00:00.000Z';
@@ -64,6 +64,51 @@ describe('staff row merge', () => {
         expect(isWithinList(list, { at: Date.parse(T0), id: 'z' })).toBe(true);
         expect(isWithinList(list, { at: Date.parse(T0), id: 'a' })).toBe(false);
         expect(isWithinList({ bottom: null }, { at: 0, id: 'a' })).toBe(true);
+    });
+});
+
+describe('StaffRowBuffer', () => {
+    const inbox = (id: string, revision: number): ChatV2Signal => ({ kind: 'INBOX', conversationId: id, revision, channel: 'GENERAL', lastMessage: { id: 'm', kind: 'CUSTOMER', sequence: 's9', sentAt: '2026-12-27T03:00:00.000Z', preview: `v${revision}`, hasAttachment: false } });
+    const follow = (id: string, followVersion: number, following = true): ChatV2Signal => ({ kind: 'FOLLOW', conversationId: id, following, followVersion });
+
+    it('applies each group by its own version, whatever came last', () => {
+        const buffer = new StaffRowBuffer();
+
+        buffer.beginRead();
+        [inbox('a', 7), inbox('a', 6), follow('a', 3, false), follow('a', 2)].forEach(signal => buffer.keepSignal(signal));
+
+        expect(buffer.apply(row({ id: 'a', revision: 5, followVersion: 1, following: true }))).toMatchObject({ revision: 7, lastMessage: { preview: 'v7' }, followVersion: 3, following: false });
+        expect(buffer.apply(row({ id: 'a', revision: 8, followVersion: 4, following: true }))).toMatchObject({ revision: 8, followVersion: 4, following: true });
+    });
+
+    it('forgets conversations once the last read has ended, and keeps nothing without one', () => {
+        const buffer = new StaffRowBuffer();
+
+        buffer.keepSignal(inbox('a', 7));
+        expect(buffer.rows()).toEqual([]);
+
+        const ends = [buffer.beginRead(), buffer.beginRead()];
+
+        buffer.keepSignal(inbox('a', 7));
+        ends[0]!();
+        ends[0]!();
+        expect(buffer.rows()).toHaveLength(1);
+        ends[1]!();
+        expect(buffer.rows()).toEqual([]);
+    });
+
+    it('stays bounded, letting the oldest go', () => {
+        const buffer = new StaffRowBuffer();
+
+        buffer.beginRead();
+        for (let index = 0; index < 600; index += 1) {
+            buffer.keepSignal(inbox(`c${index}`, 7));
+            buffer.keepSignal(follow(`c${index}`, 7));
+        }
+
+        expect(buffer.rows()).toHaveLength(500);
+        expect(buffer.apply(row({ id: 'c0', followVersion: 0, following: false })).following).toBe(false);
+        expect(buffer.apply(row({ id: 'c599', followVersion: 0, following: false })).following).toBe(true);
     });
 });
 

@@ -43,7 +43,7 @@ import type { StaffList } from './chat-staff-row.ts';
 
 import { STAFF_ALERT_DOUBT_MS, StaffAlertState, toKind } from './chat-staff-alert.store.ts';
 import { LIVE_START_WAIT_MS, StaffAlertSync } from './chat-staff-alert.sync.ts';
-import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow, placeOf } from './chat-staff-row.ts';
+import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow, placeOf, StaffRowBuffer } from './chat-staff-row.ts';
 import { upsertConversation } from './chat.reducer.ts';
 import { DEFAULT_SUPPORT_TEAM_NAME, isAfter, withMyReaction } from './chat.util.ts';
 import { ChatCancelledError, ChatTransportError, getFailureReason, isChatCancelled } from './chat-transport.error.ts';
@@ -587,6 +587,7 @@ export class ChatV2Transport implements ChatTransport {
     private snapshotRead = 0;
     /** Staff, with `hasStaffAlerts`: the lists loaded so far. Order, general and both together each have their own. */
     private readonly lists = new Map<ChatConversationKind | 'all', StaffList>();
+    private readonly rowBuffer = new StaffRowBuffer();
     /** Too much was missed: the lists are out of date until a first page is loaded again. */
     private needsListRestart = false;
     /** Holds a list's first page until live updates have started, so nothing falls between the two. */
@@ -747,6 +748,7 @@ export class ChatV2Transport implements ChatTransport {
         this.localeSaves.clear();
         this.refreshing.clear();
         this.capabilityRecheck = undefined;
+        this.rowBuffer.clear();
         this.stopAlerts('loading');
     }
 
@@ -1377,6 +1379,7 @@ export class ChatV2Transport implements ChatTransport {
                     this.needsListRestart = false;
                     this.dropRowsBelow(loaded, kind, new Set(scopes));
                 }
+                this.addBufferedRows();
             }
             if (!this.mediaLoaded && scopes[0]) {
                 void this.loadStaffMedia(scopes[0], generation);
@@ -1390,6 +1393,18 @@ export class ChatV2Transport implements ChatTransport {
         finally {
             endRead();
         }
+    }
+
+    /** Chats that a signal or snapshot told of while no loaded list could take them. */
+    private addBufferedRows(): void {
+        this.rowBuffer.rows().forEach((row) => {
+            const scope = this.findRow(row) ?? (this.isInLists(row) ? this.scopeForRemote(row) : undefined);
+
+            if (scope && (row.revision ?? -1) > (scope.remote?.revision ?? -1)) {
+                scope.inInbox ||= this.isInLists(row);
+                this.setRemote(scope, scope.remote ? this.rowBuffer.apply(scope.remote) : row);
+            }
+        });
     }
 
     private dropRowsBelow(list: StaffList, kind: ChatConversationKind | undefined, shown: ReadonlySet<Scope>): void {
@@ -1480,6 +1495,8 @@ export class ChatV2Transport implements ChatTransport {
                 found.set(scope.key, scope);
             }
         });
+        // An Order found without a chat may have got its first message meanwhile.
+        this.addBufferedRows();
 
         void this.loadPreviews(generation);
 
@@ -1530,7 +1547,9 @@ export class ChatV2Transport implements ChatTransport {
 
     /** Call when a conversation read starts, and the result once its answer is applied. */
     private beginRead(): () => void {
-        return this.alertSync.beginRead();
+        const ends = [this.alertSync.beginRead(), this.rowBuffer.beginRead()];
+
+        return () => ends.forEach(end => end());
     }
 
     private takeTicket(): Ticket {
@@ -1574,7 +1593,10 @@ export class ChatV2Transport implements ChatTransport {
         }
 
         // "No chat yet" from a read that a signal about its first message overtook changes nothing.
-        return this.setRemote(scope, remote ? mergeStaffRow(scope.remote, remote) : scope.remote ?? null);
+        const row = remote ? mergeStaffRow(scope.remote, remote) : scope.remote ?? null;
+
+        // Nor does an answer take back what a signal told while it was on its way.
+        return this.setRemote(scope, row && this.rowBuffer.apply(row));
     }
 
     private setRemote(scope: Scope, remote: ChatV2Conversation | null): Scope {
@@ -1740,6 +1762,8 @@ export class ChatV2Transport implements ChatTransport {
         const read = this.snapshotRead;
 
         snapshot.changed.forEach((remote) => {
+            this.rowBuffer.keepRow(remote);
+
             const scope = this.findRow(remote) ?? (this.isInLists(remote) ? this.scopeForRemote(remote) : undefined);
 
             if (scope) {
@@ -1790,6 +1814,7 @@ export class ChatV2Transport implements ChatTransport {
                 if (!conversationId || signal.followVersion == null) {
                     break;
                 }
+                this.rowBuffer.keepSignal(signal);
 
                 const scope = this.findRow({ id: conversationId });
                 const row = scope?.remote && applyFollowSignal(scope.remote, signal);
@@ -1804,6 +1829,7 @@ export class ChatV2Transport implements ChatTransport {
                 if (!conversationId || signal.revision == null) {
                     break;
                 }
+                this.rowBuffer.keepSignal(signal);
 
                 const known = this.findRow({ id: conversationId, orderId: signal.orderId });
                 const row = applyInboxSignal(known?.remote, signal, this.capabilities.reply);
@@ -1811,7 +1837,7 @@ export class ChatV2Transport implements ChatTransport {
 
                 if (row && scope) {
                     scope.inInbox = true;
-                    this.setRemote(scope, row);
+                    this.setRemote(scope, this.rowBuffer.apply(row));
                 }
                 this.alertState.applyInbox(signal);
 
@@ -1852,6 +1878,7 @@ export class ChatV2Transport implements ChatTransport {
                     scope.inInbox = true;
                     this.applyRemote(scope, remote, read);
                 });
+                this.addBufferedRows();
             }
             finally {
                 endRead();

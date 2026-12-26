@@ -82,6 +82,98 @@ export function applyFollowSignal(known: ChatV2Conversation, { following, follow
         : { ...known, following, followVersion };
 }
 
+/** Chats remembered at most. A snapshot corrects a row whose signal had to go. */
+const BUFFER_MAX = 500;
+
+/**
+ * What arrives about chats while no row can take it: during a read whose answer may be older, or a
+ * follow before the message that brings the row. Rows made later get it, each group by its own version.
+ */
+export class StaffRowBuffer {
+    /** Kept until pushed out: no read brings them for a row that a signal makes. */
+    private readonly follows = new Map<string, ChatV2Signal>();
+    /** Kept while a read runs. One that starts later has them. */
+    private readonly conversations = new Map<string, { row?: ChatV2Conversation | undefined; signal?: ChatV2Signal | undefined }>();
+    private readonly reads = new Set<object>();
+
+    /** Call when a conversation read starts, and the result once its answer is applied. */
+    beginRead(): () => void {
+        const read = {};
+
+        this.reads.add(read);
+
+        return () => {
+            if (this.reads.delete(read) && this.reads.size === 0) {
+                this.conversations.clear();
+            }
+        };
+    }
+
+    /** An `INBOX` or `FOLLOW` signal. */
+    keepSignal(signal: ChatV2Signal): void {
+        const { conversationId: id } = signal;
+
+        if (!id) {
+            return;
+        }
+        if (signal.kind === 'FOLLOW') {
+            if ((signal.followVersion ?? -1) > (this.follows.get(id)?.followVersion ?? -1)) {
+                this.keep(this.follows, id, signal);
+            }
+        }
+        else if (this.reads.size > 0) {
+            const known = this.conversations.get(id);
+
+            if (revisionOf(signal) > revisionOf(known?.signal ?? {})) {
+                this.keep(this.conversations, id, { ...known, signal });
+            }
+        }
+    }
+
+    /** A full row that a snapshot told. */
+    keepRow(row: ChatV2Conversation): void {
+        if (this.reads.size > 0) {
+            const known = this.conversations.get(row.id);
+
+            this.keep(this.conversations, row.id, { ...known, row: mergeStaffRow(known?.row, row) });
+        }
+    }
+
+    /** `row` with everything newer that is remembered about it. */
+    apply(row: ChatV2Conversation): ChatV2Conversation {
+        const known = this.conversations.get(row.id);
+        const follow = this.follows.get(row.id);
+        let next = known?.row ? mergeStaffRow(row, known.row) : row;
+
+        next = (known?.signal && applyInboxSignal(next, known.signal)) ?? next;
+
+        return (follow && applyFollowSignal(next, follow)) ?? next;
+    }
+
+    /** The chats that changed during the running reads, as far as a row can be made of them. */
+    rows(): ChatV2Conversation[] {
+        return [...this.conversations.values()].flatMap(({ row, signal }) => {
+            const made = (signal && applyInboxSignal(row, signal)) ?? row;
+
+            return made ? [this.apply(made)] : [];
+        });
+    }
+
+    clear(): void {
+        this.follows.clear();
+        this.conversations.clear();
+        this.reads.clear();
+    }
+
+    private keep<T>(map: Map<string, T>, id: string, value: T): void {
+        map.delete(id);
+        map.set(id, value);
+        if (map.size > BUFFER_MAX) {
+            map.delete(map.keys().next().value!);
+        }
+    }
+}
+
 /** Where a row sits in the backend's order: newest message first, then the greater id. */
 export interface StaffRowPlace {
     at: number;
