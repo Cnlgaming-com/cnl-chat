@@ -79,6 +79,8 @@ export interface ChatV2Conversation {
     doneRevision: number;
     /** Sequence of the last message the most recent Done covered. */
     doneThroughSequence?: string | null;
+    /** Staff only: when the most recent Done was saved. Asked for only when `capabilities.doneAt` is true. */
+    doneAt?: string | null;
     /** Staff viewers get followers (excluding the viewer) in first-reply order; customers get names in GENERAL (`[]` when none) and `null` in ORDER. */
     followerNames?: string[] | null;
     /** Whether the viewer follows this conversation. */
@@ -168,6 +170,8 @@ export interface ChatV2Capabilities {
      * `chatV2StaffWelcomeLines` and get `CUSTOMER_LOCALE` with `customerId` on the inbox. Missing on older backends.
      */
     welcomeLinesFallback?: boolean;
+    /** Staff conversations carry `doneAt`. Missing on older backends. */
+    doneAt?: boolean;
 }
 
 /** Staff: Order search over every Order, with or without a chat. */
@@ -238,6 +242,13 @@ export function withFollowerConversationFields<TResult, TVariables>(op: ChatV2Op
 export function withCustomerIdConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
     return op.query.includes('doneThroughSequence')
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence customerId') }
+        : op;
+}
+
+/** Added to conversation queries only when the backend advertises `capabilities.doneAt`. */
+export function withDoneAtConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence doneAt') }
         : op;
 }
 
@@ -389,6 +400,18 @@ export function withWelcomeLinesConversationField<TResult, TVariables>(op: ChatV
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence welcomeLines') }
         : op;
 }
+
+/** Staff only: the same with `doneAt`. An older backend rejects it, so ask with `GET_CAPABILITIES_WELCOME_FALLBACK` next. */
+export const GET_CAPABILITIES_DONE_AT = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesDoneAt', `
+query GetChatV2CapabilitiesDoneAt($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt }
+  }
+}`);
 
 /** The same with `welcomeLinesFallback`. An older backend rejects it, so ask with `GET_CAPABILITIES_WELCOME_LINES` next. */
 export const GET_CAPABILITIES_WELCOME_FALLBACK = operation<
@@ -588,6 +611,7 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_DONE_AT,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CAPABILITIES_CUSTOMER_ID,
