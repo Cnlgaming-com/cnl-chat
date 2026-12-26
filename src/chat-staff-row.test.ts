@@ -1,0 +1,85 @@
+import { describe, expect, it } from 'vitest';
+
+import type { ChatV2Conversation, ChatV2Signal } from './chat-v2.operations.ts';
+
+import { keepListPlace } from './chat-list-scroll.ts';
+import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow } from './chat-staff-row.ts';
+
+const T0 = '2026-12-27T03:00:00.000Z';
+const T1 = '2026-12-27T04:00:00.000Z';
+
+function row(extra: Partial<ChatV2Conversation> = {}): ChatV2Conversation {
+    return {
+        id: 'a', channel: 'GENERAL', latestMessageSequence: 's1', lastMessageAt: T0, lastReadSequence: 's1', unreadCount: 0, unreadCountCapped: false,
+        done: false, doneRevision: 0, markDoneAvailable: true, revision: 5, followVersion: 2, following: false, ...extra,
+    };
+}
+
+const message: ChatV2Signal = {
+    kind: 'INBOX', conversationId: 'a', revision: 6, channel: 'GENERAL', done: false,
+    lastMessage: { id: 'm2', kind: 'CUSTOMER', sequence: 's2', sentAt: T1, preview: 'Hello', hasAttachment: false },
+};
+
+describe('staff row merge', () => {
+    it('merges the conversation, follow and read mark each by its own version', () => {
+        const merged = mergeStaffRow(
+            row({ revision: 7, latestMessageSequence: 's3', following: false, followVersion: 2, lastReadSequence: 's3' }),
+            row({ revision: 6, latestMessageSequence: 's2', following: true, followVersion: 3, lastReadSequence: 's2' }),
+        );
+
+        expect(merged).toMatchObject({ revision: 7, latestMessageSequence: 's3', following: true, followVersion: 3, lastReadSequence: 's3' });
+    });
+
+    it('applies a follow that arrives before an older message (65)', () => {
+        const followed = applyFollowSignal(row(), { kind: 'FOLLOW', conversationId: 'a', following: true, followVersion: 3 })!;
+        const both = applyInboxSignal(followed, message)!;
+
+        expect(both).toMatchObject({ following: true, followVersion: 3, revision: 6, latestMessageSequence: 's2', lastMessageAt: T1 });
+        expect(applyFollowSignal(both, { kind: 'FOLLOW', conversationId: 'a', following: false, followVersion: 2 })).toBeNull();
+        expect(applyInboxSignal(both, message)).toBeNull();
+    });
+
+    it('closes the work on Done and opens it again on the next message', () => {
+        const done = applyInboxSignal(row(), { kind: 'INBOX', conversationId: 'a', revision: 6, channel: 'GENERAL', done: true, lastMessage: { ...message.lastMessage!, sequence: 's1', sentAt: T0 } })!;
+
+        expect(done).toMatchObject({ done: true, markDoneAvailable: false, doneThroughSequence: 's1' });
+        expect(applyInboxSignal(done, { ...message, revision: 7 })).toMatchObject({ done: false, markDoneAvailable: true });
+    });
+
+    it('adds a chat only at or above the loaded part of its list, in the backend\'s order (44)', () => {
+        const list = { bottom: { at: Date.parse(T0), id: 'm' } };
+
+        expect(isWithinList(list, { at: Date.parse(T1), id: 'a' })).toBe(true);
+        expect(isWithinList(list, { at: Date.parse(T0), id: 'z' })).toBe(true);
+        expect(isWithinList(list, { at: Date.parse(T0), id: 'a' })).toBe(false);
+        expect(isWithinList({ bottom: null }, { at: 0, id: 'a' })).toBe(true);
+    });
+});
+
+describe('keepListPlace (47)', () => {
+    /** Rows of 50 px in the given order. A name with `*` has a new sort key. */
+    const list = (...names: string[]) => names.map((name, index) => ({ id: name.replace('*', ''), key: name, top: index * 50, height: 50 }));
+
+    it('stays at the top when a row is added there', () => {
+        expect(keepListPlace(0, list('a', 'b', 'c'), list('new', 'a', 'b', 'c'))).toBe(0);
+    });
+
+    it('keeps the first visible row where it was when rows are added above or move up past it', () => {
+        expect(keepListPlace(60, list('a', 'b', 'c', 'd'), list('new', 'a', 'b', 'c', 'd'))).toBe(110);
+        expect(keepListPlace(60, list('a', 'b', 'c', 'd'), list('d*', 'a', 'b', 'c'))).toBe(110);
+    });
+
+    it('keeps the next row when the first visible one is the one that moves up', () => {
+        // b (10 px cut off) was first and c came 40 px below the top edge. It still does.
+        expect(keepListPlace(60, list('a', 'b', 'c', 'd'), list('b*', 'a', 'c', 'd'))).toBe(60);
+    });
+
+    it('does not move for changes below the view, or a row above it that moves within the part above', () => {
+        expect(keepListPlace(60, list('a', 'b', 'c'), list('a', 'b', 'c', 'd'))).toBe(60);
+        expect(keepListPlace(110, list('a', 'b', 'c', 'd'), list('b*', 'a', 'c', 'd'))).toBe(110);
+    });
+
+    it('passes over rows that are gone', () => {
+        expect(keepListPlace(60, list('a', 'b', 'c', 'd'), list('a', 'd'))).toBe(0);
+    });
+});
