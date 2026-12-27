@@ -2258,32 +2258,101 @@ describe('ChatV2Transport for staff', () => {
         });
     });
 
-    it('marks done against the latest saved message and refreshes the conversation', async () => {
-        inbox[0] = conversation({ id: 'conv-general', latestMessageSequence: 'seq-9', done: false, doneRevision: 0, markDoneAvailable: true });
-        backend.on('MarkChatV2Done', () => {
-            inbox[0] = { ...inbox[0]!, done: true, doneRevision: 1, markDoneAvailable: false };
+    describe('mark done', () => {
+        let saved: ReturnType<typeof remoteMessage>[];
 
-            return ok('markChatV2Done', { kind: 'COMPLETED', changed: true, done: true, doneRevision: 1 });
+        beforeEach(async () => {
+            saved = [remoteMessage('m-7', 'seq-7', { kind: 'CUSTOMER' })];
+            inbox[0] = conversation({ id: 'conv-general', latestMessageSequence: 'seq-7', done: false, doneRevision: 0, markDoneAvailable: true });
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', { items: [...saved], nextCursor: null }));
+            // As the backend does: only the newest saved message can be marked done.
+            backend.on('MarkChatV2Done', ({ variables }) => {
+                if (variables.input?.['expectedLatestMessageSequence'] !== saved.at(-1)?.sequence) {
+                    return graphqlError('STALE_STATE', 'A newer message arrived. Refresh before marking done.');
+                }
+                inbox[0] = { ...inbox[0]!, done: true, doneRevision: 1, markDoneAvailable: false };
+
+                return ok('markChatV2Done', { kind: 'COMPLETED', changed: true, done: true, doneRevision: 1 });
+            });
+            await transport.connect(ME);
         });
-        await transport.connect(ME);
 
-        const result = await transport.markDone('GENERAL-conv-general');
+        const press = async () => transport.markDone('conv-general').then(() => 'done', getFailureReason);
+        const shownIds = () => events.flatMap(event => (event.type === 'message:new' ? [event.message.id] : []));
+        /** Saved on the backend. No live update tells the open chat. */
+        const save = (...messages: typeof saved) => {
+            saved.push(...messages);
+            inbox[0] = { ...inbox[0]!, latestMessageSequence: messages.at(-1)!.sequence };
+        };
 
-        expect(result).toEqual({ kind: 'COMPLETED', changed: true, done: true });
-        const call = backend.last('MarkChatV2Done');
-        expect(call.variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general', expectedLatestMessageSequence: 'seq-9' });
-        expect(call.variables.input?.['doneKey']).toMatch(/^[\w-]{1,128}$/);
-        expect(call.headers['X-Chat-Route']).toBe('write');
-        expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: 'GENERAL-conv-general', done: true, markDoneAvailable: false }) });
-    });
+        it('marks the newest message on screen done and refreshes the conversation', async () => {
+            await transport.listMessages('GENERAL-conv-general');
 
-    it('reports a newer message during Mark done as stale state', async () => {
-        backend.on('MarkChatV2Done', () => graphqlError('STALE_STATE', 'A newer message arrived. Refresh before marking done.'));
-        await transport.connect(ME);
+            const result = await transport.markDone('GENERAL-conv-general');
 
-        const error = await transport.markDone('conv-general').catch((caught: unknown) => caught);
+            expect(result).toEqual({ kind: 'COMPLETED', changed: true, done: true });
+            const call = backend.last('MarkChatV2Done');
+            expect(call.variables.input).toMatchObject({ audience: 'STAFF', conversationId: 'conv-general', expectedLatestMessageSequence: 'seq-7' });
+            expect(call.variables.input?.['doneKey']).toMatch(/^[\w-]{1,128}$/);
+            expect(call.headers['X-Chat-Route']).toBe('write');
+            expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: 'GENERAL-conv-general', done: true, markDoneAvailable: false }) });
+        });
 
-        expect(getFailureReason(error)).toBe('staleState');
+        it('refuses a customer message that is saved but not on screen, shows it, then works', async () => {
+            await transport.listMessages('GENERAL-conv-general');
+            save(remoteMessage('m-8', 'seq-8', { kind: 'CUSTOMER' }));
+
+            expect(await press()).toBe('staleState');
+            expect(backend.count('MarkChatV2Done')).toBe(0);
+            await vi.waitFor(() => expect(shownIds()).toEqual(['m-8']));
+            expect(await press()).toBe('done');
+        });
+
+        it('refuses an unseen customer message that my own reply came after', async () => {
+            await transport.listMessages('GENERAL-conv-general');
+            backend.on('SendChatV2Message', () => {
+                save(remoteMessage('m-8', 'seq-8', { kind: 'CUSTOMER' }), remoteMessage('m-9', 'seq-9', { authorId: ME.id }));
+
+                return ok('sendChatV2Message', { kind: 'CREATED', messageId: 'm-9', conversationId: 'conv-general', sequence: 'seq-9', sentAt: '2026-11-27T03:00:00.000Z' });
+            });
+            await transport.sendMessage({ clientId: 'c-9', conversationId: 'GENERAL-conv-general', kind: 'text', text: 'Hi' });
+
+            expect(await press()).toBe('staleState');
+            expect(backend.count('MarkChatV2Done')).toBe(0);
+            await vi.waitFor(() => expect(shownIds()).toContain('m-8'));
+            expect(await press()).toBe('done');
+        });
+
+        it('refuses a message that reaches the screen only after the press', async () => {
+            await transport.listMessages('GENERAL-conv-general');
+            save(remoteMessage('m-8', 'seq-8', { kind: 'CUSTOMER' }));
+
+            const pressed = press();
+            await transport.listMessages('GENERAL-conv-general');
+
+            expect(await pressed).toBe('staleState');
+        });
+
+        it('shows a message saved between the check and Mark done, which the backend refuses', async () => {
+            await transport.listMessages('GENERAL-conv-general');
+            backend.on('MarkChatV2Done', () => {
+                save(remoteMessage('m-8', 'seq-8', { kind: 'CUSTOMER' }));
+
+                return graphqlError('STALE_STATE', 'A newer message arrived. Refresh before marking done.');
+            });
+
+            expect(await press()).toBe('staleState');
+            await vi.waitFor(() => expect(shownIds()).toEqual(['m-8']));
+        });
+
+        it('refuses a chat whose messages were never loaded, and one without messages', async () => {
+            expect(await press()).toBe('staleState');
+
+            saved = [];
+
+            expect(await press()).toBe('notStarted');
+            expect(backend.count('MarkChatV2Done')).toBe(0);
+        });
     });
 
     it('reads conversation state and plain message pages for app rules', async () => {

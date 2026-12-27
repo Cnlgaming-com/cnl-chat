@@ -1108,38 +1108,53 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     /**
-     * Staff: marks the conversation's current work done for the whole team. Reads the conversation
-     * first, so a message that arrived since the agent looked fails with `staleState` instead of
-     * being marked done unseen. Accepts the UI id or the backend id.
+     * Staff: marks the work on screen done for the whole team. A message the open chat hasn't shown
+     * yet fails with `staleState` and is loaded, so nothing is marked done unseen. Accepts the UI id
+     * or the backend id.
      */
     async markDone(conversationId: string): Promise<ChatV2MarkDoneResult> {
         const scope = this.scopes.get(conversationId) ?? [...this.scopes.values()].find(item => item.remoteId === conversationId);
-        const remoteId = scope?.remoteId ?? (scope ? undefined : conversationId);
 
-        if (!this.isStaff || !remoteId) {
+        if (!this.isStaff || !scope?.remoteId) {
             throw new ChatTransportError('invalidInput', 'Only staff can mark an existing conversation done.');
         }
 
-        const current = await this.fetchConversationState(remoteId);
+        const { key, remoteId } = scope;
+        // As it is at the press: a message that arrives during the read below wasn't on screen either.
+        const shown = new Set(this.knownIds(key));
+        const { messages } = await this.fetchPage(scope, LIVE_PAGE);
+        const latest = messages.at(-1)?.sequence;
 
-        if (!current) {
+        if (!latest) {
             throw new ChatTransportError('notStarted');
         }
+        // Every message is checked, not only the newest: my own reply can follow one I never saw.
+        if (messages.some(message => !shown.has(message.id))) {
+            void this.refresh(key);
+            throw new ChatTransportError('staleState', 'A message arrived that is not on screen yet.');
+        }
 
-        const result = this.unwrap((await this.request(MARK_DONE, {
-            input: {
-                audience: this.audience,
-                conversationId: remoteId,
-                expectedLatestMessageSequence: current.latestMessageSequence,
-                doneKey: toSendKey(`done-${remoteId}-${current.latestMessageSequence}`),
-            },
-        }, { write: true })).markChatV2Done);
+        try {
+            // The backend refuses if anything was saved after `latest`.
+            const result = this.unwrap((await this.request(MARK_DONE, {
+                input: {
+                    audience: this.audience,
+                    conversationId: remoteId,
+                    expectedLatestMessageSequence: latest,
+                    doneKey: toSendKey(`done-${remoteId}-${latest}`),
+                },
+            }, { write: true })).markChatV2Done);
 
-        const target = scope ?? this.scopeForRemote(current);
+            await this.refreshConversation(scope).catch(() => undefined);
 
-        await this.refreshConversation(target).catch(() => undefined);
-
-        return { kind: result.kind, done: result.done, changed: result.changed };
+            return { kind: result.kind, done: result.done, changed: result.changed };
+        }
+        catch (error) {
+            if (getFailureReason(error) === 'staleState') {
+                void this.refresh(key);
+            }
+            throw error;
+        }
     }
 
     /** Staff: the conversation as the backend sees it now, or `null` when it doesn't exist. */

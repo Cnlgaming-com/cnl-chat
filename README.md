@@ -112,7 +112,7 @@ Staff-only transport methods:
 
 | Method | |
 | :-- | :-- |
-| `markDone(id)` | Marks the conversation's current work done for the team. Fails with `staleState` if a message arrived since the agent looked |
+| `markDone(id)` | Marks the open chat's work done for the team. Fails with `staleState`, and loads the message, if one is saved that the chat hasn't shown yet |
 | `fetchConversationState(id)` | The conversation as the backend sees it now (`done`, `latestMessageSequence`, the agent's own read mark and unread count) |
 | `fetchMessagePage(id, { cursor })` | Saved messages as plain data, oldest first, with `nextCursor` for the page before |
 
