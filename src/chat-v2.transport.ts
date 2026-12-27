@@ -818,7 +818,9 @@ export class ChatV2Transport implements ChatTransport {
             // A second first page may leave a hole after the first one: the refetch below closes it.
             if (!view.isLoaded) {
                 view.isLoaded = true;
-                view.completeTo = messages.at(-1);
+                if (!hasMore || !view.completeTo || reaches(messages, view.completeTo)) {
+                    view.completeTo = messages.at(-1);
+                }
             }
             scope.lastMessage = messages.at(-1) ?? scope.lastMessage;
             // Anything that arrived between this read and the listener's first refetch is caught here.
@@ -832,6 +834,8 @@ export class ChatV2Transport implements ChatTransport {
 
     async sendMessage(draft: ChatMessageDraft): Promise<ChatMessage> {
         const scope = this.requireScope(draft.conversationId);
+        // Taken before the send: the chat may be left and opened again before it finishes.
+        const view = this.viewOf(scope.key);
 
         if (draft.kind !== 'text' && draft.kind !== 'image') {
             throw new ChatTransportError('invalidInput', `Chat v2 can't send ${draft.kind} messages.`);
@@ -878,8 +882,11 @@ export class ChatV2Transport implements ChatTransport {
 
         scope.lastMessage = message;
         // Not `completeTo`: a message I haven't seen may have been saved just before mine.
-        this.viewOf(scope.key).shown.add(message.id);
+        view.shown.add(message.id);
         this.setRemoteId(scope, result.conversationId);
+        if (this.viewOf(scope.key) !== view) {
+            void this.refresh(scope.key);
+        }
         void this.refreshConversation(scope).catch(() => undefined);
 
         return message;
@@ -1119,8 +1126,11 @@ export class ChatV2Transport implements ChatTransport {
             this.watchers.set(conversationId, remaining);
             if (remaining === 0) {
                 this.stopLive(conversationId);
-                // Opening it again starts empty, so nothing counts as shown until it loads.
-                this.views.delete(conversationId);
+                // Opening it again starts empty, so nothing counts as shown until it loads. Staff keep
+                // how far it was complete: a hole left open now still has to be filled before Done.
+                const completeTo = this.isStaff ? this.views.get(conversationId)?.completeTo : undefined;
+
+                this.views.set(conversationId, { shown: new Set(), isLoaded: false, completeTo });
             }
         };
     }
@@ -2477,7 +2487,13 @@ export class ChatV2Transport implements ChatTransport {
             });
             latest ??= messages.at(-1);
             fresh.unshift(...messages.filter(message => !shown.has(message.id)));
-            cursor = reaches(messages, completeTo) ? undefined : nextCursor;
+            const next = reaches(messages, completeTo) ? undefined : nextCursor;
+
+            // Never loop on a page that doesn't move back: the next hint or focus tries again.
+            if (next && next === cursor) {
+                return;
+            }
+            cursor = next;
         } while (cursor);
 
         updated.forEach((message) => {
