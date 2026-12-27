@@ -97,7 +97,6 @@ import {
  *
  * Integration guide: cnlgaming-be docs/specs/chat-v2/fe-integration-guide.md.
  */
-
 const PEER_ID = 'chat-v2-peer';
 /** A teammate's message whose author the server could not name (an account removed since). */
 const TEAMMATE_NAME = 'Agent';
@@ -105,8 +104,6 @@ const EPOCH = new Date(0).toISOString();
 const MAX_PAGE = 50;
 const LIVE_PAGE = 30;
 const INBOX_PAGE = 50;
-/** A refetch pages back at most this far looking for the last message it has seen. */
-const CATCH_UP_PAGES = 10;
 /** The backend closes the socket with this when the page's Origin isn't allowed. */
 const ORIGIN_REFUSED = 4403;
 const INBOX_KEY = '__inbox__';
@@ -232,6 +229,11 @@ function isAfter(sequence: string | undefined, than: string | undefined): boolea
     }
 }
 
+/** Whether a page goes back as far as `message`, so nothing between them is missing. */
+function reaches(messages: ChatMessage[], message: ChatMessage | undefined): boolean {
+    return !!message && messages.some(item => item.id === message.id || !isAfter(item.sequence, message.sequence));
+}
+
 type LivePayload = { query: string; variables: Record<string, unknown> };
 
 interface LiveListener {
@@ -251,6 +253,15 @@ interface LiveListener {
 }
 
 type FetchedPage = ChatMessagePage & { nextCursor?: string };
+
+/** What one opening of a chat has shown. */
+interface ChatView {
+    shown: Set<string>;
+    /** Its first page has loaded. */
+    isLoaded: boolean;
+    /** Nothing between the first page and this message is missing. */
+    completeTo?: ChatMessage | undefined;
+}
 
 export interface UploadResponse {
     status: number;
@@ -548,8 +559,7 @@ export class ChatV2Transport implements ChatTransport {
     private readonly listeners = new Set<ChatEventListener>();
     private readonly scopes = new Map<string, Scope>();
     private readonly cursors = new Map<string, string>();
-    private readonly known = new Map<string, Set<string>>();
-    private readonly baselined = new Set<string>();
+    private readonly views = new Map<string, ChatView>();
     private readonly watchers = new Map<string, number>();
     private readonly live = new Map<string, LiveListener>();
     private readonly refreshing = new Map<string, { running: boolean; dirty: boolean }>();
@@ -782,7 +792,7 @@ export class ChatV2Transport implements ChatTransport {
         if (!scope?.remoteId) {
             // Nothing exists yet, so whatever the other side writes first is new.
             if (scope) {
-                this.baselined.add(conversationId);
+                this.viewOf(conversationId).isLoaded = true;
             }
 
             return { messages: [], hasMore: false };
@@ -796,15 +806,20 @@ export class ChatV2Transport implements ChatTransport {
             throw new ChatTransportError('temporary', `No page cursor for message ${beforeId}.`);
         }
 
+        // Taken before the read: a page that lands after the chat was left belongs to that old view.
+        const view = this.viewOf(conversationId);
         const { messages, hasMore } = await this.fetchPage(scope, Math.min(Math.max(limit, 1), MAX_PAGE), cursor);
-        const seen = this.knownIds(conversationId);
 
         messages.forEach((message) => {
-            seen.add(message.id);
+            view.shown.add(message.id);
             this.remember(message);
         });
         if (!beforeId) {
-            this.baselined.add(conversationId);
+            // A second first page may leave a hole after the first one: the refetch below closes it.
+            if (!view.isLoaded) {
+                view.isLoaded = true;
+                view.completeTo = messages.at(-1);
+            }
             scope.lastMessage = messages.at(-1) ?? scope.lastMessage;
             // Anything that arrived between this read and the listener's first refetch is caught here.
             if (this.live.has(conversationId)) {
@@ -862,7 +877,8 @@ export class ChatV2Transport implements ChatTransport {
         this.remember(message);
 
         scope.lastMessage = message;
-        this.knownIds(scope.key).add(message.id);
+        // Not `completeTo`: a message I haven't seen may have been saved just before mine.
+        this.viewOf(scope.key).shown.add(message.id);
         this.setRemoteId(scope, result.conversationId);
         void this.refreshConversation(scope).catch(() => undefined);
 
@@ -1103,6 +1119,8 @@ export class ChatV2Transport implements ChatTransport {
             this.watchers.set(conversationId, remaining);
             if (remaining === 0) {
                 this.stopLive(conversationId);
+                // Opening it again starts empty, so nothing counts as shown until it loads.
+                this.views.delete(conversationId);
             }
         };
     }
@@ -1120,18 +1138,20 @@ export class ChatV2Transport implements ChatTransport {
         }
 
         const { key, remoteId } = scope;
+        const view = this.viewOf(key);
         // As it is at the press: a message that arrives during the read below wasn't on screen either.
-        const shown = new Set(this.knownIds(key));
-        const { messages } = await this.fetchPage(scope, LIVE_PAGE);
+        const { isLoaded, completeTo } = view;
+        const shown = new Set(view.shown);
+        const { messages, hasMore } = await this.fetchPage(scope, LIVE_PAGE);
         const latest = messages.at(-1)?.sequence;
 
         if (!latest) {
             throw new ChatTransportError('notStarted');
         }
-        // Every message is checked, not only the newest: my own reply can follow one I never saw.
-        if (messages.some(message => !shown.has(message.id))) {
+        // Not only the newest message: my own reply can follow one I never saw, on this page or before it.
+        if (!isLoaded || (hasMore && !reaches(messages, completeTo)) || messages.some(message => !shown.has(message.id))) {
             void this.refresh(key);
-            throw new ChatTransportError('staleState', 'A message arrived that is not on screen yet.');
+            throw new ChatTransportError('staleState', 'A message is not on screen yet.');
         }
 
         try {
@@ -1406,8 +1426,7 @@ export class ChatV2Transport implements ChatTransport {
         this.disconnect();
         this.scopes.clear();
         this.cursors.clear();
-        this.known.clear();
-        this.baselined.clear();
+        this.views.clear();
         this.mediaLoaded = false;
         this.has1C = false;
         this.has1D = false;
@@ -1532,15 +1551,16 @@ export class ChatV2Transport implements ChatTransport {
             : { audience: this.audience, channel: 'GENERAL' };
     }
 
-    private knownIds(key: string): Set<string> {
-        let ids = this.known.get(key);
+    /** What the open chat has shown. Starts over when the chat is left (see `watch`). */
+    private viewOf(key: string): ChatView {
+        let view = this.views.get(key);
 
-        if (!ids) {
-            ids = new Set();
-            this.known.set(key, ids);
+        if (!view) {
+            view = { shown: new Set(), isLoaded: false };
+            this.views.set(key, view);
         }
 
-        return ids;
+        return view;
     }
 
     private titleFor(scope: Scope): string {
@@ -2016,7 +2036,7 @@ export class ChatV2Transport implements ChatTransport {
         const scope = this.scopes.get(key);
         const generation = this.generation;
 
-        if (!scope?.remoteId || !this.knownIds(key).has(messageId)) {
+        if (!scope?.remoteId || !this.viewOf(key).shown.has(messageId)) {
             return;
         }
 
@@ -2423,53 +2443,55 @@ export class ChatV2Transport implements ChatTransport {
         }
         // Before the thread's first page there is nothing to compare with: that page is the
         // history, and it asks for another refetch once it has loaded.
-        if (!this.baselined.has(key)) {
+        const view = this.viewOf(key);
+
+        if (!view.isLoaded) {
             await this.refreshConversation(scope);
 
             return;
         }
 
-        const seen = this.knownIds(key);
+        const { shown, completeTo } = view;
         const fresh: ChatMessage[] = [];
         const updated: ChatMessage[] = [];
         let latest: ChatMessage | undefined;
         let cursor: string | undefined;
 
-        // Page back until a message we already have, so a long gap (sleep, offline) has no hole.
-        for (let page = 0; page < CATCH_UP_PAGES; page += 1) {
-            const { messages, nextCursor } = await this.fetchPage(scope, LIVE_PAGE, cursor);
+        // Page back to where this view is complete, so a long gap (sleep, offline) has no hole. Not
+        // just to a message we have: my own reply can sit on top of messages that never arrived.
+        do {
+            const page: FetchedPage = await this.fetchPage(scope, LIVE_PAGE, cursor);
+            const { messages, nextCursor } = page;
 
-            if (generation !== this.generation) {
+            if (generation !== this.generation || this.views.get(key) !== view) {
                 return;
             }
-
-            const unseen = messages.filter(message => !seen.has(message.id));
 
             // A lost MESSAGE_UPDATED hint: a message we have whose reactions changed meanwhile.
             messages.forEach((message) => {
                 const previous = this.messages.get(message.id);
 
-                if (seen.has(message.id) && previous && updateKey(previous) !== updateKey(message)) {
+                if (shown.has(message.id) && previous && updateKey(previous) !== updateKey(message)) {
                     updated.push(message);
                 }
             });
             latest ??= messages.at(-1);
-            fresh.unshift(...unseen);
-            if (unseen.length < messages.length || !nextCursor) {
-                break;
-            }
-            cursor = nextCursor;
-        }
+            fresh.unshift(...messages.filter(message => !shown.has(message.id)));
+            cursor = reaches(messages, completeTo) ? undefined : nextCursor;
+        } while (cursor);
 
         updated.forEach((message) => {
             this.remember(message);
             this.emit({ type: 'message:updated', message });
         });
         fresh.forEach((message) => {
-            seen.add(message.id);
+            shown.add(message.id);
             this.remember(message);
             this.emit({ type: 'message:new', message });
         });
+        if (isAfter(latest?.sequence, completeTo?.sequence)) {
+            view.completeTo = latest;
+        }
         scope.lastMessage = latest ?? scope.lastMessage;
         await this.refreshConversation(scope);
     }

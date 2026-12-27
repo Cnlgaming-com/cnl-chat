@@ -6,6 +6,8 @@
   after its own read, so one that was saved but not yet on screen was marked done too. It now fails with
   `staleState` when the newest messages include any the open chat hadn't shown at the press, also one
   behind the agent's own reply, and loads them.
+- **A chat reloads every message it missed.** Catching up stopped at the agent's own reply, or after 300
+  messages, and left a hole. A chat opened again no longer counts messages from its previous opening as shown.
 
 ## 0.7.21 - 2026-12-27
 

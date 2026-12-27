@@ -2345,6 +2345,85 @@ describe('ChatV2Transport for staff', () => {
             await vi.waitFor(() => expect(shownIds()).toEqual(['m-8']));
         });
 
+        /** Pages like the backend: newest page first, oldest message first in each. */
+        const servePages = () => backend.on('GetChatV2Messages', ({ variables }) => {
+            const end = Number(variables.input?.['cursor'] ?? saved.length);
+            const start = Math.max(0, end - Number(variables.input?.['limit']));
+
+            return ok('chatV2Messages', { items: saved.slice(start, end), nextCursor: start > 0 ? String(start) : null });
+        });
+        const burst = (from: number, count: number, extra = {}) => Array.from({ length: count }, (_, index) => {
+            const number = String(from + index).padStart(4, '0');
+
+            return remoteMessage(`b-${number}`, `seq-b${number}`, { kind: 'CUSTOMER', ...extra });
+        });
+
+        it('shows every message missed behind my own reply, over several pages, before it works', async () => {
+            servePages();
+            await transport.listMessages('GENERAL-conv-general');
+            const missed = burst(1, 31);
+            backend.on('SendChatV2Message', () => {
+                save(...missed, remoteMessage('m-9', 'seq-c', { authorId: ME.id }));
+
+                return ok('sendChatV2Message', { kind: 'CREATED', messageId: 'm-9', conversationId: 'conv-general', sequence: 'seq-c', sentAt: '2026-11-27T03:00:00.000Z' });
+            });
+            await transport.sendMessage({ clientId: 'c-9', conversationId: 'GENERAL-conv-general', kind: 'text', text: 'Hi' });
+
+            expect(await press()).toBe('staleState');
+            await vi.waitFor(() => expect(shownIds()).toEqual(missed.map(message => message.id)));
+            expect(await press()).toBe('done');
+        });
+
+        it('shows a very long gap in full before it works', async () => {
+            servePages();
+            await transport.listMessages('GENERAL-conv-general');
+            save(...burst(1, 301));
+
+            expect(await press()).toBe('staleState');
+            await vi.waitFor(() => expect(shownIds()).toHaveLength(301));
+            expect(await press()).toBe('done');
+        });
+
+        it('refuses when more than a page of my own replies hides whether something came before them', async () => {
+            servePages();
+            await transport.listMessages('GENERAL-conv-general');
+            const missed = remoteMessage('m-8', 'seq-8', { kind: 'CUSTOMER' });
+            const replies = burst(1, 30, { kind: 'AGENT', authorId: ME.id });
+            save(missed);
+            backend.on('SendChatV2Message', () => {
+                const reply = replies.shift()!;
+                save(reply);
+
+                return ok('sendChatV2Message', { kind: 'CREATED', messageId: reply.id, conversationId: 'conv-general', sequence: reply.sequence, sentAt: reply.sentAt });
+            });
+            for (let count = 0; count < 30; count++) {
+                await transport.sendMessage({ clientId: `c-${count}`, conversationId: 'GENERAL-conv-general', kind: 'text', text: 'Hi' });
+            }
+
+            expect(await press()).toBe('staleState');
+            await vi.waitFor(() => expect(shownIds()).toEqual(['m-8']));
+            expect(await press()).toBe('done');
+        });
+
+        it('refuses in a chat opened again until its messages have loaded, also when the first load lands late', async () => {
+            let leave = transport.watch('GENERAL-conv-general');
+            await transport.listMessages('GENERAL-conv-general');
+            leave();
+            leave = transport.watch('GENERAL-conv-general');
+
+            expect(await press()).toBe('staleState');
+
+            // A load that is still running when the agent leaves doesn't count for the next opening.
+            const late = transport.listMessages('GENERAL-conv-general');
+            leave();
+            transport.watch('GENERAL-conv-general');
+            await late;
+
+            expect(await press()).toBe('staleState');
+            await transport.listMessages('GENERAL-conv-general');
+            expect(await press()).toBe('done');
+        });
+
         it('refuses a chat whose messages were never loaded, and one without messages', async () => {
             expect(await press()).toBe('staleState');
 
