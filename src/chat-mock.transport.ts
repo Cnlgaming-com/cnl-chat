@@ -79,7 +79,10 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
     const support: ChatUser = { id: SUPPORT.id, name: supportTeamName };
     const listeners = new Set<ChatEventListener>();
     const threads = new Map<string, MockThread>();
+    /** What only happens while connected: `disconnect` stops it. */
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    /** Requests on their way, which outlast a reconnect as real ones do. They end with their user. */
+    const requests = new Set<ReturnType<typeof setTimeout>>();
     let me: ChatUser = { id: 'mock-me', name: 'You' };
     let sequence = 0;
     let replyIndex = 0;
@@ -88,15 +91,15 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
     const emit = (event: ChatEvent) => listeners.forEach(listener => listener(event));
 
-    const later = (callback: () => void, delay: number) => {
+    const later = (callback: () => void, delay: number, group = timers) => {
         const timer = setTimeout(() => {
-            timers.delete(timer);
+            group.delete(timer);
             callback();
         }, delay);
-        timers.add(timer);
+        group.add(timer);
     };
 
-    const respond = <T>(produce: () => T): Promise<T> => new Promise((resolve, reject) => {
+    const respond = <T>(produce: () => T, group = requests): Promise<T> => new Promise((resolve, reject) => {
         later(() => {
             try {
                 resolve(produce());
@@ -104,7 +107,7 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
             catch (error) {
                 reject(error);
             }
-        }, latencyMs);
+        }, latencyMs, group);
     });
 
     const nextId = () => {
@@ -275,6 +278,8 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
         async connect(user) {
             // Reconnecting must keep the conversation, like a real backend would.
             if (threads.size === 0 || me.id !== user.id) {
+                requests.forEach(clearTimeout);
+                requests.clear();
                 me = user;
                 seed();
             }
@@ -282,7 +287,7 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
                 if (failConnect) {
                     throw new Error('Mock connection failure');
                 }
-            });
+            }, timers);
             emit({ type: 'connection', status: 'connected' });
             emit({ type: 'presence', userId: SUPPORT.id, isOnline: true });
         },
@@ -430,11 +435,11 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
                     return;
                 }
 
-                later(tick, latencyMs);
+                later(tick, latencyMs, requests);
             };
 
             signal?.addEventListener('abort', () => reject(new ChatCancelledError()), { once: true });
-            later(tick, latencyMs);
+            later(tick, latencyMs, requests);
         }),
         discardAttachment: async () => undefined,
         simulateIncoming,

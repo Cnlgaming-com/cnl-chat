@@ -2,7 +2,7 @@
 
 import { BellOutlined, LeftOutlined, SearchOutlined } from '@ant-design/icons';
 import { Avatar, Button, Modal, Popover, Spin, Switch, Tooltip } from 'antd';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatComposerHandle } from './chat-composer.tsx';
 import type { ChatJumpTarget } from './chat-message-list.tsx';
@@ -10,6 +10,7 @@ import type { ChatConversation, ChatMessage, ChatUser } from './chat.type.ts';
 import type { ChatImageDraft } from './use-image-drafts.ts';
 
 import { ChatComposer, describeImageFailure } from './chat-composer.tsx';
+import { ChatAccountReadyContext } from './chat-drafts.ts';
 import { ChatGroupHeading } from './chat-group-heading.tsx';
 import { ChatMessageList } from './chat-message-list.tsx';
 import { useChat } from './chat-provider.tsx';
@@ -105,12 +106,32 @@ interface ChatWindowProps {
     className?: string;
 }
 
-export function ChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
+/**
+ * A window belongs to one account and one conversation: another of either gets its own, with nothing
+ * of the one before. For a new account it opens once that account's connection has been tried, so its
+ * messages aren't read as the user before. The same user reconnecting keeps the window.
+ */
+export function ChatWindow(props: ChatWindowProps) {
+    const { me, appearance } = useChat();
+    const isAccountReady = use(ChatAccountReadyContext);
+
+    if (!isAccountReady) {
+        return (
+            <div style={chatThemeStyle(appearance)} className={`flex h-full min-h-0 w-full items-center justify-center bg-(--cnl-chat-surface) ${props.className ?? ''}`}>
+                <Spin />
+            </div>
+        );
+    }
+
+    return <OpenChatWindow key={`${me?.id ?? ''}|${props.conversation.id}`} {...props} />;
+}
+
+function OpenChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
     const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance, isStaff, supportTeamName } = useChat();
     const chatText = useChatText();
     const { text, locale } = chatText;
     const thread = useChatThread(conversation);
-    const { replyTo, setReplyTo, isSending, markRead, sendMessage, sendFile, addImages, cancelImage, retryImage, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
+    const { replyTo, setReplyTo, isSending, isAccountGone, markRead, sendMessage, sendFile, addImages, cancelImage, retryImage, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
     const [editing, setEditing] = useState<ChatMessage | null>(null);
     const [deleting, setDeleting] = useState<ChatMessage | null>(null);
     const [isSharingLocation, setIsSharingLocation] = useState(false);
@@ -217,7 +238,20 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
             : [text('welcomeGeneral'), text('welcomeGeneralHelp')];
     }, [conversation.kind, conversation.orderCode, conversation.title, conversation.welcomeLines, text]);
 
-    const showError = useCallback(() => notify.error(text('genericError')), [notify, text]);
+    /** For what can fail late: the next user isn't told about it. */
+    const notifyLate = useCallback((message: string) => {
+        if (!isAccountGone()) {
+            notify.error(message);
+        }
+    }, [isAccountGone, notify]);
+    const showError = useCallback(() => notifyLate(text('genericError')), [notifyLate, text]);
+    /** What a file, voice clip or location carries. The quote of a draft that waits behind an edit isn't on screen. */
+    const quote = editing ? null : replyTo;
+    const dropQuote = useCallback(() => {
+        if (quote) {
+            setReplyTo(null);
+        }
+    }, [quote, setReplyTo]);
 
     const handleFiles = useCallback((files: File[]) => {
         if (isSending) {
@@ -232,16 +266,16 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
         addImages(photos).forEach(({ file, error }) => notify.error(`${file.name}: ${text(error, limitValues)}`));
         others.forEach((file, index) => {
             // Only the first file in a batch carries the quote.
-            const error = sendFile(file, index === 0 ? (replyTo ?? undefined) : undefined);
+            const error = sendFile(file, index === 0 ? (quote ?? undefined) : undefined);
 
             if (error) {
                 notify.error(`${file.name}: ${text(error, limitValues)}`);
             }
         });
         if (others.length > 0) {
-            setReplyTo(null);
+            dropQuote();
         }
-    }, [addImages, capabilities, isSending, locale, notify, replyTo, sendFile, setReplyTo, text]);
+    }, [addImages, capabilities, dropQuote, isSending, locale, notify, quote, sendFile, text]);
 
     const handleJump = useCallback(async (messageId: string) => {
         if (await ensureLoaded(messageId).catch(() => false)) {
@@ -260,10 +294,10 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
 
         navigator.geolocation.getCurrentPosition(
             ({ coords }) => {
-                sendLocation({ latitude: coords.latitude, longitude: coords.longitude }, replyTo ?? undefined);
-                setReplyTo(null);
+                sendLocation({ latitude: coords.latitude, longitude: coords.longitude }, quote ?? undefined);
+                dropQuote();
             },
-            () => notify.error(text('locationDenied')),
+            () => notifyLate(text('locationDenied')),
             { timeout: 10_000 },
         );
     };
@@ -484,8 +518,8 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                 onCancelContext={() => (editing ? setEditing(null) : setReplyTo(null))}
                 onFiles={handleFiles}
                 onVoice={({ blob, durationSec }) => {
-                    sendVoice(blob, durationSec, replyTo ?? undefined);
-                    setReplyTo(null);
+                    sendVoice(blob, durationSec, quote ?? undefined);
+                    dropQuote();
                 }}
                 onShareLocation={() => setIsSharingLocation(true)}
                 onVoiceError={error => notify.error(text(error))}

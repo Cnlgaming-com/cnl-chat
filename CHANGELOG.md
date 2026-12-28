@@ -10,7 +10,8 @@
   which is locked while it sends, also when the chat is left and opened again. If sending fails, nothing
   is lost: the reason shows above the box and Send tries again without sending it twice. Expired photos
   are marked in the box, each with Retry and Remove. If only the answer got lost and the message shows in
-  the chat, the box empties by itself. Messages without photos show at once, as before.
+  the chat, its photos leave the box by themselves, and so do its text and quote unless they were changed
+  since. `onMessageSent` is called once for it too. Messages without photos show at once, as before.
 - **`markDone` no longer counts messages that an earlier look at the chat was still loading.** A jump
   to a quoted message or search result stops when the chat is left, so the messages it would have
   loaded aren't taken as seen when the chat is opened again.
@@ -19,6 +20,12 @@
 - **A slow, older answer no longer undoes a reaction** in a chat that was left and opened again.
 - **The answer to a message sent just before an account switch** no longer changes the next account's
   chat list or reloads its chats.
+- **A chat left open during an account switch starts afresh for the next account.** It shows none of the
+  previous user's failed or unsent messages, never sends their text, files or voice clips as the next
+  user, and loads its messages again. The same user reconnecting keeps the open chat as it is.
+- **A chat window given another conversation** no longer shows messages still loading for the one before.
+- **A file added while a message is being edited** no longer takes the quote of the unsent message.
+- **Mock transport:** requests on their way, such as a photo upload, finish when the same user reconnects.
 
 ## 0.7.22 - 2026-12-27
 

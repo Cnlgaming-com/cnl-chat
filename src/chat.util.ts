@@ -296,7 +296,7 @@ export function attachmentsOf(message: Pick<ChatMessage, 'attachment' | 'attachm
 }
 
 /** Without a server URL the local preview is the only way to show what was sent. `previews` are in the order sent. */
-export function withLocalPreviews(message: ChatMessage, previews: string[]): ChatMessage {
+export function withLocalPreviews(message: ChatMessage, previews: Array<string | undefined>): ChatMessage {
     const withPreview = (attachment: ChatAttachment, index: number): ChatAttachment => (attachment.url || !previews[index]
         ? attachment
         : { ...attachment, url: previews[index], isProtected: false });

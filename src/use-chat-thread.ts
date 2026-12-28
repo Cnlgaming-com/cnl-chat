@@ -7,7 +7,7 @@ import type { ChatAttachmentError } from './chat.util.ts';
 
 import { useChatDraft, useChatDraftStore } from './chat-drafts.ts';
 import { useChat } from './chat-provider.tsx';
-import { getFailureReason } from './chat-transport.error.ts';
+import { ChatCancelledError, getFailureReason } from './chat-transport.error.ts';
 import { createThreadState, threadReducer } from './chat.reducer.ts';
 import { attachmentsOf, createClientId, findFirstUnreadId, isInlineImage, isMyReaction, validateAttachment, withLocalPreviews, withMyReaction } from './chat.util.ts';
 import { useImageDrafts } from './use-image-drafts.ts';
@@ -47,12 +47,18 @@ export function useChatThread(conversation: ChatConversation) {
     /** One opening of one chat, while it lasts. */
     const opening = useRef<object | null>(null);
     const drafts = useChatDraftStore();
+    /** Aborted once the user signs out or switches account. What they started here then sends and shows nothing. */
+    const account = useRef<AbortSignal | undefined>(undefined);
     const draft = useChatDraft(drafts, conversationId);
     const imageDrafts = useImageDrafts(drafts, conversationId, capabilities);
 
     useEffect(() => {
         stateRef.current = state;
     }, [state]);
+
+    useEffect(() => {
+        account.current = drafts.signal;
+    }, [drafts]);
 
     useEffect(() => {
         opening.current = {};
@@ -154,12 +160,24 @@ export function useChatThread(conversation: ChatConversation) {
     // Its answer may get lost while the message itself arrives here: then it is sent, not failed.
     useEffect(() => drafts.settleSent(conversationId, state.messages), [drafts, conversationId, draft, state.messages]);
 
-    const enqueue = useCallback((optimistic: ChatMessage, run: () => Promise<ChatMessage>) => {
+    const enqueue = useCallback((optimistic: ChatMessage, run: (signal?: AbortSignal) => Promise<ChatMessage>) => {
         const clientId = optimistic.clientId!;
+        const signal = account.current;
+
+        // A location can be found after its user has signed out.
+        if (signal?.aborted) {
+            return;
+        }
+
         const job = async () => {
             dispatch({ type: 'resend', clientId });
             try {
-                const saved = await run();
+                const saved = await run(signal);
+
+                if (signal?.aborted) {
+                    return;
+                }
+
                 const local = attachmentsOf(optimistic).map(attachment => attachment.url);
                 const message: ChatMessage = { ...withLocalPreviews(saved, local), clientId };
                 const kept = new Set(attachmentsOf(message).map(attachment => attachment.url));
@@ -174,6 +192,10 @@ export function useChatThread(conversation: ChatConversation) {
                 sentRef.current.onMessageSent?.(sentRef.current.conversation, saved);
             }
             catch (error) {
+                if (signal?.aborted) {
+                    return;
+                }
+
                 const failureReason = getFailureReason(error);
 
                 dispatch({ type: 'patch', clientId, patch: { delivery: 'failed', ...(failureReason ? { failureReason } : {}) } });
@@ -243,12 +265,20 @@ export function useChatThread(conversation: ChatConversation) {
                 },
                 ...(replyTo ? { replyTo: toReplyPreview(replyTo) } : {}),
             }, clientId),
-            async () => {
+            async (signal) => {
                 // On retry, a finished upload isn't repeated. Only the failed send is.
                 if (!uploaded) {
                     const result = await transport.uploadAttachment(conversationId, file, (percent) => {
                         dispatch({ type: 'patch', clientId, patch: { uploadProgress: percent } });
-                    });
+                    }, signal);
+
+                    if (signal?.aborted) {
+                        // A transport that ignored the signal finished anyway: give the file back.
+                        if (result.id) {
+                            transport.discardAttachment?.(conversationId, result.id).catch(() => undefined);
+                        }
+                        throw new ChatCancelledError();
+                    }
 
                     uploaded = durationSec === undefined ? result : { ...result, durationSec };
                 }
@@ -330,6 +360,7 @@ export function useChatThread(conversation: ChatConversation) {
     }, []);
 
     const loadOlder = useCallback(async () => {
+        const started = opening.current;
         const { messages, hasMore, isLoadingOlder } = stateRef.current;
         const oldest = oldestServerMessage(messages);
 
@@ -343,10 +374,15 @@ export function useChatThread(conversation: ChatConversation) {
         try {
             const page = await transport.listMessages(conversationId, { beforeId: oldest.id, limit: PAGE_SIZE });
 
-            dispatch({ type: 'older-success', messages: page.messages, hasMore: page.hasMore });
+            // Another chat may be open by now: the page isn't one of its own.
+            if (opening.current === started) {
+                dispatch({ type: 'older-success', messages: page.messages, hasMore: page.hasMore });
+            }
         }
         catch {
-            dispatch({ type: 'older-error' });
+            if (opening.current === started) {
+                dispatch({ type: 'older-error' });
+            }
         }
     }, [transport, conversationId]);
 
@@ -426,8 +462,12 @@ export function useChatThread(conversation: ChatConversation) {
         transport.setTyping(conversationId, isTyping);
     }, [transport, conversationId]);
 
+    const isAccountGone = useCallback(() => !!account.current?.aborted, []);
+
     return {
         ...state,
+        /** The user of this window has signed out or switched account since. */
+        isAccountGone,
         retryLoad,
         draftText: draft.text,
         setDraftText,

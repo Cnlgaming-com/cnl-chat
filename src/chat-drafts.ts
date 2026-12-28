@@ -41,8 +41,19 @@ interface Draft {
     state: ChatDraftState;
     /** The files behind `state.images`, by key. */
     entries: Map<string, DraftEntry>;
-    /** The last message tried. The same content goes out under the same client id. */
-    lastSend?: { content: string; clientId: string; text: string; replyToId: string | undefined; onSaved: (message: ChatMessage) => void };
+}
+
+/**
+ * A message with photos that was sent, until it is known to be saved. Kept apart from the draft, which
+ * may have changed since: an answer can get lost although the message was saved.
+ */
+interface Attempt {
+    /** The same content goes out under the same client id. */
+    content: string;
+    clientId: string;
+    /** The tray's key of each photo, by the attachment id it was sent with. */
+    photos: Map<string, string>;
+    onSaved: (message: ChatMessage) => void;
 }
 
 const EMPTY: ChatDraftState = { text: '', replyTo: null, images: [], isSending: false };
@@ -69,11 +80,18 @@ function listen<T>(listeners: Map<string, Set<T>>, id: string, listener: T): () 
 export class ChatDraftStore {
     private readonly transport: ChatTransport;
     private readonly drafts = new Map<string, Draft>();
+    private readonly attempts = new Map<string, Attempt[]>();
+    private account = new AbortController();
     private readonly listeners = new Map<string, Set<() => void>>();
     private readonly sentListeners = new Map<string, Set<SentListener>>();
 
     constructor(transport: ChatTransport) {
         this.transport = transport;
+    }
+
+    /** Aborted by `clear()`: whatever the user started before must not go on for the next one. */
+    get signal(): AbortSignal {
+        return this.account.signal;
     }
 
     get(conversationId: string): ChatDraftState {
@@ -186,13 +204,16 @@ export class ChatDraftStore {
         const trimmed = text.trim();
         const content = JSON.stringify([trimmed, attachments.map(({ id, url }) => id ?? url), replyTo?.id ?? null]);
 
-        // The answer to the last try may be what got lost: the same key makes the backend replay it. It
+        const attempts = this.attempts.get(conversationId) ?? [];
+        // The answer to an earlier try may be what got lost: the same key makes the backend replay it. It
         // refuses that key with other content.
-        if (draft.lastSend?.content !== content) {
-            draft.lastSend = { content, clientId: createClientId(), text: trimmed, replyToId: replyTo?.id, onSaved };
-        }
+        const attempt = attempts.find(item => item.content === content)
+            ?? { content, clientId: createClientId(), photos: new Map(draft.state.images.flatMap(({ key, attachment }) => (attachment?.id ? [[attachment.id, key]] : []))), onSaved };
+
+        attempt.onSaved = onSaved;
+        this.attempts.set(conversationId, [...attempts.filter(item => item !== attempt), attempt]);
         void this.send(conversationId, draft, {
-            clientId: draft.lastSend.clientId,
+            clientId: attempt.clientId,
             conversationId,
             ...(replyTo ? { replyToId: replyTo.id } : {}),
             kind: 'image',
@@ -200,51 +221,38 @@ export class ChatDraftStore {
             attachments,
             // One photo is also `attachment`, as before 0.5.0, for transports that read only that.
             ...(attachments.length === 1 ? { attachment: attachments[0]! } : {}),
-        }, onSaved);
+        }, attempt);
 
         return true;
     }
 
     /**
-     * Finds a message with photos that was saved although its answer got lost, among the chat's messages.
-     * An uploaded photo belongs to one message only, so its id tells. What was changed since stays.
+     * Finds messages with photos that were saved although their answer got lost, among the chat's
+     * messages, and takes them out of the draft: their photos always, the text and quote only when both
+     * are still the saved ones. What was changed since stays.
      */
     settleSent(conversationId: string, messages: ChatMessage[]): void {
-        const draft = this.drafts.get(conversationId);
-
-        // While it is on its way, its own answer settles it.
-        if (!draft?.lastSend || draft.state.isSending) {
+        // While one is on its way, its own answer comes first.
+        if (!this.attempts.has(conversationId) || this.get(conversationId).isSending) {
             return;
         }
+        for (const message of messages) {
+            const attempts = message.delivery === 'sent' ? this.takeAttempts(conversationId, message) : [];
 
-        const { lastSend, state } = draft;
-        const ids = new Set(state.images.flatMap(({ attachment }) => (attachment?.id ? [attachment.id] : [])));
-        const saved = ids.size > 0
-            ? messages.find(message => message.delivery === 'sent' && attachmentsOf(message).some(({ id }) => id && ids.has(id)))
-            : undefined;
-
-        if (!saved) {
-            return;
+            if (attempts.length > 0) {
+                this.settle(conversationId, attempts, message);
+            }
         }
-
-        const sentIds = new Set(attachmentsOf(saved).map(({ id }) => id));
-        const isSent = ({ attachment }: ChatImageDraft) => !!attachment?.id && sentIds.has(attachment.id);
-        const isUnchanged = state.text.trim() === lastSend.text && state.replyTo?.id === lastSend.replyToId;
-
-        delete draft.lastSend;
-        state.images.filter(isSent).forEach((image) => {
-            draft.entries.delete(image.key);
-            URL.revokeObjectURL(image.previewUrl);
-        });
-        this.edit(conversationId, { images: state.images.filter(image => !isSent(image)), ...(isUnchanged ? { text: '', replyTo: null } : {}) });
-        this.reportSaved(lastSend.onSaved, saved);
     }
 
-    /** Forgets every draft: the account is gone. The store can be used again. */
+    /** Forgets every draft and what was sent: the account is gone. The store can be used again. */
     clear(): void {
         const cleared = [...this.drafts];
 
+        this.account.abort();
+        this.account = new AbortController();
         this.drafts.clear();
+        this.attempts.clear();
         for (const [conversationId, { state, entries }] of cleared) {
             for (const image of state.images) {
                 entries.get(image.key)?.controller?.abort();
@@ -311,7 +319,7 @@ export class ChatDraftStore {
         }
     }
 
-    private async send(conversationId: string, draft: Draft, message: ChatMessageDraft, onSaved: (message: ChatMessage) => void): Promise<void> {
+    private async send(conversationId: string, draft: Draft, message: ChatMessageDraft, attempt: Attempt): Promise<void> {
         const { sendFailure: _sendFailure, ...state } = draft.state;
         const { images } = state;
         let saved: ChatMessage;
@@ -332,20 +340,76 @@ export class ChatDraftStore {
             return;
         }
 
-        const shown = { ...withLocalPreviews(saved, images.map(image => image.previewUrl)), clientId: message.clientId };
-        const used = new Set(attachmentsOf(shown).map(attachment => attachment.url));
+        this.takeAttempts(conversationId, saved, attempt);
+        this.drafts.delete(conversationId);
+        this.show(conversationId, { ...saved, clientId: message.clientId }, images, images.map(image => image.previewUrl));
+        this.reportSaved(attempt, saved);
+    }
+
+    /**
+     * Forgets the tries that `saved` answers, and returns them. A photo belongs to one message only, so
+     * its id tells, and every other try with it can no longer be saved.
+     */
+    private takeAttempts(conversationId: string, saved: ChatMessage, answered?: Attempt): Attempt[] {
+        const attempts = this.attempts.get(conversationId) ?? [];
+        const isTaken = (attempt: Attempt) => attempt === answered || attachmentsOf(saved).some(({ id }) => !!id && attempt.photos.has(id));
+        const left = attempts.filter(attempt => !isTaken(attempt));
+
+        if (left.length > 0) {
+            this.attempts.set(conversationId, left);
+        }
+        else {
+            this.attempts.delete(conversationId);
+        }
+
+        return attempts.filter(isTaken);
+    }
+
+    private settle(conversationId: string, attempts: Attempt[], saved: ChatMessage): void {
+        const { images, text, replyTo } = this.get(conversationId);
+        const entries = this.drafts.get(conversationId)?.entries;
+        // By its key, since a sent photo may be there as expired or uploaded again.
+        const sent = attachmentsOf(saved).map(({ id }) => {
+            const key = attempts.flatMap(({ photos }) => (id && photos.get(id)) || [])[0];
+
+            return { id, image: images.find(image => image.key === key) };
+        });
+        const isSent = (image: ChatImageDraft) => sent.some(item => item.image === image);
+        const isUnchanged = text.trim() === saved.text.trim() && replyTo?.id === saved.replyTo?.messageId;
+
+        for (const { id, image } of sent) {
+            if (image) {
+                entries?.get(image.key)?.controller?.abort();
+                entries?.delete(image.key);
+                if (image.attachment?.id !== id) {
+                    this.discard(conversationId, image.attachment);
+                }
+            }
+        }
+        if (isUnchanged || images.some(isSent)) {
+            this.edit(conversationId, { images: images.filter(image => !isSent(image)), ...(isUnchanged ? { text: '', replyTo: null } : {}) });
+        }
+        this.show(conversationId, saved, images.filter(isSent), sent.map(({ image }) => image?.previewUrl));
+        this.reportSaved(attempts.at(-1)!, saved);
+    }
+
+    /**
+     * Shows a saved message in the open chats, with `previews` (in the order sent) for photos without a
+     * server URL. The other previews of `images`, which have left the tray, are given up.
+     */
+    private show(conversationId: string, saved: ChatMessage, images: ChatImageDraft[], previews: Array<string | undefined>): void {
+        const message = withLocalPreviews(saved, previews);
+        const used = new Set(attachmentsOf(message).map(attachment => attachment.url));
         const threads = [...this.sentListeners.get(conversationId) ?? []];
         const isKept = ({ previewUrl }: ChatImageDraft) => threads.length > 0 && used.has(previewUrl);
 
-        this.drafts.delete(conversationId);
         // The first one owns the previews. With the chat closed, its next opening loads the message.
-        threads.forEach((show, index) => show(shown, index === 0 ? images.filter(isKept).map(image => image.previewUrl) : []));
+        threads.forEach((listener, index) => listener(message, index === 0 ? images.filter(isKept).map(image => image.previewUrl) : []));
         this.notify(conversationId);
         images.filter(image => !isKept(image)).forEach(image => URL.revokeObjectURL(image.previewUrl));
-        this.reportSaved(onSaved, saved);
     }
 
-    private reportSaved(onSaved: (message: ChatMessage) => void, saved: ChatMessage): void {
+    private reportSaved({ onSaved }: Attempt, saved: ChatMessage): void {
         try {
             onSaved(saved);
         }
@@ -474,8 +538,11 @@ export class ChatDraftStore {
     }
 }
 
-/** The signed-in user's drafts, from `ChatProvider`. */
+/** The signed-in user's drafts, from `ChatProvider`. A new store for every account. */
 export const ChatDraftsContext = createContext<ChatDraftStore | null>(null);
+
+/** The signed-in user's own connection has been tried, so what is read now isn't read as the user before. */
+export const ChatAccountReadyContext = createContext(false);
 
 export function useChatDraftStore(): ChatDraftStore {
     const drafts = use(ChatDraftsContext);

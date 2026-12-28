@@ -597,6 +597,8 @@ export class ChatV2Transport implements ChatTransport {
     private readonly messages = new Map<string, ChatMessage>();
     /** Bumped on every connect and disconnect, so late results from an old session are dropped. */
     private generation = 0;
+    /** Bumped when another user connects: requests of the user before end where they are. */
+    private account = 0;
     private removeWindowListeners: (() => void) | null = null;
 
     constructor(options: ChatV2TransportOptions) {
@@ -779,7 +781,7 @@ export class ChatV2Transport implements ChatTransport {
             void this.saveLocale(scope, true);
         }
         // Staff upload limits need a conversation to ask about.
-        if (!this.mediaLoaded && scope.remoteId) {
+        if (!this.mediaLoaded && scope.remoteId && this.isOwnScope(scope)) {
             await this.loadMediaCapabilities(this.scopeInput(scope));
         }
 
@@ -812,6 +814,11 @@ export class ChatV2Transport implements ChatTransport {
         // Taken before the read: a page that lands after the chat was left belongs to that old view.
         const view = this.viewOf(conversationId);
         const { messages, hasMore } = await this.fetchPage(scope, Math.min(Math.max(limit, 1), MAX_PAGE), cursor);
+
+        // Read for the user before: nothing of it is kept for the one connected since.
+        if (!this.isOwnScope(scope)) {
+            return { messages, hasMore };
+        }
 
         messages.forEach((message) => {
             view.shown.add(message.id);
@@ -927,6 +934,10 @@ export class ChatV2Transport implements ChatTransport {
         if (!current) {
             throw new ChatTransportError('invalidInput', `Message ${messageId} is not in this conversation.`);
         }
+        // Another user connected while it was read: the reaction isn't theirs.
+        if (!this.isOwnScope(scope)) {
+            throw new ChatCancelledError('No longer needed.');
+        }
 
         const active = !current.reactions.some(reaction => reaction.emoji === emoji && reaction.mine);
         // Taken as done at once, so a quick second click undoes it instead of repeating it.
@@ -939,12 +950,16 @@ export class ChatV2Transport implements ChatTransport {
             const latest = this.messages.get(messageId) ?? current;
             const message: ChatMessage = { ...latest, reactions: toReactions(result.reactions) };
 
-            this.remember(message);
+            if (this.isOwnScope(scope)) {
+                this.remember(message);
+            }
 
             return message;
         }
         catch (error) {
-            this.remember(current);
+            if (this.isOwnScope(scope)) {
+                this.remember(current);
+            }
             throw error;
         }
     }
@@ -969,7 +984,7 @@ export class ChatV2Transport implements ChatTransport {
             input: { audience: this.audience, conversationId: scope.remoteId, sequence: upTo.sequence },
         }, { idempotent: true });
         await this.refreshConversation(scope);
-        if (this.customerUnread) {
+        if (this.customerUnread && this.isOwnScope(scope)) {
             void this.refresh(CUSTOMER_INBOX_KEY);
         }
     }
@@ -1028,7 +1043,10 @@ export class ChatV2Transport implements ChatTransport {
         }
         catch (error) {
             // A cancelled or failed intent is never sent, and it holds one of the account's upload slots.
-            void this.discardAttachment(conversationId, intent.id);
+            // Another account can't give it back; the backend's cleanup does.
+            if (this.isOwnScope(scope)) {
+                void this.discardAttachment(conversationId, intent.id);
+            }
             throw isChatCancelled(error) ? new ChatCancelledError() : error;
         }
     }
@@ -1158,13 +1176,14 @@ export class ChatV2Transport implements ChatTransport {
 
         const { key, remoteId } = scope;
         const { generation } = this;
+        const isCurrent = () => generation === this.generation;
         const sessionEnded = () => new ChatTransportError('staleState', 'The chat session changed.');
         const view = this.viewOf(key);
         // As it is at the press: a message that arrives during the read below wasn't on screen either.
         const { isLoaded, completeTo } = view;
         const shown = new Set(view.shown);
-        const { messages, hasMore } = await this.fetchPage(scope, LIVE_PAGE).finally(() => {
-            if (generation !== this.generation) {
+        const { messages, hasMore } = await this.fetchPage(scope, LIVE_PAGE, undefined, isCurrent).finally(() => {
+            if (!isCurrent()) {
                 throw sessionEnded();
             }
         });
@@ -1188,10 +1207,10 @@ export class ChatV2Transport implements ChatTransport {
                     expectedLatestMessageSequence: latest,
                     doneKey: toSendKey(`done-${remoteId}-${latest}`),
                 },
-            }, { write: true, isCurrent: () => generation === this.generation })).markChatV2Done);
+            }, { write: true, isCurrent })).markChatV2Done);
 
-            if (generation === this.generation) {
-                await this.refreshConversation(scope).catch(() => undefined);
+            if (isCurrent()) {
+                await this.refreshConversation(scope, isCurrent).catch(() => undefined);
             }
 
             return { kind: result.kind, done: result.done, changed: result.changed };
@@ -1201,7 +1220,7 @@ export class ChatV2Transport implements ChatTransport {
             if (isChatCancelled(error)) {
                 throw sessionEnded();
             }
-            if (generation === this.generation && getFailureReason(error) === 'staleState') {
+            if (isCurrent() && getFailureReason(error) === 'staleState') {
                 void this.refresh(key);
             }
             throw error;
@@ -1455,6 +1474,7 @@ export class ChatV2Transport implements ChatTransport {
 
     private resetState(): void {
         this.disconnect();
+        this.account += 1;
         this.scopes.clear();
         this.cursors.clear();
         this.views.clear();
@@ -1822,10 +1842,15 @@ export class ChatV2Transport implements ChatTransport {
         return this.runSingle(`conversation:${scope.key}`, () => this.refreshConversation(scope));
     }
 
-    private async refreshConversation(scope: Scope): Promise<void> {
+    private async refreshConversation(scope: Scope, isCurrent?: () => boolean): Promise<void> {
+        // A late step for a chat of the user before: the one connected now has their own copy of it.
+        if (!this.isOwnScope(scope)) {
+            return;
+        }
+
         const generation = this.generation;
         const read = this.startRead();
-        const data = await this.request(this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION, { input: this.scopeInput(scope) });
+        const data = await this.request(this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION, { input: this.scopeInput(scope) }, isCurrent ? { isCurrent } : {});
         const remote = this.unwrapNullable(data.chatV2Conversation);
 
         if (generation !== this.generation) {
@@ -1924,10 +1949,10 @@ export class ChatV2Transport implements ChatTransport {
         }
     }
 
-    private async fetchPage(scope: Scope, limit: number, cursor?: string): Promise<FetchedPage> {
+    private async fetchPage(scope: Scope, limit: number, cursor?: string, isCurrent?: () => boolean): Promise<FetchedPage> {
         const data = await this.request(this.has1C ? GET_MESSAGES_1C : GET_MESSAGES, {
             input: { audience: this.audience, conversationId: scope.remoteId!, limit, ...(cursor ? { cursor } : {}) },
-        });
+        }, isCurrent ? { isCurrent } : {});
         const page = this.unwrap(data.chatV2Messages);
         const messages = page.items.map(item => this.toMessage(scope, item));
         const oldest = messages[0];
@@ -2111,6 +2136,7 @@ export class ChatV2Transport implements ChatTransport {
      */
     private async loadChatCapabilities(): Promise<void> {
         const { generation } = this;
+        const isCurrent = () => generation === this.generation;
         const found = {
             has1C: false,
             has1D: false,
@@ -2133,40 +2159,40 @@ export class ChatV2Transport implements ChatTransport {
                         try {
                             try {
                                 try {
-                                    result = (this.isStaff ? await this.loadDoneAtCapabilities() : null)
-                                        ?? this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } })).chatV2Capabilities);
+                                    result = (this.isStaff ? await this.loadDoneAtCapabilities(isCurrent) : null)
+                                        ?? this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
                                     found.hasDoneAt = !!result?.doneAt;
                                     found.hasWelcomeLinesFallback = !!result?.welcomeLinesFallback;
                                 }
                                 catch {
-                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } })).chatV2Capabilities);
+                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
                                 }
                                 found.hasWelcomeLines = !!result?.welcomeLines;
                             }
                             catch {
-                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } })).chatV2Capabilities);
+                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
                             }
                             found.hasCustomerId = this.isStaff && !!result?.customerId;
                         }
                         catch {
-                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_ORDER_SEARCH, { input: { audience: this.audience } })).chatV2Capabilities);
+                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_ORDER_SEARCH, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
                         }
                         found.orderSearch = this.isStaff && !!result?.inboxOrderSearch;
                     }
                     catch {
-                        result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } })).chatV2Capabilities);
+                        result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
                     }
                     found.hasFollowerNames = !!result?.followerNames;
                 }
                 catch {
-                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } })).chatV2Capabilities);
+                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
                 }
                 found.has1D = true;
                 found.staffStart = this.isStaff && !!result?.staffStart;
                 found.customerUnread = !this.isStaff && !!result?.customerUnread;
             }
             catch {
-                result = this.unwrapNullable((await this.request(GET_CAPABILITIES, { input: { audience: this.audience } })).chatV2Capabilities);
+                result = this.unwrapNullable((await this.request(GET_CAPABILITIES, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
             }
             found.has1C = true;
             capabilities = {
@@ -2189,9 +2215,9 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     /** Staff: the newest flags, or `null` on a backend without `doneAt`. */
-    private async loadDoneAtCapabilities(): Promise<ChatV2Capabilities | null> {
+    private async loadDoneAtCapabilities(isCurrent: () => boolean): Promise<ChatV2Capabilities | null> {
         try {
-            return this.unwrapNullable((await this.request(GET_CAPABILITIES_DONE_AT, { input: { audience: this.audience } })).chatV2Capabilities);
+            return this.unwrapNullable((await this.request(GET_CAPABILITIES_DONE_AT, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
         }
         catch {
             return null;
@@ -2477,9 +2503,10 @@ export class ChatV2Transport implements ChatTransport {
         // Before the thread's first page there is nothing to compare with: that page is the
         // history, and it asks for another refetch once it has loaded.
         const view = this.viewOf(key);
+        const isCurrent = () => generation === this.generation;
 
         if (!view.isLoaded) {
-            await this.refreshConversation(scope);
+            await this.refreshConversation(scope, isCurrent);
 
             return;
         }
@@ -2494,10 +2521,10 @@ export class ChatV2Transport implements ChatTransport {
         // Page back to where this view is complete, so a long gap (sleep, offline) has no hole. Not
         // just to a message we have: my own reply can sit on top of messages that never arrived.
         do {
-            const page: FetchedPage = await this.fetchPage(scope, LIVE_PAGE, cursor);
+            const page: FetchedPage = await this.fetchPage(scope, LIVE_PAGE, cursor, isCurrent);
             const { messages, nextCursor } = page;
 
-            if (generation !== this.generation || this.views.get(key) !== view) {
+            if (!isCurrent() || this.views.get(key) !== view) {
                 return;
             }
 
@@ -2536,7 +2563,7 @@ export class ChatV2Transport implements ChatTransport {
             view.completeTo = latest;
         }
         scope.lastMessage = latest ?? scope.lastMessage;
-        await this.refreshConversation(scope);
+        await this.refreshConversation(scope, isCurrent);
     }
 
     /** Focus and coming back online reload what's on screen, since a hint can be lost. */
@@ -2588,7 +2615,8 @@ export class ChatV2Transport implements ChatTransport {
      * error) is tried again with backoff, as the backend guide asks; writes are not, so the UI's
      * Retry stays the user's choice. An `idempotent` write (set-style, like a reaction) is a write
      * that may be repeated, so it is retried like a read. `isCurrent` is asked before every try
-     * (`attempt` 0 is the first); `false` cancels the operation without sending it.
+     * (`attempt` 0 is the first) and before re-checking what the backend supports; `false` cancels the
+     * operation without sending anything more. So does another user connecting meanwhile.
      */
     private async request<TResult, TVariables>(
         operation: ChatV2Operation<TResult, TVariables>,
@@ -2596,13 +2624,16 @@ export class ChatV2Transport implements ChatTransport {
         { write = false, idempotent = false, isCurrent }: { write?: boolean; idempotent?: boolean; isCurrent?: (attempt: number) => boolean } = {},
     ): Promise<TResult> {
         const isWrite = write || idempotent;
-        const { generation } = this;
+        const { generation, account } = this;
+        const stopIfOver = (attempt: number) => {
+            if (account !== this.account || (isCurrent && !isCurrent(attempt))) {
+                throw new ChatCancelledError('No longer needed.');
+            }
+        };
         let rechecked = false;
 
         for (let attempt = 0; ; attempt++) {
-            if (isCurrent && !isCurrent(attempt)) {
-                throw new ChatCancelledError('No longer needed.');
-            }
+            stopIfOver(attempt);
             try {
                 return await this.requestOnce(this.withConversationFields(operation), variables, isWrite);
             }
@@ -2612,6 +2643,7 @@ export class ChatV2Transport implements ChatTransport {
                 // supports now and send this request once more. A rejected query ran nothing, so a write may repeat.
                 if (error instanceof SchemaMismatch && !rechecked && !isCapabilityProbe(operation)) {
                     rechecked = true;
+                    stopIfOver(attempt);
                     await this.recheckCapabilities();
                     attempt -= 1;
                     continue;

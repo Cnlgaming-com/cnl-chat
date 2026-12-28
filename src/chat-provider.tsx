@@ -10,7 +10,7 @@ import type { ChatTranslate } from './chat-text.ts';
 import type { ChatCapabilities, ChatConnectionStatus, ChatConversation, ChatMessage, ChatTransport, ChatUnreadSummary, ChatUser } from './chat.type.ts';
 
 import { DEFAULT_ALERT_PREFERENCES, loadAlertPreferences, playMessageSound, saveAlertPreferences, showDesktopNotification } from './chat-alert.util.ts';
-import { ChatDraftsContext, ChatDraftStore } from './chat-drafts.ts';
+import { ChatAccountReadyContext, ChatDraftsContext, ChatDraftStore } from './chat-drafts.ts';
 import { ChatTextContext, createChatText, getMessagePreview } from './chat-text.ts';
 import { getFailureReason } from './chat-transport.error.ts';
 import type { ChatAppearance } from './chat-theme.ts';
@@ -122,6 +122,10 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     // `meId` isn't read, but another user must never get this one's drafts.
     const drafts = useMemo(() => new ChatDraftStore(transport), [transport, meId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+    /** The account, by its drafts, whose connection has been tried. The same user reconnecting stays ready. */
+    const [readyAccount, setReadyAccount] = useState<ChatDraftStore | null>(null);
+    const isAccountReady = !meId || readyAccount === drafts;
+
     // Before the connection's effect, so it is cleared first. Reconnecting as the same user keeps it.
     useEffect(() => () => drafts.clear(), [drafts]);
 
@@ -199,6 +203,11 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         // eslint-disable-next-line react-hooks/set-state-in-effect
         setConnection('connecting');
         transport.connect(meRef.current!)
+            .finally(() => {
+                if (!cancelled) {
+                    setReadyAccount(drafts);
+                }
+            })
             .then(() => transport.listConversations())
             .then((list) => {
                 if (!cancelled) {
@@ -220,7 +229,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
             setConversations([]);
             setUnread(null);
         };
-    }, [transport, meId, attempt]);
+    }, [transport, meId, drafts, attempt]);
 
     const watchConversation = useCallback((conversationId: string) => {
         const map = watched.current;
@@ -241,7 +250,8 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         transport,
         capabilities: transport.capabilities,
         me,
-        connection,
+        // Until then it is still what the user before had.
+        connection: isAccountReady ? connection : 'connecting',
         conversations,
         // The summary also counts chats this page has never opened.
         totalUnread: unread?.total ?? conversations.reduce((total, conversation) => total + conversation.unreadCount, 0),
@@ -258,12 +268,14 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         isStaff,
         supportTeamName: resolvedSupportTeamName,
         onMessageSent,
-    }), [transport, me, connection, conversations, unread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
+    }), [transport, me, isAccountReady, connection, conversations, unread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
 
     return (
         <ChatContext value={value}>
             <ChatDraftsContext value={drafts}>
-                <ChatTextContext value={chatText}>{children}</ChatTextContext>
+                <ChatAccountReadyContext value={isAccountReady}>
+                    <ChatTextContext value={chatText}>{children}</ChatTextContext>
+                </ChatAccountReadyContext>
             </ChatDraftsContext>
         </ChatContext>
     );
