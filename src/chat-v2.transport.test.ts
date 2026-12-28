@@ -2444,6 +2444,18 @@ describe('ChatV2Transport for staff', () => {
             leave();
         });
 
+        it('counts my own reply as seen right after sending it, without a live update', async () => {
+            await transport.listMessages('GENERAL-conv-general');
+            backend.on('SendChatV2Message', () => {
+                save(remoteMessage('m-9', 'seq-9', { authorId: ME.id }));
+
+                return ok('sendChatV2Message', { kind: 'CREATED', messageId: 'm-9', conversationId: 'conv-general', sequence: 'seq-9', sentAt: '2026-11-27T03:00:00.000Z' });
+            });
+            await transport.sendMessage({ clientId: 'c-9', conversationId: 'GENERAL-conv-general', kind: 'text', text: 'Hi' });
+
+            expect(await press()).toBe('done');
+        });
+
         it('shows a reply that finished sending after the chat was opened again, before it works', async () => {
             const leave = transport.watch('GENERAL-conv-general');
             await transport.listMessages('GENERAL-conv-general');
@@ -2468,9 +2480,39 @@ describe('ChatV2Transport for staff', () => {
             expect(await press()).toBe('done');
         });
 
-        it('stops, still refusing, when the backend repeats a page', async () => {
+        it('refuses when another agent signs in while the messages are being checked', async () => {
             await transport.listMessages('GENERAL-conv-general');
-            backend.on('GetChatV2Messages', () => ok('chatV2Messages', { items: [remoteMessage('m-8', 'seq-8', { kind: 'CUSTOMER' })], nextCursor: 'SAME' }));
+            save(remoteMessage('m-8', 'seq-8', { authorId: 'agent-9' }));
+
+            const pressed = press();
+            await transport.connect({ ...ME, id: 'agent-9' });
+
+            expect(await pressed).not.toBe('done');
+            expect(backend.count('MarkChatV2Done')).toBe(0);
+        });
+
+        it('fills a hole left open in a chat that was empty when it was first opened', async () => {
+            servePages();
+            saved = [];
+            const leave = transport.watch('GENERAL-conv-general');
+            await transport.listMessages('GENERAL-conv-general');
+            save(...burst(1, 31));
+
+            const pressed = press();
+            leave();
+            expect(await pressed).toBe('staleState');
+            events.length = 0;
+            transport.watch('GENERAL-conv-general');
+            await transport.listMessages('GENERAL-conv-general');
+
+            expect(await press()).toBe('staleState');
+            await vi.waitFor(() => expect(shownIds()).toContain('b-0001'));
+            expect(await press()).toBe('done');
+        });
+
+        it('stops, still refusing, when the backend repeats pages', async () => {
+            await transport.listMessages('GENERAL-conv-general');
+            backend.on('GetChatV2Messages', ({ variables }) => ok('chatV2Messages', { items: [remoteMessage('m-8', 'seq-8', { kind: 'CUSTOMER' })], nextCursor: variables.input?.['cursor'] === 'A' ? 'B' : 'A' }));
 
             expect(await press()).toBe('staleState');
             await flush();

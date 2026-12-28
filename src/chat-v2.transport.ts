@@ -230,7 +230,7 @@ function isAfter(sequence: string | undefined, than: string | undefined): boolea
 }
 
 /** Whether a page goes back as far as `message`, so nothing between them is missing. */
-function reaches(messages: ChatMessage[], message: ChatMessage | undefined): boolean {
+function reaches(messages: ChatMessage[], message: ChatMessage | null | undefined): boolean {
     return !!message && messages.some(item => item.id === message.id || !isAfter(item.sequence, message.sequence));
 }
 
@@ -259,8 +259,8 @@ interface ChatView {
     shown: Set<string>;
     /** Its first page has loaded. */
     isLoaded: boolean;
-    /** Nothing between the first page and this message is missing. */
-    completeTo?: ChatMessage | undefined;
+    /** Nothing between the first page and this message is missing. `null`: it was still empty. */
+    completeTo?: ChatMessage | null | undefined;
 }
 
 export interface UploadResponse {
@@ -792,7 +792,10 @@ export class ChatV2Transport implements ChatTransport {
         if (!scope?.remoteId) {
             // Nothing exists yet, so whatever the other side writes first is new.
             if (scope) {
-                this.viewOf(conversationId).isLoaded = true;
+                const view = this.viewOf(conversationId);
+
+                view.isLoaded = true;
+                view.completeTo ??= null;
             }
 
             return { messages: [], hasMore: false };
@@ -818,8 +821,8 @@ export class ChatV2Transport implements ChatTransport {
             // A second first page may leave a hole after the first one: the refetch below closes it.
             if (!view.isLoaded) {
                 view.isLoaded = true;
-                if (!hasMore || !view.completeTo || reaches(messages, view.completeTo)) {
-                    view.completeTo = messages.at(-1);
+                if (!hasMore || view.completeTo === undefined || reaches(messages, view.completeTo)) {
+                    view.completeTo = messages.at(-1) ?? null;
                 }
             }
             scope.lastMessage = messages.at(-1) ?? scope.lastMessage;
@@ -2466,6 +2469,7 @@ export class ChatV2Transport implements ChatTransport {
         const updated: ChatMessage[] = [];
         let latest: ChatMessage | undefined;
         let cursor: string | undefined;
+        const visited = new Set<string>();
 
         // Page back to where this view is complete, so a long gap (sleep, offline) has no hole. Not
         // just to a message we have: my own reply can sit on top of messages that never arrived.
@@ -2490,8 +2494,11 @@ export class ChatV2Transport implements ChatTransport {
             const next = reaches(messages, completeTo) ? undefined : nextCursor;
 
             // Never loop on a page that doesn't move back: the next hint or focus tries again.
-            if (next && next === cursor) {
+            if (next && visited.has(next)) {
                 return;
+            }
+            if (next) {
+                visited.add(next);
             }
             cursor = next;
         } while (cursor);
