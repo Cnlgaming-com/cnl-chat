@@ -653,6 +653,24 @@ describe('ChatV2Transport', () => {
 
             expect(backend.count('SendChatV2Message')).toBe(1);
         });
+
+        it('F5 a send the backend did not understand asks for nothing more once another user is connected', async () => {
+            backend.on('SendChatV2Message', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Unknown field.'));
+
+            const send = holdNext(backend, 'SendChatV2Message');
+            const sent = transport.sendMessage(draft).catch(() => undefined);
+
+            await send.arrived;
+            transport.disconnect();
+            await transport.connect(OTHER);
+            await flush();
+            backend.calls.length = 0;
+            send.release();
+            await sent;
+            await flush();
+
+            expect(backend.calls.map(call => call.operationName)).toEqual([]);
+        });
     });
 
     describe('image upload', () => {
@@ -1925,6 +1943,29 @@ describe('ChatV2Transport for staff', () => {
             expect(backend.count('OpenChatV2Conversation')).toBe(1);
         });
 
+        it.each([
+            ['was not understood', 'GRAPHQL_VALIDATION_FAILED'],
+            ['failed for a passing reason', 'RETRYABLE_DEPENDENCY'],
+        ])('F5 asks for nothing more once another agent is connected and starting the chat for a first send %s', async (_name, code) => {
+            backend.on('OpenChatV2Conversation', () => graphqlError(code, 'Refused.'));
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+            const start = holdNext(backend, 'OpenChatV2Conversation');
+            const sent = transport.sendMessage({ clientId: 'c1', conversationId: 'ORDER-o-9', kind: 'text', text: 'Hi' }).catch(() => undefined);
+
+            await start.arrived;
+            transport.disconnect();
+            await transport.connect({ ...ME, id: 'agent-9' });
+            await flush();
+            backend.calls.length = 0;
+            start.release();
+            await sent;
+            await flush();
+
+            expect(backend.calls.map(call => call.operationName)).toEqual([]);
+        });
+
         it('creates the conversation before the first upload too', async () => {
             backend.on('CreateChatV2ImageIntent', () => ok('createChatV2ImageIntent', { id: 'att-1', state: 'UPLOADING' }));
             backend.on('CompleteChatV2ImageUpload', () => ok('completeChatV2ImageUpload', { id: 'att-1', state: 'READY', originalUrl: '/x' }));
@@ -2639,6 +2680,61 @@ describe('ChatV2Transport for staff', () => {
                 expect(await pressed).toBe('staleState');
                 await flush();
                 expect(marks()).toBe(0);
+            });
+
+            const nextSessions = [['another agent', OTHER], ['the same agent', ME]] as const;
+
+            it.each(nextSessions.flatMap(([name, next]) => [
+                [name, 'was not understood', 'GRAPHQL_VALIDATION_FAILED', next] as const,
+                [name, 'failed for a passing reason', 'RETRYABLE_DEPENDENCY', next] as const,
+            ]))('F5 asks for nothing more once %s is connected and the check %s', async (_name, _why, code, next) => {
+                await transport.listMessages(CHAT);
+
+                const answer = backend.handlers.get('GetChatV2Messages')!;
+                let isFirst = true;
+
+                backend.on('GetChatV2Messages', (call) => {
+                    if (isFirst) {
+                        isFirst = false;
+
+                        return graphqlError(code, 'Refused.');
+                    }
+
+                    return answer(call);
+                });
+
+                const check = holdNext(backend, 'GetChatV2Messages');
+                const pressed = press();
+
+                await check.arrived;
+                transport.disconnect();
+                await transport.connect(next);
+                await flush();
+                backend.calls.length = 0;
+                check.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(backend.calls.map(call => call.operationName)).toEqual([]);
+            });
+
+            it.each(nextSessions)('F5 asks for nothing more once %s is connected and Done was not understood', async (_name, next) => {
+                await transport.listMessages(CHAT);
+                refuseFirstDone();
+
+                const mutation = holdNext(backend, 'MarkChatV2Done');
+                const pressed = press();
+
+                await mutation.arrived;
+                transport.disconnect();
+                await transport.connect(next);
+                await flush();
+                backend.calls.length = 0;
+                mutation.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(backend.calls.map(call => call.operationName)).toEqual([]);
             });
         });
 

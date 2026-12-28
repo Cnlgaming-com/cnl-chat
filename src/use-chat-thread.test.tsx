@@ -15,6 +15,7 @@ import { createMockChatTransport } from './chat-mock.transport.ts';
 import { ChatProvider, useChat } from './chat-provider.tsx';
 import { ChatTransportError, getFailureReason } from './chat-transport.error.ts';
 import { CHAT_V2_CAPABILITIES, ChatV2Transport } from './chat-v2.transport.ts';
+import { ChatWindow } from './chat-window.tsx';
 import { useChatThread } from './use-chat-thread.ts';
 
 const ME = { id: 'me', name: 'Me' };
@@ -714,5 +715,61 @@ describe('jumping to an older message', () => {
         await act(async () => expect(await chats.thread().ensureLoaded(target)).toBe(isFound));
 
         expect(olderReads).toHaveLength(reads);
+    });
+
+    describe('a mounted window given another chat', () => {
+        const shownOfGeneral = () => screen.queryAllByText(/^message \d+$/).length;
+
+        /** The general chat has loaded its newest page and is reading the one before it. */
+        async function giveOrder() {
+            const older = deferred();
+            const tree = (conversation: ChatConversation) => <ChatProvider transport={transport} me={ME}><ChatWindow conversation={conversation} /></ChatProvider>;
+
+            window.matchMedia ??= vi.fn().mockImplementation(() => ({
+                matches: false,
+                addEventListener: vi.fn(),
+                removeEventListener: vi.fn(),
+                addListener: vi.fn(),
+                removeListener: vi.fn(),
+            }));
+            globalThis.ResizeObserver ??= class {
+                observe() {}
+                unobserve() {}
+                disconnect() {}
+            };
+            serveHistory(100);
+            holdOlder = older;
+
+            const view = render(tree(general));
+
+            await screen.findByText('message 100', undefined, { timeout: 10_000 });
+            expect(shownOfGeneral()).toBe(30);
+            // At the top, the list asks for older messages.
+            fireEvent.scroll(screen.getByRole('log'));
+            await waitFor(() => expect(olderReads).toEqual(['m-71']));
+            view.rerender(tree(order));
+            await screen.findByText('Hi, how long will delivery take?');
+
+            return older;
+        }
+
+        it('F10 shows none of the previous chat\'s messages', async () => {
+            await giveOrder();
+
+            expect(shownOfGeneral()).toBe(0);
+        }, 15_000);
+
+        it('F10 adds nothing when an older page of the previous chat arrives late', async () => {
+            const older = await giveOrder();
+            const before = shownOfGeneral();
+
+            await act(async () => {
+                older.resolve();
+                await flush();
+            });
+
+            expect(shownOfGeneral()).toBe(before);
+            expect(screen.getByText('Hi, how long will delivery take?')).toBeTruthy();
+        }, 15_000);
     });
 });

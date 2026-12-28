@@ -883,6 +883,185 @@ describe('the composer\'s draft', () => {
             expect(trayStates()).toEqual(['uploaded']);
         });
 
+        describe('a message saved although its answer got lost', () => {
+            const TEMPORARY = new ChatTransportError('temporary');
+            const RATE_LIMITED = new ChatTransportError('rateLimited');
+            const EXPIRED = new ChatTransportError('attachmentExpired');
+            const reply = () => fireEvent.click(screen.getAllByRole('button', { name: CHAT_COPY.actionReply })[1]!);
+            const arrive = (message: Partial<ChatMessage>) => emit({ type: 'message:new', message: { ...message, id: 'lost-1' } as ChatMessage });
+
+            /** Sends what is in the composer again: the answer is pending. */
+            async function sendAgain() {
+                const count = sends.length + 1;
+
+                pressSend();
+                await waitFor(() => expect(sends).toHaveLength(count));
+
+                return sends[count - 1]!;
+            }
+
+            it('F2 keeps a caption edited since, also when that was sent and refused', async () => {
+                const { send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                type('unsaved new caption');
+                const second = await sendAgain();
+
+                arrive(message);
+                await second.fail(RATE_LIMITED);
+
+                expect(log().getAllByText('look')).toHaveLength(1);
+                expect(tray()).toEqual([]);
+                expect(composer().value).toBe('unsaved new caption');
+            });
+
+            it('F2 keeps a quote chosen since, also when that was sent and refused', async () => {
+                const { send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                reply();
+                const second = await sendAgain();
+
+                arrive(message);
+                await second.fail(RATE_LIMITED);
+
+                expect(tray()).toEqual([]);
+                expect(screen.getByText('Replying to Mai')).toBeTruthy();
+            });
+
+            it('F2 empties a caption that is again the saved one, whatever was tried last', async () => {
+                const { send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                type('look here');
+                await (await sendAgain()).fail(RATE_LIMITED);
+                type('look');
+                arrive(message);
+
+                expect(tray()).toEqual([]);
+                expect(composer().value).toBe('');
+            });
+
+            it('F2 empties the text and quote of the saved message', async () => {
+                const app = mountApp(transport);
+
+                await app.open();
+                reply();
+                await addUploaded('a.jpg');
+                type('look');
+                const send = await sendAgain();
+                const { clientId: _clientId, ...message } = savedMessage(send.draft, {
+                    replyTo: { messageId: send.draft.replyToId!, senderName: 'Mai', kind: 'text', text: 'quoted' },
+                });
+
+                await send.fail(TEMPORARY);
+                arrive(message);
+
+                expect(tray()).toEqual([]);
+                expect(composer().value).toBe('');
+                expect(screen.queryByText('Replying to Mai')).toBeNull();
+            });
+
+            it('F4 is reported once when its photo was removed before it showed up', async () => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.imageRemove }));
+                arrive(message);
+                arrive(message);
+
+                expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+                expect(app.onMessageSent).toHaveBeenCalledWith(expect.objectContaining({ id: 'ORDER-48213' }), expect.objectContaining({ id: 'lost-1' }));
+            });
+
+            it('F4 is reported once, and its photo leaves the tray, when a later send marked that photo expired', async () => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                type('look here');
+                const second = await sendAgain();
+
+                arrive(message);
+                await second.fail(EXPIRED);
+
+                expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+                expect(app.onMessageSent).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 'lost-1' }));
+                expect(tray()).toEqual([]);
+                expect(composer().value).toBe('look here');
+            });
+
+            it('F4 is reported once when another message was sent before it showed up', async () => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.imageRemove }));
+                await addUploaded('b.jpg');
+                type('another one');
+                await (await sendAgain()).confirm();
+                arrive(message);
+                arrive(message);
+
+                expect(app.onMessageSent.mock.calls.map(([, reported]) => (reported as ChatMessage).id)).toEqual(['saved-1', 'lost-1']);
+            });
+
+            it('F4 takes out its photo when that was uploaded again, and discards the second upload', async () => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                await (await sendAgain()).fail(EXPIRED);
+                fireEvent.click(screen.getByRole('button', { name: RETRY_UPLOAD }));
+                await waitFor(() => expect(uploads).toHaveLength(2));
+                await uploads[1]!.finish('att-again');
+                expect(trayStates()).toEqual(['uploaded']);
+                arrive(message);
+
+                expect(tray()).toEqual([]);
+                expect(transport.discardAttachment).toHaveBeenCalledWith('ORDER-48213', 'att-again');
+                expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+            });
+
+            it('F4 is forgotten when the user signs out', async () => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.imageRemove }));
+                app.signIn(null);
+                app.signIn(ME);
+                await app.open();
+                arrive(message);
+
+                expect(log().getAllByText('look')).toHaveLength(1);
+                expect(app.onMessageSent).not.toHaveBeenCalled();
+            });
+
+            it.each([
+                ['arrives in the open chat', false],
+                ['is loaded when the chat is opened again', true],
+            ])('F8 keeps the local preview when it %s without a photo URL', async (_name, isReopened) => {
+                const { app, send, message } = await loseAnswer();
+                const attachment = uploaded('att-a.jpg', 'a.jpg', '');
+                const withoutUrl = { ...message, attachment, attachments: [attachment] };
+
+                if (isReopened) {
+                    app.leave();
+                }
+                await send.fail(TEMPORARY);
+                if (isReopened) {
+                    saved.push({ ...withoutUrl, id: 'lost-1' } as ChatMessage);
+                    await app.open();
+                }
+                else {
+                    arrive(withoutUrl);
+                }
+
+                await waitFor(() => expect(tray()).toEqual([]));
+                expect(log().queryAllByRole('img', { name: 'a.jpg' }).map(image => image.getAttribute('src'))).toEqual(['blob:local-1']);
+                expect(URL.revokeObjectURL).not.toHaveBeenCalledWith('blob:local-1');
+                app.leave();
+                expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:local-1');
+            });
+        });
+
         it('S11 still shows a text-only message at once, with Retry and Discard when it fails', async () => {
             const app = mountApp(transport);
 
@@ -1010,7 +1189,113 @@ describe('the composer\'s draft', () => {
         expect(drafts.get('chat')).toBe(sending);
     });
 
+    it.each([
+        ['pasted', (files: File[]) => fireEvent.paste(composer(), { clipboardData: { files } })],
+        ['dropped', (files: File[]) => fireEvent.drop(composer().closest('section')!, { dataTransfer: { files, types: ['Files'] } })],
+    ])('F6 sends a file %s during an edit without the draft\'s quote, which stays', async (_name, give) => {
+        transport.capabilities = { ...transport.capabilities, files: true };
+
+        const app = mountApp(transport);
+
+        await app.open();
+        fireEvent.click(screen.getAllByRole('button', { name: CHAT_COPY.actionReply })[1]!);
+        type('half a thought');
+        fireEvent.click(screen.getAllByRole('button', { name: CHAT_COPY.actionMore })[0]!);
+        fireEvent.click(await screen.findByText(CHAT_COPY.actionEdit));
+        expect(composer().value).toBe(HISTORY['48213']);
+        give([new File(['notes'], 'x.txt', { type: 'text/plain' })]);
+        await waitFor(() => expect(uploads).toHaveLength(1));
+        await uploads[0]!.finish('att-x');
+
+        await waitFor(() => expect(sends).toHaveLength(1));
+        expect(sends[0]!.draft).toMatchObject({ kind: 'file', attachment: { id: 'att-x' } });
+        expect(sends[0]!.draft.replyToId).toBeUndefined();
+
+        fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.cancel }));
+        expect(composer().value).toBe('half a thought');
+        expect(screen.getByText('Replying to Mai')).toBeTruthy();
+    });
+
     describe('when the account changes', () => {
+        /** A's text send with the chat open. The answer is pending. */
+        async function sendText(app: ReturnType<typeof mountApp>) {
+            await app.open();
+            type('from A');
+            pressSend();
+            await waitFor(() => expect(sends).toHaveLength(1));
+
+            return sends[0]!;
+        }
+
+        /** B signs in directly, with the chat still open. */
+        async function switchToOther(app: ReturnType<typeof mountApp>) {
+            app.signIn(OTHER);
+            await waitFor(() => expect(transport.connect).toHaveBeenLastCalledWith(OTHER));
+            await act(flush);
+            await screen.findAllByText(HISTORY['48213']!);
+        }
+
+        function expectNothingOfA(app: ReturnType<typeof mountApp>) {
+            expect(log().queryByText('from A')).toBeNull();
+            expect(screen.queryByRole('button', { name: CHAT_COPY.retry })).toBeNull();
+            expect(screen.queryByRole('button', { name: CHAT_COPY.discard })).toBeNull();
+            expect(sends).toHaveLength(1);
+            expect(app.onMessageSent).not.toHaveBeenCalled();
+        }
+
+        it('F1 shows the next user no failed text, and no way to send it', async () => {
+            const app = mountApp(transport);
+
+            await (await sendText(app)).fail(new ChatTransportError('temporary'));
+            expect(screen.getByRole('button', { name: CHAT_COPY.retry })).toBeTruthy();
+            await switchToOther(app);
+
+            expectNothingOfA(app);
+        });
+
+        it.each<[string, (send: PendingSend) => Promise<void>]>([
+            ['is refused', send => send.fail(new ChatTransportError('temporary'))],
+            ['is saved', send => send.confirm({ senderId: ME.id })],
+        ])('F1 shows and reports nothing to the next user when a text still on its way %s', async (_name, answer) => {
+            const app = mountApp(transport);
+            const send = await sendText(app);
+
+            await switchToOther(app);
+            expect(log().queryByText('from A')).toBeNull();
+            await answer(send);
+            await act(flush);
+
+            expectNothingOfA(app);
+        });
+
+        it('F1 reports nothing to the host app when a text is saved after another user signed in', async () => {
+            const app = mountApp(transport);
+            const send = await sendText(app);
+
+            await switchToOther(app);
+            await send.confirm({ senderId: ME.id });
+
+            expect(app.onMessageSent).not.toHaveBeenCalled();
+        });
+
+        it('F1 keeps the open window and a failed text when the same user reconnects', async () => {
+            const app = mountApp(transport);
+
+            await (await sendText(app)).fail(new ChatTransportError('temporary'));
+
+            const box = composer();
+
+            app.retryConnection();
+            await waitFor(() => expect(transport.connect).toHaveBeenCalledTimes(2));
+            await act(flush);
+
+            expect(composer()).toBe(box);
+            expect(log().getAllByText('from A')).toHaveLength(1);
+            fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.retry }));
+            await waitFor(() => expect(sends).toHaveLength(2));
+            expect(sends[1]!.draft).toEqual(sends[0]!.draft);
+        });
+
         it('P1 drops the drafts of a chat that was left, and what they hold', async () => {
             const app = mountApp(transport);
 
@@ -1039,9 +1324,7 @@ describe('the composer\'s draft', () => {
             await app.open();
             await addUploaded('a.jpg');
             type('from A');
-            app.signIn(OTHER);
-            await waitFor(() => expect(transport.connect).toHaveBeenLastCalledWith(OTHER));
-            await act(flush);
+            await switchToOther(app);
 
             expect(composer().value).toBe('');
             expect(tray()).toEqual([]);
@@ -1051,9 +1334,7 @@ describe('the composer\'s draft', () => {
             const app = mountApp(transport);
             const send = await sendWithPhotos(app, 'from A');
 
-            app.signIn(OTHER);
-            await waitFor(() => expect(transport.connect).toHaveBeenLastCalledWith(OTHER));
-            await act(flush);
+            await switchToOther(app);
             await send.confirm({ senderId: ME.id });
             await act(flush);
 
@@ -1156,6 +1437,39 @@ describe('the composer\'s draft', () => {
     });
 });
 
+describe('the mock transport', () => {
+    it('F7 finishes, or fails with Retry, an upload that runs when the same user reconnects', async () => {
+        stubBrowser();
+        shrink.hold = undefined;
+
+        const transport = createMockChatTransport({ latencyMs: 60, typingMs: 0, autoReply: false });
+
+        try {
+            const app = mountApp(transport);
+
+            await app.open();
+            pick(photo('a.jpg'));
+            await waitFor(() => expect(trayStates()).toEqual(['uploading']));
+            app.leave();
+            app.retryConnection();
+            await app.open();
+
+            await waitFor(() => expect(trayStates()).not.toEqual(['uploading']), { timeout: 3000 });
+            if (trayStates()[0] === 'failed') {
+                expect(screen.getByRole('button', { name: RETRY_UPLOAD })).toBeTruthy();
+            }
+            else {
+                expect(trayStates()).toEqual(['uploaded']);
+                expect(sendButton().disabled).toBe(false);
+            }
+        }
+        finally {
+            cleanup();
+            transport.disconnect();
+        }
+    });
+});
+
 describe('Done after a photo message was confirmed in a chat opened again (Chat v2)', () => {
     const AGENT = { id: 'agent-7', name: 'An' };
     const CHAT = 'ORDER-48213';
@@ -1163,6 +1477,7 @@ describe('Done after a photo message was confirmed in a chat opened again (Chat 
     let transport: ChatV2Transport;
     let stored: ReturnType<typeof remoteMessage>[];
     let foreign: ReturnType<typeof remoteMessage>[];
+    let ws: FakeWs;
 
     const pressDone = async () => {
         let outcome: string | undefined;
@@ -1177,6 +1492,7 @@ describe('Done after a photo message was confirmed in a chat opened again (Chat 
     beforeEach(() => {
         stubBrowser();
         backend = new FakeBackend();
+        ws = new FakeWs();
         stored = [remoteMessage('m-1', 'seq-1', { kind: 'CUSTOMER', authorId: 'cust-1', body: HISTORY['48213'] })];
         foreign = [];
 
@@ -1205,7 +1521,7 @@ describe('Done after a photo message was confirmed in a chat opened again (Chat 
             graphqlWsUrl: 'ws://api.test/graphql',
             apiOrigin: API,
             fetch: backend.fetch,
-            createWsClient: new FakeWs().create,
+            createWsClient: ws.create,
             sleep: async () => undefined,
         });
         vi.spyOn(transport, 'uploadAttachment').mockResolvedValue(uploaded('att-1', 'a.jpg'));
@@ -1295,5 +1611,60 @@ describe('Done after a photo message was confirmed in a chat opened again (Chat 
         await act(flush);
         expect(log().getAllByText('one more thing')).toHaveLength(1);
         expect(await pressDone()).toBe('done');
+    });
+
+    describe('another agent signs in with the chat open', () => {
+        const OTHER_AGENT = { id: 'agent-9', name: 'Bao' };
+
+        async function switchAgent() {
+            const app = mountApp(transport, AGENT);
+            /** Who the transport was connected as at each read of the chat's messages. */
+            const readers: Array<string | undefined> = [];
+            let connected: string | undefined;
+            const { connect, listMessages } = transport;
+
+            await app.open();
+            await act(flush);
+            vi.spyOn(transport, 'connect').mockImplementation(async (user) => {
+                connected = undefined;
+                await connect.call(transport, user);
+                connected = user.id;
+            });
+            vi.spyOn(transport, 'listMessages').mockImplementation((...args) => {
+                readers.push(connected);
+
+                return listMessages.apply(transport, args);
+            });
+            connected = AGENT.id;
+            app.signIn(OTHER_AGENT);
+            await waitFor(() => expect(connected).toBe(OTHER_AGENT.id));
+            await act(flush);
+            await screen.findByText(HISTORY['48213']!);
+
+            return readers;
+        }
+
+        it('F1 loads the messages from the session connected as that agent', async () => {
+            const readers = await switchAgent();
+
+            expect(readers.length).toBeGreaterThan(0);
+            expect(new Set(readers)).toEqual(new Set([OTHER_AGENT.id]));
+        });
+
+        it('F1 keeps showing that agent new messages, and lets them press Done', async () => {
+            await switchAgent();
+            stored.push(remoteMessage('m-2', 'seq-2', { kind: 'CUSTOMER', authorId: 'cust-1', body: 'are you there?', sentAt: '2026-11-27T03:04:00.000Z' }));
+
+            const live = ws.active.find(({ payload }) => payload.variables?.['input']);
+
+            expect(live).toBeTruthy();
+            await act(async () => {
+                live!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: 'conv-1', sequence: 'seq-2' } } });
+                await flush();
+            });
+
+            expect(log().getAllByText('are you there?')).toHaveLength(1);
+            expect(await pressDone()).toBe('done');
+        });
     });
 });
