@@ -118,6 +118,8 @@ const TEAMMATE_NAME = 'Agent';
 const EPOCH = new Date(0).toISOString();
 const MAX_PAGE = 50;
 const LIVE_PAGE = 30;
+/** How long an open chat may lack a message its row has told of, before it is fetched. */
+const THREAD_CHECK_MS = 2000;
 const INBOX_PAGE = 50;
 /** The same on a backend with `capabilities.staffAlerts`, where the list stays current by itself. */
 const STAFF_ALERTS_INBOX_PAGE = 20;
@@ -588,6 +590,7 @@ export class ChatV2Transport implements ChatTransport {
     private readonly watchers = new Map<string, number>();
     private readonly live = new Map<string, LiveListener>();
     private readonly refreshing = new Map<string, { running: boolean; dirty: boolean }>();
+    private readonly threadChecks = new Map<string, ReturnType<typeof setTimeout>>();
     private me: ChatUser | null = null;
     private ws: ChatV2WsClient | null = null;
     private mediaLoaded = false;
@@ -773,6 +776,8 @@ export class ChatV2Transport implements ChatTransport {
         this.isSignedOut = false;
         this.localeSaves.clear();
         this.refreshing.clear();
+        this.threadChecks.forEach(timer => clearTimeout(timer));
+        this.threadChecks.clear();
         this.capabilityRecheck = undefined;
         this.rowBuffer.clear();
         this.stopAlerts('loading');
@@ -1064,6 +1069,13 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
 
+        const generation = this.generation;
+
+        // An open chat reads by itself. What came while the connection was down is announced first.
+        await this.alertSync.catchUp();
+        if (generation !== this.generation) {
+            return;
+        }
         // "Read up to this sequence" is set-style: repeating it is safe, so a busy answer is retried.
         await this.request(MARK_READ, {
             input: { audience: this.audience, conversationId: scope.remoteId, sequence: upTo.sequence },
@@ -1686,6 +1698,7 @@ export class ChatV2Transport implements ChatTransport {
             this.setRemoteId(scope, remote.id);
         }
         this.emitRow(scope);
+        this.checkThread(scope);
         if (remote?.peerLastReadSequence && isAfter(remote.peerLastReadSequence, previousRead ?? undefined)) {
             this.emit({ type: 'read', conversationId: scope.key, userId: PEER_ID, sequence: remote.peerLastReadSequence });
         }
@@ -2826,6 +2839,7 @@ export class ChatV2Transport implements ChatTransport {
             connectionParams: { chatV2Audience: this.audience },
             lazy: true,
             retryAttempts: Number.POSITIVE_INFINITY,
+            on: { closed: () => this.alertSync.lost() },
             // Full jitter, so a backend restart doesn't bring every client back at the same moment.
             retryWait: retries => new Promise(resolve => setTimeout(resolve, jitteredWait(retries))),
             // 4403 is an Origin allowlist problem: retrying can't fix it.
@@ -3009,6 +3023,9 @@ export class ChatV2Transport implements ChatTransport {
 
             return;
         }
+        if (key === INBOX_KEY) {
+            this.alertSync.lost();
+        }
         this.isSignedOut ||= reason === 'signedOut';
         listener.isChecked = false;
         listener.run = undefined;
@@ -3171,6 +3188,29 @@ export class ChatV2Transport implements ChatTransport {
         }
         this.setLastMessage(scope, latest);
         await this.refreshConversation(scope);
+    }
+
+    /**
+     * The row of an open chat can tell of a message whose own signal never came. Normally the chat has
+     * fetched it a moment later, and then this asks nothing.
+     */
+    private checkThread(scope: Scope): void {
+        const { key } = scope;
+        const isBehind = () => {
+            const view = this.views.get(key);
+
+            return this.live.has(key) && !!view?.isLoaded && isAfter(scope.lastMessage?.sequence, view.completeTo?.sequence);
+        };
+
+        if (!this.hasStaffAlerts || this.threadChecks.has(key) || !isBehind()) {
+            return;
+        }
+        this.threadChecks.set(key, setTimeout(() => {
+            this.threadChecks.delete(key);
+            if (isBehind()) {
+                void this.refresh(key);
+            }
+        }, THREAD_CHECK_MS));
     }
 
     /** Focus and coming back online reload what's on screen, since a hint can be lost. */

@@ -192,7 +192,7 @@ export class StaffAlertState {
 
         this.settle();
         if (news) {
-            this.announce([{ conversationId, chat, preview: arrival?.preview, ...news }]);
+            this.announce([{ conversationId, chat, preview: arrival?.preview, isRead: !!chat.readThrough && !isAfter(arrival?.sequence, chat.readThrough), ...news }]);
         }
 
         return true;
@@ -343,17 +343,18 @@ export class StaffAlertState {
         return toast || chime ? { toast, chime } : undefined;
     }
 
-    private announce(news: Array<{ conversationId: string; chat: AlertChat; preview?: string | null | undefined; toast: boolean; chime: boolean }>): void {
+    private announce(news: Array<{ conversationId: string; chat: AlertChat; preview?: string | null | undefined; isRead?: boolean; toast: boolean; chime: boolean }>): void {
         if (news.length === 0) {
             return;
         }
         // One per chat: only the app knows which chats the agent is active in, and leaves those out first.
-        callAll(this.arrivalListeners, news.map(({ conversationId, chat, preview, toast, chime }) => ({
+        callAll(this.arrivalListeners, news.map(({ conversationId, chat, preview, isRead, toast, chime }) => ({
             kind: chat.kind,
             conversationId,
             ...(chat.customerName ? { customerName: chat.customerName } : {}),
             ...(preview ? { preview } : {}),
             unreadCount: chat.unread,
+            ...(isRead ? { isRead: true as const } : {}),
             toast,
             chime,
         })));

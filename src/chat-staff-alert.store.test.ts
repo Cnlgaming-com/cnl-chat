@@ -298,6 +298,15 @@ describe('StaffAlertState', () => {
         expect(state.getSnapshot().unread).toEqual({ order: 2, general: 3, total: 5 });
     });
 
+    it('tells a message its own page read first from one that a colleague handled (55)', () => {
+        snapshot();
+        state.applyNotice(readState('a', 5, 0, 's7'));
+        state.applyNotice(notice('a', 4, 1, 's7', null, 'thanks'));
+        state.applyNotice(readState('b', 5, 0, null));
+        state.applyNotice(notice('b', 4, 1, 's8'));
+        expect(arrivals.map(({ conversationId, unreadCount, isRead }) => [conversationId, unreadCount, isRead])).toEqual([['a', 0, true], ['b', 0, undefined]]);
+    });
+
     it('refuses a notice without its values, which only a snapshot can tell', () => {
         expect(state.applyNotice({ kind: 'NEW_NOTICE', conversationId: 'a' })).toBe(false);
         expect(state.applyNotice({ kind: 'READ_STATE', conversationId: 'a' })).toBe(false);

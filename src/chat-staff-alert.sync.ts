@@ -21,6 +21,8 @@ const RETRY_AFTER_MAX_MS = 60 * 60_000;
 export const LIVE_START_WAIT_MS = 3000;
 /** A request that hasn't answered by then counts as failed. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/** A read waits at most this long for the snapshot after a dropped connection. */
+const CATCH_UP_WAIT_MS = 8000;
 /** `since` goes back at most this far for a read that is still running. */
 const READ_MAX_MS = 5 * 60_000;
 /** Clock corrections below this are measuring noise. */
@@ -73,6 +75,9 @@ export class StaffAlertSync {
     private since: string | undefined;
     private clockOffsetMs: number | undefined;
     private waiters: Array<() => void> = [];
+    /** Signals were lost and no snapshot asked since has told them. A new object for every loss. */
+    private loss: object | null = null;
+    private readonly catchUpWaiters = new Set<() => void>();
     /** Start times of conversation reads still running: their rows can be older than a snapshot taken meanwhile. */
     private readonly reads = new Set<{ startedAt: number }>();
     /** Start of the earliest read finished before the first snapshot, which tells no changes. */
@@ -108,11 +113,49 @@ export class StaffAlertSync {
         this.reads.clear();
         this.earliestRead = undefined;
         this.release();
+        this.caughtUp();
     }
 
     /** Listening from here on. `isBack`: after a dropped connection, when signals were lost. */
     live(isBack: boolean): void {
+        if (isBack) {
+            this.lost();
+        }
         this.plan(isBack ? Math.random() * RECONNECT_SPREAD_MS : 0);
+    }
+
+    /** The connection dropped: signals can be missing from here on. */
+    lost(): void {
+        // Before the first snapshot nothing counts as new.
+        if (this.completedAt !== undefined) {
+            this.loss = {};
+        }
+    }
+
+    /**
+     * Settles once a snapshot has told what was lost, at once when nothing was, and in any case after a
+     * few seconds. A message marked read before that would never be announced.
+     */
+    catchUp(): Promise<void> {
+        if (!this.loss) {
+            return Promise.resolve();
+        }
+
+        return new Promise((resolve) => {
+            const done = () => {
+                clearTimeout(timer);
+                this.catchUpWaiters.delete(done);
+                resolve();
+            };
+            const timer = setTimeout(done, CATCH_UP_WAIT_MS);
+
+            this.catchUpWaiters.add(done);
+        });
+    }
+
+    private caughtUp(): void {
+        this.loss = null;
+        [...this.catchUpWaiters].forEach(done => done());
     }
 
     /** The page is looked at again, or is back online. */
@@ -194,6 +237,7 @@ export class StaffAlertSync {
         }
 
         const waiters = this.waiters.splice(0);
+        const { loss } = this;
         let wait: number;
 
         this.timer = undefined;
@@ -208,6 +252,9 @@ export class StaffAlertSync {
             this.failures = 0;
             this.blockedUntil = 0;
             this.completedAt = Date.now();
+            if (loss === this.loss) {
+                this.caughtUp();
+            }
             wait = CHECK_MIN_MS + Math.random() * CHECK_SPREAD_MS;
             if (this.again !== undefined) {
                 wait = Math.min(wait, this.again);

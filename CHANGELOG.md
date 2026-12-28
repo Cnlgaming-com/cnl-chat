@@ -19,6 +19,10 @@ backend).
   focus when older than 2 minutes and every 105 to 135 seconds brings every waiting and unread chat and
   the rows that changed since the last one. Failures back off from 2 seconds to 2 minutes and honour
   `Retry-After`.
+- **An open chat never swallows news.** After a dropped connection a read waits for the snapshot (at most
+  8 seconds), so what came meanwhile is announced first. `isRead` on an arrival says this agent's own page
+  read it before its notice came. A message whose own signal got lost is fetched 2 seconds after the row
+  tells of it.
 - **The inbox loads 20 rows, once**, and more on scroll. The list keeps its place when rows move, the
   open chat and its draft stay, and only after more than 100 missed changes does the list start again.
 - `useChat().totalUnread` is the store's total for staff, and desktop notifications carry a `tag` per

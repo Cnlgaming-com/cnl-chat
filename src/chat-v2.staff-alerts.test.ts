@@ -1,4 +1,4 @@
-import type { Sink } from 'graphql-ws';
+import type { ClientOptions, Sink } from 'graphql-ws';
 
 import { buildSchema, parse, validate } from 'graphql';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -249,7 +249,10 @@ class FakeBackend {
 class FakeWs {
     entries: Array<{ query: string; sink: Sink; disposed: boolean }> = [];
 
-    create = () => ({
+    options: ClientOptions | undefined;
+
+    create = (options: ClientOptions) => ({
+        ...(this.options = options, {}),
         subscribe: ({ query }: { query: string }, sink: Sink) => {
             const entry = { query, sink, disposed: false };
 
@@ -1026,6 +1029,61 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(arrivals).toMatchObject([{ conversationId: '100', toast: true, chime: true }, { conversationId: '200', toast: true, chime: true }]);
         });
 
+        it('announces a message missed offline in the open chat before the page marks it read (1b, 6)', async () => {
+            fill(5);
+            await start();
+            await load();
+
+            const open = rowOf('003');
+            const readAll = async () => {
+                const { latestMessageSequence } = backend.chats.get('003')!;
+
+                await transport.markRead(open.id, { id: 'm', createdAt: 0, sequence: latestMessageSequence! } as never);
+            };
+
+            backend.override.set('MarkChatV2Read', ({ input }) => {
+                backend.notices.set('003', { ...backend.notices.get('003')!, count: 0, version: 99 });
+                backend.change('003', { lastReadSequence: String(input['sequence']) });
+
+                return ok('markChatV2Read', { lastReadSequence: input['sequence'] });
+            });
+            // The client connects again by itself, so no subscription fails.
+            ws.options!.on!.closed!({});
+            backend.write('003', 'Are you there?');
+
+            const read = readAll();
+
+            await settle();
+            expect(backend.count('MarkChatV2Read')).toBe(0);
+            await vi.advanceTimersByTimeAsync(1000);
+            ws.send({ kind: 'LISTENER_READY' });
+            await vi.advanceTimersByTimeAsync(4000);
+            await read;
+
+            expect(arrivals).toMatchObject([{ conversationId: '003', unreadCount: 1, toast: true, chime: true }]);
+            expect(backend.count('MarkChatV2Read')).toBe(1);
+            expect(store().unread.total).toBe(0);
+
+            // Connected again: a read waits for nothing.
+            await readAll();
+            expect(backend.count('MarkChatV2Read')).toBe(2);
+        });
+
+        it('a read waits only so long for a server that does not answer', async () => {
+            fill(5);
+            await start();
+            await load();
+            backend.override.set('MarkChatV2Read', ({ input }) => ok('markChatV2Read', { lastReadSequence: input['sequence'] }));
+            backend.override.set(ALERTS, () => failed('RETRYABLE_DEPENDENCY'));
+            ws.inbox.sink.error(new Error('socket closed'));
+
+            const read = transport.markRead(rowOf('003').id, { id: 'm', createdAt: 0, sequence: 's9999' } as never);
+
+            await vi.advanceTimersByTimeAsync(10_000);
+            await read;
+            expect(backend.count('MarkChatV2Read')).toBe(1);
+        });
+
         it('finds a new customer whose signal was lost (37, 38)', async () => {
             fill(30);
             await start();
@@ -1240,6 +1298,41 @@ describe('ChatV2Transport with staffAlerts', () => {
             ws.send(backend.write('040', 'Sure', { kind: 'AGENT' }).inbox);
             await vi.advanceTimersByTimeAsync(1000);
             expect(new Set(ids().slice(0, 2))).toEqual(new Set(['030', '040']));
+        });
+
+        it('fetches a message of the open chat whose own signal was lost, and asks nothing when it came', async () => {
+            fill(5);
+            await start();
+            await load();
+
+            const open = rowOf('003');
+
+            transport.watch(open.id);
+            await transport.listMessages(open.id);
+            await settle();
+
+            const thread = () => ws.active.find(entry => entry.query.includes('chatV2Updates('))!;
+
+            // Both signals come: one refetch, and the check after it finds nothing missing.
+            ws.send(backend.write('003', 'First').inbox);
+            thread().sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: '003' } } });
+            await settle();
+            backend.calls.length = 0;
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(backend.names).toEqual([]);
+
+            // Only the row's signal comes.
+            ws.send(backend.write('003', 'Second').inbox);
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(1);
+            expect(events).toContainEqual({ type: 'message:new', message: expect.objectContaining({ conversationId: open.id, text: 'Second' }) });
+
+            // Not for a chat that was left.
+            ws.send(backend.write('003', 'Third').inbox);
+            transport.disconnect();
+            backend.calls.length = 0;
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(backend.names).toEqual([]);
         });
 
         it('shows a "thanks" in a colleague\'s chat whose signal was lost (48)', async () => {

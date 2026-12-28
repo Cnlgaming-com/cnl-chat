@@ -309,8 +309,10 @@ export interface StaffAlertArrival {
     conversationId: string;
     customerName?: string;
     preview?: string;
-    /** What this agent has not read in the chat now. 0 when a colleague's reply or Done came first. */
+    /** What this agent has not read in the chat now. 0 when a colleague's reply or Done came first, or with `isRead`. */
     unreadCount: number;
+    /** This agent's own open chat marked the message read before its notice came, maybe with nobody looking. */
+    isRead?: true;
     toast: boolean;
     chime: boolean;
 }
