@@ -25,7 +25,7 @@
   user, and loads its messages again. The same user reconnecting keeps the open chat as it is.
 - **A chat window given another conversation** no longer shows messages still loading for the one before.
 - **A file added while a message is being edited** no longer takes the quote of the unsent message.
-- **Mock transport:** requests on their way, such as a photo upload, finish when the same user reconnects.
+- **Mock transport:** a photo upload on its way finishes when the same user reconnects.
 
 ## 0.7.22 - 2026-12-27
 

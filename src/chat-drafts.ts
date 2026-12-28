@@ -202,7 +202,8 @@ export class ChatDraftStore {
 
         const attachments = draft.state.images.map(image => image.attachment!);
         const trimmed = text.trim();
-        const content = JSON.stringify([trimmed, attachments.map(({ id, url }) => id ?? url), replyTo?.id ?? null]);
+        // With the tray's keys: a photo picked again is another photo, also from a server that gives no ids.
+        const content = JSON.stringify([trimmed, draft.state.images.map(({ key, attachment }) => [key, attachment!.id ?? attachment!.url]), replyTo?.id ?? null]);
 
         const attempts = this.attempts.get(conversationId) ?? [];
         // The answer to an earlier try may be what got lost: the same key makes the backend replay it. It
@@ -228,8 +229,8 @@ export class ChatDraftStore {
 
     /**
      * Finds messages with photos that were saved although their answer got lost, among the chat's
-     * messages, and takes them out of the draft: their photos always, the text and quote only when both
-     * are still the saved ones. What was changed since stays.
+     * messages, and takes them out of the draft: their photos always, the text and quote only when one of
+     * those photos was still there and both are the saved ones. What was changed since stays.
      */
     settleSent(conversationId: string, messages: ChatMessage[]): void {
         // While one is on its way, its own answer comes first.
@@ -375,7 +376,8 @@ export class ChatDraftStore {
             return { id, image: images.find(image => image.key === key) };
         });
         const isSent = (image: ChatImageDraft) => sent.some(item => item.image === image);
-        const isUnchanged = text.trim() === saved.text.trim() && replyTo?.id === saved.replyTo?.messageId;
+        // Without any of its photos in the tray, this is another message, which may just read the same.
+        const isUnchanged = images.some(isSent) && text.trim() === saved.text.trim() && replyTo?.id === saved.replyTo?.messageId;
 
         for (const { id, image } of sent) {
             if (image) {
@@ -386,7 +388,7 @@ export class ChatDraftStore {
                 }
             }
         }
-        if (isUnchanged || images.some(isSent)) {
+        if (images.some(isSent)) {
             this.edit(conversationId, { images: images.filter(image => !isSent(image)), ...(isUnchanged ? { text: '', replyTo: null } : {}) });
         }
         this.show(conversationId, saved, images.filter(isSent), sent.map(({ image }) => image?.previewUrl));

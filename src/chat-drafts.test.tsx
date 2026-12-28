@@ -873,6 +873,39 @@ describe('the composer\'s draft', () => {
             expect(sends[1]!.draft.clientId).not.toBe(send.draft.clientId);
         });
 
+        it('S21 keeps a new message with the same text when an earlier one turns out to be saved', async () => {
+            const { app, send, message } = await loseAnswer();
+
+            await send.fail(new ChatTransportError('temporary'));
+            fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.imageRemove }));
+            type('');
+            await addUploaded('b.jpg');
+            type('look');
+            emit({ type: 'message:new', message });
+
+            expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+            expect(composer().value).toBe('look');
+            expect(trayStates()).toEqual(['uploaded']);
+        });
+
+        it('S22 sends a photo picked again as a new message when the server gives no photo id', async () => {
+            const app = mountApp(transport);
+
+            vi.mocked(transport.uploadAttachment).mockImplementation(async (_id, file) => ({ url: 'https://cdn.test/same.jpg', name: file.name, size: 10, mimeType: 'image/jpeg' }));
+            await app.open();
+            for (const count of [1, 2]) {
+                pick(photo('a.jpg'));
+                await waitFor(() => expect(trayStates()).toEqual(['uploaded']));
+                type('same');
+                pressSend();
+                await waitFor(() => expect(sends).toHaveLength(count));
+                await sends[count - 1]!.fail(new ChatTransportError('temporary'));
+                fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.imageRemove }));
+            }
+
+            expect(sends[1]!.draft.clientId).not.toBe(sends[0]!.draft.clientId);
+        });
+
         it('S19 keeps a failed message when another one with the same text arrives', async () => {
             const { send, message } = await loseAnswer();
 
@@ -1214,6 +1247,22 @@ describe('the composer\'s draft', () => {
         fireEvent.click(screen.getByRole('button', { name: CHAT_COPY.cancel }));
         expect(composer().value).toBe('half a thought');
         expect(screen.getByText('Replying to Mai')).toBeTruthy();
+    });
+
+    it('S23 reports nothing of a message still being sent at sign-out (mock transport)', async () => {
+        const mock = createMockChatTransport({ latencyMs: 20, typingMs: 0, autoReply: true });
+        const events: ChatEvent[] = [];
+
+        await mock.connect(ME);
+        const { id } = await mock.openConversation(CHAT_X);
+
+        mock.subscribe(event => events.push(event));
+        void mock.sendMessage({ clientId: 'c1', conversationId: id, kind: 'text', text: 'late' });
+        mock.disconnect();
+        events.length = 0;
+        await new Promise(resolve => setTimeout(resolve, 120));
+
+        expect(events).toEqual([]);
     });
 
     describe('when the account changes', () => {
