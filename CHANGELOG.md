@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.22 - 2026-12-27
+## 0.7.23 - 2026-12-28
 
 Only on a backend that answers `chatV2Capabilities.staffAlerts`, and only for staff. Elsewhere nothing
 changes, except that a staff connection asks for the new capability first (one more request on an older
@@ -23,6 +23,8 @@ backend).
   open chat and its draft stay, and only after more than 100 missed changes does the list start again.
 - `useChat().totalUnread` is the store's total for staff, and desktop notifications carry a `tag` per
   chat, so several tabs show one.
+- `StaffAlertSnapshot.unreadChats` lists the chats behind the unread numbers with their Order code or
+  customer name, newest message first, for a list of alerts in the app.
 - New transport events `conversation:removed` and `conversations:restart`.
 - **One agent's chats never show for another.** A snapshot made for someone else (`viewerId`) counts as
   signed out and nothing of it is used. When staff `me` changes or becomes `null`, chats, messages, drafts

@@ -283,6 +283,11 @@ export interface StaffWaitingChat {
     revision: number;
 }
 
+/** A chat with customer messages this agent has not read. */
+export interface StaffUnreadChat extends Omit<StaffWaitingChat, 'waitingSince' | 'isNewSession' | 'revision'> {
+    count: number;
+}
+
 export interface StaffAlertSnapshot {
     /** `off`: the backend lacks the capability. `signedOut`: the session is over, so nothing rings until the next `connect`. */
     status: 'off' | 'loading' | 'ready' | 'signedOut';
@@ -290,6 +295,8 @@ export interface StaffAlertSnapshot {
     waiting: ReadonlyMap<string, StaffWaitingChat>;
     /** This agent's unread customer messages over every chat, loaded or not. */
     unread: { order: number; general: number; total: number };
+    /** The chats behind `unread`, by backend conversation id, newest message first. */
+    unreadChats: ReadonlyMap<string, StaffUnreadChat>;
     /** Add to `Date.now()` for the server's time. */
     clockOffsetMs: number;
 }

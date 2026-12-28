@@ -362,7 +362,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             type T_ChatV2Capabilities { reply: Boolean! reactions: Boolean! reactionEmojis: [String!]! staffStart: Boolean! inboxSearch: Boolean! readReceipts: Boolean! customerUnread: Boolean! followerNames: Boolean!
                 inboxOrderSearch: Boolean! customerId: Boolean! welcomeLines: Boolean! welcomeLinesFallback: Boolean! doneAt: Boolean! staffAlerts: Boolean! }
             type T_ChatV2WaitingChat { conversationId: String! channel: E_ChatV2Channel! orderId: String orderCode: String customerName: String waitingSince: DateTime! isNewSession: Boolean! revision: Int! }
-            type T_ChatV2UnreadChat { conversationId: String! channel: E_ChatV2Channel! count: Int! version: Float! lastSequence: String! audibleSequence: String }
+            type T_ChatV2UnreadChat { conversationId: String! channel: E_ChatV2Channel! orderId: String orderCode: String customerName: String count: Int! version: Float! lastSequence: String! audibleSequence: String }
             type T_ChatV2StaffAlerts { waiting: [T_ChatV2WaitingChat!]! unread: [T_ChatV2UnreadChat!]! changed: [T_ChatV2Conversation!]! tooManyChanged: Boolean! nextCursor: String watermark: DateTime! serverTime: DateTime! viewerId: ID! }
             type T_ChatV2ConversationPage { items: [T_ChatV2Conversation!]! nextCursor: String }
             type R1 { success: Boolean! message: String result: T_ChatV2StaffAlerts } type R2 { success: Boolean! message: String result: T_ChatV2Capabilities }

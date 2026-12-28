@@ -1,5 +1,5 @@
 import type { ChatV2Alert, ChatV2Channel, ChatV2Conversation, ChatV2Signal, ChatV2UnreadChat, ChatV2WaitingChat } from './chat-v2.operations.ts';
-import type { ChatConversationKind, StaffAlertArrival, StaffAlertSnapshot, StaffWaitingChat } from './chat.type.ts';
+import type { ChatConversationKind, StaffAlertArrival, StaffAlertSnapshot, StaffUnreadChat, StaffWaitingChat } from './chat.type.ts';
 
 import { isAfter } from './chat.util.ts';
 
@@ -43,9 +43,11 @@ interface AlertChat {
     readThrough?: string | undefined;
 }
 
+type ChatLabel = Pick<StaffWaitingChat, 'conversationId' | 'kind' | 'orderId' | 'orderCode' | 'customerName'>;
 type ChatFacts = { channel?: ChatV2Channel | null; orderId?: string | null; orderCode?: string | null; customerName?: string | null };
 
 const NO_WAITING: ReadonlyMap<string, StaffWaitingChat> = new Map();
+const NO_UNREAD_CHATS: ReadonlyMap<string, StaffUnreadChat> = new Map();
 const NO_UNREAD: StaffAlertSnapshot['unread'] = { order: 0, general: 0, total: 0 };
 
 export function toKind(channel: ChatV2Channel): ChatConversationKind {
@@ -56,9 +58,21 @@ function latest(a: string | undefined, b: string | null | undefined): string | u
     return isAfter(b, a) ? b ?? undefined : a;
 }
 
+function isSameLabel(a: ChatLabel, b: ChatLabel): boolean {
+    return a.kind === b.kind && a.orderId === b.orderId && a.orderCode === b.orderCode && a.customerName === b.customerName;
+}
+
 function isSameWait(a: StaffWaitingChat, b: StaffWaitingChat): boolean {
-    return a.kind === b.kind && a.orderId === b.orderId && a.orderCode === b.orderCode && a.customerName === b.customerName
-        && a.waitingSince === b.waitingSince && a.isNewSession === b.isNewSession && a.revision === b.revision;
+    return isSameLabel(a, b) && a.waitingSince === b.waitingSince && a.isNewSession === b.isNewSession && a.revision === b.revision;
+}
+
+/** The entries in this order, or the previous map when nothing in it changed. */
+function toMap<T extends { conversationId: string }>(entries: T[], previous: ReadonlyMap<string, T>): ReadonlyMap<string, T> {
+    const keys = [...previous.keys()];
+
+    return entries.length === previous.size && entries.every((entry, index) => previous.get(entry.conversationId) === entry && keys[index] === entry.conversationId)
+        ? previous
+        : new Map(entries.map(entry => [entry.conversationId, entry]));
 }
 
 /** One listener's error must not stop the others, nor the update that called it. */
@@ -93,7 +107,7 @@ export class StaffAlertState {
     private hasBaseline = false;
     private changedUnread = new Set<string>();
     private isDoubtful = false;
-    private snapshot: StaffAlertSnapshot = { status: 'loading', waiting: NO_WAITING, unread: NO_UNREAD, clockOffsetMs: 0 };
+    private snapshot: StaffAlertSnapshot = { status: 'loading', waiting: NO_WAITING, unread: NO_UNREAD, unreadChats: NO_UNREAD_CHATS, clockOffsetMs: 0 };
 
     constructor(hooks: StaffAlertStateHooks) {
         this.hooks = hooks;
@@ -364,6 +378,7 @@ export class StaffAlertState {
     private publish(status: StaffAlertSnapshot['status'], clockOffsetMs = this.snapshot.clockOffsetMs): void {
         const previous = this.snapshot;
         const waiting = this.collectWaiting(previous.waiting);
+        const unreadChats = this.collectUnread(previous.unreadChats);
         const counts = { order: 0, general: 0, total: 0 };
 
         this.chats.forEach(({ kind, unread }) => {
@@ -375,10 +390,10 @@ export class StaffAlertState {
 
         const isSameUnread = counts.order === previous.unread.order && counts.general === previous.unread.general && counts.total === previous.unread.total;
 
-        if (status === previous.status && waiting === previous.waiting && isSameUnread && clockOffsetMs === previous.clockOffsetMs) {
+        if (status === previous.status && waiting === previous.waiting && unreadChats === previous.unreadChats && isSameUnread && clockOffsetMs === previous.clockOffsetMs) {
             return;
         }
-        this.snapshot = { status, waiting, unread: isSameUnread ? previous.unread : counts, clockOffsetMs };
+        this.snapshot = { status, waiting, unread: isSameUnread ? previous.unread : counts, unreadChats, clockOffsetMs };
         callAll(this.listeners, undefined);
     }
 
@@ -392,11 +407,7 @@ export class StaffAlertState {
             }
 
             const entry: StaffWaitingChat = {
-                conversationId,
-                kind: chat.kind ?? 'general',
-                ...(chat.orderId ? { orderId: chat.orderId } : {}),
-                ...(chat.orderCode ? { orderCode: chat.orderCode } : {}),
-                ...(chat.customerName ? { customerName: chat.customerName } : {}),
+                ...this.labelOf(conversationId, chat),
                 waitingSince: chat.wait.since,
                 isNewSession: chat.wait.isNewSession,
                 revision: chat.revision,
@@ -407,8 +418,30 @@ export class StaffAlertState {
         });
         waiting.sort((a, b) => a.waitingSince - b.waitingSince || (a.conversationId < b.conversationId ? -1 : 1));
 
-        return waiting.length === previous.size && waiting.every(entry => previous.get(entry.conversationId) === entry)
-            ? previous
-            : new Map(waiting.map(entry => [entry.conversationId, entry]));
+        return toMap(waiting, previous);
+    }
+
+    /** Newest message first. The previous map when nothing in it changed. */
+    private collectUnread(previous: ReadonlyMap<string, StaffUnreadChat>): ReadonlyMap<string, StaffUnreadChat> {
+        const chats = [...this.chats].filter(([, chat]) => chat.unread > 0);
+
+        chats.sort(([idA, a], [idB, b]) => (isAfter(a.announced, b.announced) ? -1 : isAfter(b.announced, a.announced) ? 1 : idA < idB ? -1 : 1));
+
+        return toMap(chats.map(([conversationId, chat]) => {
+            const entry: StaffUnreadChat = { ...this.labelOf(conversationId, chat), count: chat.unread };
+            const known = previous.get(conversationId);
+
+            return known && known.count === entry.count && isSameLabel(known, entry) ? known : entry;
+        }), previous);
+    }
+
+    private labelOf(conversationId: string, chat: AlertChat): ChatLabel {
+        return {
+            conversationId,
+            kind: chat.kind ?? 'general',
+            ...(chat.orderId ? { orderId: chat.orderId } : {}),
+            ...(chat.orderCode ? { orderCode: chat.orderCode } : {}),
+            ...(chat.customerName ? { customerName: chat.customerName } : {}),
+        };
     }
 }

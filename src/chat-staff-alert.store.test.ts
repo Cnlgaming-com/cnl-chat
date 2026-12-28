@@ -268,6 +268,29 @@ describe('StaffAlertState', () => {
         expect(arrivals).toHaveLength(1);
     });
 
+    it('lists the unread chats with their names, newest message first, and keeps an entry until it changes', () => {
+        snapshot({ unread: [
+            { ...unread('old', 5, 2, 's1'), orderId: 'o1', orderCode: 'ORDER-1', customerName: 'An' },
+            { ...unread('new', 5, 1, 's3'), channel: 'GENERAL', customerName: 'Minh' },
+        ] });
+
+        const first = state.getSnapshot().unreadChats;
+
+        expect([...first.values()]).toEqual([
+            { conversationId: 'new', kind: 'general', customerName: 'Minh', count: 1 },
+            { conversationId: 'old', kind: 'order', orderId: 'o1', orderCode: 'ORDER-1', customerName: 'An', count: 2 },
+        ]);
+
+        state.applyNotice(notice('old', 6, 3, 's4'));
+        const second = state.getSnapshot().unreadChats;
+
+        expect([...second].map(([id, { count }]) => [id, count])).toEqual([['old', 3], ['new', 1]]);
+        expect(second.get('new')).toBe(first.get('new'));
+
+        state.applyNotice(readState('old', 7, 0, 's4'));
+        expect([...state.getSnapshot().unreadChats.keys()]).toEqual(['new']);
+    });
+
     it('counts Order and general chats apart', () => {
         state.applyNotice(notice('order', 1, 2, 's1'));
         state.applyNotice({ ...notice('general', 1, 3, 's1'), channel: 'GENERAL' });

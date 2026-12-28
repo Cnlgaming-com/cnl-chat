@@ -17,7 +17,7 @@ function Total() {
 
 function createStore(status: StaffAlertSnapshot['status']) {
     const listeners = new Set<() => void>();
-    let snapshot: StaffAlertSnapshot = { status, waiting: new Map(), unread: { order: 4, general: 3, total: 7 }, clockOffsetMs: 0 };
+    let snapshot: StaffAlertSnapshot = { status, waiting: new Map(), unread: { order: 4, general: 3, total: 7 }, unreadChats: new Map(), clockOffsetMs: 0 };
     const store: StaffAlertStore = {
         getSnapshot: () => snapshot,
         subscribe: (listener) => {

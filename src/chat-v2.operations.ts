@@ -220,6 +220,9 @@ export interface ChatV2WaitingChat {
 export interface ChatV2UnreadChat {
     conversationId: string;
     channel: ChatV2Channel;
+    orderId?: string | null;
+    orderCode?: string | null;
+    customerName?: string | null;
     count: number;
     version: number;
     lastSequence: string;
@@ -551,7 +554,7 @@ query GetChatV2StaffAlerts($input: Input_ChatV2StaffAlerts!) {
     success message
     result {
       waiting { conversationId channel orderId orderCode customerName waitingSince isNewSession revision }
-      unread { conversationId channel count version lastSequence audibleSequence }
+      unread { conversationId channel orderId orderCode customerName count version lastSequence audibleSequence }
       changed { ${CONVERSATION_FIELDS_1D} }
       tooManyChanged nextCursor watermark serverTime viewerId
     }
