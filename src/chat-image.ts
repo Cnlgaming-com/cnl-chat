@@ -118,7 +118,7 @@ export function isAnimatedImage(bytes: Uint8Array): boolean {
  * progressive, a sample precision other than 8 bits, an unsupported marker, an ICC profile over
  * 1 MiB, a WebP whose RIFF size runs past the file, or a header this reader can't vouch for. Such a
  * file is always re-encoded. Defects further into the file (a bad chunk CRC, a missing EOI) are not
- * seen here; `useImageDrafts` re-encodes and retries once when the server refuses an original.
+ * seen here; `ChatDraftStore` re-encodes and retries once when the server refuses an original.
  */
 export function readImageHeader(bytes: Uint8Array, fileSize = bytes.length): ImageHeader | undefined {
     const ascii = (start: number, length: number) => String.fromCharCode(...bytes.subarray(start, start + length));

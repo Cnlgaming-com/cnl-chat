@@ -112,7 +112,7 @@ Staff-only transport methods:
 
 | Method | |
 | :-- | :-- |
-| `markDone(id)` | Marks the open chat's work done for the team. Fails with `staleState`, and loads the message, if one is saved that the chat hasn't shown yet |
+| `markDone(id)` | Marks the open chat's work done for the team. Fails with `staleState`, and loads the message, if one is saved that the chat hasn't shown yet. Also fails with `staleState`, sending nothing, if the session changed since the press |
 | `fetchConversationState(id)` | The conversation as the backend sees it now (`done`, `latestMessageSequence`, the agent's own read mark and unread count) |
 | `fetchMessagePage(id, { cursor })` | Saved messages as plain data, oldest first, with `nextCursor` for the page before |
 
@@ -183,6 +183,11 @@ reads messages without those fields and keeps both hidden, so the package works 
   the server's `maxEdge` and `maxPixels`. Send stays off until every photo is uploaded. A busy server (503) is asked again after
   `Retry-After`, three tries in all with growing gaps; then the photo shows as failed with a retry
   button. Removing a photo aborts its upload and discards it on the server (`discardChatV2Image`).
+  The message stays in the composer, locked, until the server confirms it, and only then shows in the
+  chat. If it fails, the composer keeps it and says why; sending it again unchanged never duplicates it.
+- **Unsent messages** (text, quote and photos) stay in the composer when a chat is left, and uploads go
+  on. `ChatProvider` keeps them in memory: a page reload, a logout, another `me` or unmounting the
+  provider drops them, so keep it mounted while chats open and close.
 
 Edit, delete, search, typing, presence, voice, location and files stay hidden through
 `transport.capabilities` until the backend adds them. The mock transport turns everything on.

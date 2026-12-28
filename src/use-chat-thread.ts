@@ -2,31 +2,23 @@
 
 import { useCallback, useEffect, useReducer, useRef } from 'react';
 
-import type { ChatAttachment, ChatConversation, ChatLocation, ChatMessage, ChatMessageDraft, ChatReplyPreview } from './chat.type.ts';
+import type { ChatConversation, ChatLocation, ChatMessage, ChatMessageDraft, ChatReplyPreview } from './chat.type.ts';
 import type { ChatAttachmentError } from './chat.util.ts';
 
+import { useChatDraft, useChatDraftStore } from './chat-drafts.ts';
 import { useChat } from './chat-provider.tsx';
 import { getFailureReason } from './chat-transport.error.ts';
 import { createThreadState, threadReducer } from './chat.reducer.ts';
-import { findFirstUnreadId, isInlineImage, isMyReaction, validateAttachment, withMyReaction } from './chat.util.ts';
+import { attachmentsOf, createClientId, findFirstUnreadId, isInlineImage, isMyReaction, validateAttachment, withLocalPreviews, withMyReaction } from './chat.util.ts';
 import { useImageDrafts } from './use-image-drafts.ts';
 
 const PAGE_SIZE = 30;
 const MAX_JUMP_PAGES = 20;
 const TYPING_EXPIRY_MS = 6000;
 
-function createClientId(): string {
-    return `local-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
 /** Paging back starts from a message the server knows, never from a local copy still being sent. */
 function oldestServerMessage(messages: ChatMessage[]): ChatMessage | undefined {
     return messages.find(message => message.delivery === 'sent');
-}
-
-/** A message's images (or its one file or voice clip), in order. */
-function attachmentsOf(message: Pick<ChatMessage, 'attachment' | 'attachments'>): ChatAttachment[] {
-    return message.attachments?.length ? message.attachments : message.attachment ? [message.attachment] : [];
 }
 
 function toReplyPreview(message: ChatMessage): ChatReplyPreview {
@@ -52,12 +44,23 @@ export function useChatThread(conversation: ChatConversation) {
     const typingTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
     const lastMarkedRead = useRef<string | undefined>(undefined);
     const [loadAttempt, retryLoad] = useReducer((attempt: number) => attempt + 1, 0);
-    const imageDrafts = useImageDrafts(transport, conversationId, capabilities);
-    const { takeImages } = imageDrafts;
+    /** One opening of one chat, while it lasts. */
+    const opening = useRef<object | null>(null);
+    const drafts = useChatDraftStore();
+    const draft = useChatDraft(drafts, conversationId);
+    const imageDrafts = useImageDrafts(drafts, conversationId, capabilities);
 
     useEffect(() => {
         stateRef.current = state;
     }, [state]);
+
+    useEffect(() => {
+        opening.current = {};
+
+        return () => {
+            opening.current = null;
+        };
+    }, [transport, conversationId, meId]);
 
     useEffect(() => {
         let cancelled = false;
@@ -142,28 +145,25 @@ export function useChatThread(conversation: ChatConversation) {
         };
     }, []);
 
+    // A message with photos shows once it is saved, also when it was sent before this chat was opened again.
+    useEffect(() => drafts.onSent(conversationId, (message, previews) => {
+        previews.forEach(url => blobUrls.current.add(url));
+        dispatch({ type: 'upsert', message });
+    }), [drafts, conversationId]);
+
     const enqueue = useCallback((optimistic: ChatMessage, run: () => Promise<ChatMessage>) => {
         const clientId = optimistic.clientId!;
         const job = async () => {
             dispatch({ type: 'resend', clientId });
             try {
                 const saved = await run();
-                const local = attachmentsOf(optimistic);
-                // Without a server URL the local preview is the only way to show what was sent.
-                const withPreview = (attachment: ChatAttachment, index: number): ChatAttachment => (attachment.url || !local[index]
-                    ? attachment
-                    : { ...attachment, url: local[index].url, isProtected: false });
-                const message: ChatMessage = {
-                    ...saved,
-                    clientId,
-                    ...(saved.attachment ? { attachment: withPreview(saved.attachment, 0) } : {}),
-                    ...(saved.attachments ? { attachments: saved.attachments.map(withPreview) } : {}),
-                };
+                const local = attachmentsOf(optimistic).map(attachment => attachment.url);
+                const message: ChatMessage = { ...withLocalPreviews(saved, local), clientId };
                 const kept = new Set(attachmentsOf(message).map(attachment => attachment.url));
 
                 dispatch({ type: 'upsert', message });
                 jobs.current.delete(clientId);
-                local.forEach(({ url }) => {
+                local.forEach((url) => {
                     if (!kept.has(url) && blobUrls.current.delete(url)) {
                         URL.revokeObjectURL(url);
                     }
@@ -264,58 +264,34 @@ export function useChatThread(conversation: ChatConversation) {
         );
     }, [baseDraft, buildOptimistic, conversationId, enqueue, transport]);
 
+    const setDraftText = useCallback((text: string) => drafts.setText(conversationId, text), [drafts, conversationId]);
+    const setReplyTo = useCallback((message: ChatMessage | null) => drafts.setReplyTo(conversationId, message), [drafts, conversationId]);
+
     /**
-     * Sends the composer's message: its text and every photo in the tray, as one message. Returns
+     * Sends the composer's message: its text and every photo in the tray, as one message. Text alone
+     * leaves the composer at once; with photos it all stays there until the server confirms. Returns
      * `false`, sending nothing, while a photo isn't uploaded yet or there is nothing to send.
      */
     const sendMessage = useCallback((text: string, replyTo?: ChatMessage): boolean => {
-        const images = takeImages();
+        if (drafts.get(conversationId).images.length > 0) {
+            const sentIn = sentRef.current.conversation;
 
-        if (!images || (images.length === 0 && !text.trim())) {
+            return drafts.sendWithImages(conversationId, text, replyTo ?? null, (message) => {
+                const { onMessageSent: onSent, conversation: latest } = sentRef.current;
+
+                // This hook may show another chat by now.
+                onSent?.(latest.id === sentIn.id ? latest : sentIn, message);
+            });
+        }
+        if (!text.trim()) {
             return false;
         }
-        if (images.length === 0) {
-            sendText(text, replyTo);
-
-            return true;
-        }
-
-        const clientId = createClientId();
-        let uploaded: ChatAttachment[] | undefined = images.map(image => image.attachment);
-
-        images.forEach(image => blobUrls.current.add(image.previewUrl));
-        enqueue(
-            buildOptimistic({
-                kind: 'image',
-                text,
-                attachments: images.map(image => ({ ...image.attachment, url: image.previewUrl, isProtected: false })),
-                ...(replyTo ? { replyTo: toReplyPreview(replyTo) } : {}),
-            }, clientId),
-            async () => {
-                // An expired upload can't be sent: the retry uploads the same photos again.
-                uploaded ??= await Promise.all(images.map(image => transport.uploadAttachment(conversationId, image.file, () => undefined)));
-
-                try {
-                    return await transport.sendMessage({
-                        ...baseDraft(clientId, replyTo),
-                        kind: 'image',
-                        text,
-                        attachments: uploaded,
-                        // One photo is also `attachment`, as before 0.5.0, for transports that read only that.
-                        ...(uploaded.length === 1 ? { attachment: uploaded[0]! } : {}),
-                    });
-                }
-                catch (error) {
-                    if (getFailureReason(error) === 'attachmentExpired') {
-                        uploaded = undefined;
-                    }
-                    throw error;
-                }
-            },
-        );
+        sendText(text, replyTo);
+        setDraftText('');
+        setReplyTo(null);
 
         return true;
-    }, [baseDraft, buildOptimistic, conversationId, enqueue, sendText, takeImages, transport]);
+    }, [conversationId, drafts, sendText, setDraftText, setReplyTo]);
 
     /** Returns why the file was refused, or `undefined` once it's on its way. */
     const sendFile = useCallback((file: File, replyTo?: ChatMessage): ChatAttachmentError | undefined => {
@@ -347,12 +323,8 @@ export function useChatThread(conversation: ChatConversation) {
             if (blobUrls.current.delete(attachment.url)) {
                 URL.revokeObjectURL(attachment.url);
             }
-            // Uploaded photos that won't be sent free their upload slot. A sent one is refused, harmlessly.
-            if (attachment.id) {
-                transport.discardAttachment?.(conversationId, attachment.id).catch(() => undefined);
-            }
         }
-    }, [transport, conversationId]);
+    }, []);
 
     const loadOlder = useCallback(async () => {
         const { messages, hasMore, isLoadingOlder } = stateRef.current;
@@ -375,8 +347,9 @@ export function useChatThread(conversation: ChatConversation) {
         }
     }, [transport, conversationId]);
 
-    /** Pages back until the message is loaded, so a search hit or quote can scroll to it. */
+    /** Pages back until the message is loaded, so a search hit or quote can scroll to it. Stops when the chat is left. */
     const ensureLoaded = useCallback(async (messageId: string): Promise<boolean> => {
+        const started = opening.current;
         let { messages, hasMore } = stateRef.current;
 
         for (let page = 0; page < MAX_JUMP_PAGES; page += 1) {
@@ -392,6 +365,10 @@ export function useChatThread(conversation: ChatConversation) {
 
             const result = await transport.listMessages(conversationId, { beforeId: oldest.id, limit: PAGE_SIZE });
 
+            // Another page would count as shown in the chat's next opening, which never displays it.
+            if (!started || opening.current !== started) {
+                return false;
+            }
             dispatch({ type: 'older-success', messages: result.messages, hasMore: result.hasMore });
             messages = result.messages;
             hasMore = result.hasMore;
@@ -449,6 +426,12 @@ export function useChatThread(conversation: ChatConversation) {
     return {
         ...state,
         retryLoad,
+        draftText: draft.text,
+        setDraftText,
+        replyTo: draft.replyTo,
+        setReplyTo,
+        isSending: draft.isSending,
+        sendFailure: draft.sendFailure,
         sendText,
         sendMessage,
         sendFile,

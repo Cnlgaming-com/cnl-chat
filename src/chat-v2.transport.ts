@@ -844,6 +844,9 @@ export class ChatV2Transport implements ChatTransport {
             throw new ChatTransportError('invalidInput', `Chat v2 can't send ${draft.kind} messages.`);
         }
 
+        // Also taken now: another user may be connected when the answer comes.
+        const me = this.requireMe();
+
         await this.startForStaff(scope);
 
         // A reply needs an existing conversation; the UI only offers it on a message in one.
@@ -857,10 +860,9 @@ export class ChatV2Transport implements ChatTransport {
                 attachmentIds: images.flatMap(image => (image.id ? [image.id] : [])),
                 ...(replyToId ? { replyToMessageId: replyToId } : {}),
             },
-        }, { write: true });
+        }, { write: true, isCurrent: () => this.isOwnScope(scope) });
         const result = this.unwrap(data.sendChatV2Message);
         const createdAt = new Date(result.sentAt).toISOString();
-        const me = this.requireMe();
         const message: ChatMessage = {
             id: result.messageId,
             clientId: draft.clientId,
@@ -881,6 +883,10 @@ export class ChatV2Transport implements ChatTransport {
             ...(result.kind === 'CONTENT_REMOVED' ? { deletedAt: createdAt } : {}),
         };
 
+        // It belongs to the user who sent it: the one connected since gets nothing of it.
+        if (!this.isOwnScope(scope)) {
+            return message;
+        }
         this.remember(message);
 
         scope.lastMessage = message;
@@ -1140,8 +1146,8 @@ export class ChatV2Transport implements ChatTransport {
 
     /**
      * Staff: marks the work on screen done for the whole team. A message the open chat hasn't shown
-     * yet fails with `staleState` and is loaded, so nothing is marked done unseen. Accepts the UI id
-     * or the backend id.
+     * yet fails with `staleState` and is loaded, so nothing is marked done unseen. So does a press whose
+     * session ended before Done was sent, with nothing sent or loaded. Accepts the UI id or the backend id.
      */
     async markDone(conversationId: string): Promise<ChatV2MarkDoneResult> {
         const scope = this.scopes.get(conversationId) ?? [...this.scopes.values()].find(item => item.remoteId === conversationId);
@@ -1151,11 +1157,17 @@ export class ChatV2Transport implements ChatTransport {
         }
 
         const { key, remoteId } = scope;
+        const { generation } = this;
+        const sessionEnded = () => new ChatTransportError('staleState', 'The chat session changed.');
         const view = this.viewOf(key);
         // As it is at the press: a message that arrives during the read below wasn't on screen either.
         const { isLoaded, completeTo } = view;
         const shown = new Set(view.shown);
-        const { messages, hasMore } = await this.fetchPage(scope, LIVE_PAGE);
+        const { messages, hasMore } = await this.fetchPage(scope, LIVE_PAGE).finally(() => {
+            if (generation !== this.generation) {
+                throw sessionEnded();
+            }
+        });
         const latest = messages.at(-1)?.sequence;
 
         if (!latest) {
@@ -1176,14 +1188,20 @@ export class ChatV2Transport implements ChatTransport {
                     expectedLatestMessageSequence: latest,
                     doneKey: toSendKey(`done-${remoteId}-${latest}`),
                 },
-            }, { write: true })).markChatV2Done);
+            }, { write: true, isCurrent: () => generation === this.generation })).markChatV2Done);
 
-            await this.refreshConversation(scope).catch(() => undefined);
+            if (generation === this.generation) {
+                await this.refreshConversation(scope).catch(() => undefined);
+            }
 
             return { kind: result.kind, done: result.done, changed: result.changed };
         }
         catch (error) {
-            if (getFailureReason(error) === 'staleState') {
+            // Only `isCurrent` cancels it: the next session must not send this one's Done.
+            if (isChatCancelled(error)) {
+                throw sessionEnded();
+            }
+            if (generation === this.generation && getFailureReason(error) === 'staleState') {
                 void this.refresh(key);
             }
             throw error;
@@ -2048,15 +2066,17 @@ export class ChatV2Transport implements ChatTransport {
     private async refreshMessage(key: string, messageId: string): Promise<void> {
         const scope = this.scopes.get(key);
         const generation = this.generation;
+        // Taken before the read: once the chat is left, its next opening loads newer copies itself.
+        const view = this.viewOf(key);
 
-        if (!scope?.remoteId || !this.viewOf(key).shown.has(messageId)) {
+        if (!scope?.remoteId || !view.shown.has(messageId)) {
             return;
         }
 
         try {
             const [message] = await this.fetchByIds(scope, [messageId]);
 
-            if (message && generation === this.generation) {
+            if (message && generation === this.generation && this.views.get(key) === view) {
                 this.remember(message);
                 this.emit({ type: 'message:updated', message });
             }

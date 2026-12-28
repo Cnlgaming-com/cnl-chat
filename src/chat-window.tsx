@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatComposerHandle } from './chat-composer.tsx';
 import type { ChatJumpTarget } from './chat-message-list.tsx';
 import type { ChatConversation, ChatMessage, ChatUser } from './chat.type.ts';
+import type { ChatImageDraft } from './use-image-drafts.ts';
 
 import { ChatComposer, describeImageFailure } from './chat-composer.tsx';
 import { ChatGroupHeading } from './chat-group-heading.tsx';
@@ -17,6 +18,9 @@ import { useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
 import { attachmentErrorValues, caseStaff, isInlineImage } from './chat.util.ts';
 import { useChatThread } from './use-chat-thread.ts';
+
+/** Failed photos already announced, by the state they failed in: a photo that fails again has a new one. */
+const announcedFailures = new WeakSet<ChatImageDraft>();
 
 const HEADER_BUTTON = 'text-(--cnl-chat-header-text)/80! hover:text-(--cnl-chat-header-text)! shrink-0';
 
@@ -106,8 +110,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const chatText = useChatText();
     const { text, locale } = chatText;
     const thread = useChatThread(conversation);
-    const { markRead, sendMessage, sendFile, addImages, cancelImage, retryImage, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
-    const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+    const { replyTo, setReplyTo, isSending, markRead, sendMessage, sendFile, addImages, cancelImage, retryImage, sendVoice, sendLocation, editMessage, deleteMessage, toggleReaction, ensureLoaded, retrySend, discardFailed, setTyping } = thread;
     const [editing, setEditing] = useState<ChatMessage | null>(null);
     const [deleting, setDeleting] = useState<ChatMessage | null>(null);
     const [isSharingLocation, setIsSharingLocation] = useState(false);
@@ -172,26 +175,23 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     useEffect(() => watchConversation(conversation.id), [watchConversation, conversation.id]);
 
     // A photo that fails after it was staged (wrong type, too big, upload failed, refused by the
-    // server) says so in a toast, once per failure. A retry that fails again toasts again, because
-    // the photo leaves "failed" while it retries.
-    const toastedFailures = useRef(new Set<string>());
+    // server) says so in a toast, once per failure. One that failed while the chat was closed doesn't:
+    // the tray shows it when the chat opens.
+    const openedId = useRef<string | undefined>(undefined);
 
     useEffect(() => {
+        const isOpening = openedId.current !== conversation.id;
+
+        openedId.current = conversation.id;
         for (const image of thread.images) {
-            if (image.status !== 'failed') {
-                toastedFailures.current.delete(image.key);
-            }
-            else if (!toastedFailures.current.has(image.key)) {
-                toastedFailures.current.add(image.key);
-                notify.error(`${image.name}: ${describeImageFailure(image, chatText, capabilities)}`);
-            }
-        }
-        for (const key of toastedFailures.current) {
-            if (!thread.images.some(image => image.key === key)) {
-                toastedFailures.current.delete(key);
+            if (image.status === 'failed' && !announcedFailures.has(image)) {
+                announcedFailures.add(image);
+                if (!isOpening) {
+                    notify.error(`${image.name}: ${describeImageFailure(image, chatText, capabilities)}`);
+                }
             }
         }
-    }, [thread.images, notify, chatText, capabilities]);
+    }, [conversation.id, thread.images, notify, chatText, capabilities]);
 
     const markReadIfVisible = useCallback(() => {
         if (isAtBottomRef.current && document.visibilityState === 'visible') {
@@ -220,6 +220,10 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
     const showError = useCallback(() => notify.error(text('genericError')), [notify, text]);
 
     const handleFiles = useCallback((files: File[]) => {
+        if (isSending) {
+            return;
+        }
+
         const limitValues = attachmentErrorValues(capabilities, locale);
         // Photos wait in the composer and go out with the next message (which carries the quote).
         const photos = capabilities.images ? files.filter(file => isInlineImage(file.type)) : [];
@@ -237,7 +241,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
         if (others.length > 0) {
             setReplyTo(null);
         }
-    }, [addImages, capabilities, locale, notify, replyTo, sendFile, text]);
+    }, [addImages, capabilities, isSending, locale, notify, replyTo, sendFile, setReplyTo, text]);
 
     const handleJump = useCallback(async (messageId: string) => {
         if (await ensureLoaded(messageId).catch(() => false)) {
@@ -270,10 +274,8 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
             setReplyTo(message);
             composerRef.current?.focus();
         },
-        onEdit: (message: ChatMessage) => {
-            setReplyTo(null);
-            setEditing(message);
-        },
+        // The draft and its quote wait until the edit is over.
+        onEdit: setEditing,
         onDelete: setDeleting,
         onCopy: (message: ChatMessage) => {
             void navigator.clipboard?.writeText(message.text).then(() => notify.success(text('copied')), showError);
@@ -284,7 +286,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
         onRetry: retrySend,
         onDiscard: discardFailed,
         onJump: (messageId: string) => void handleJump(messageId),
-    }), [notify, text, showError, toggleReaction, retrySend, discardFailed, handleJump]);
+    }), [notify, text, showError, setReplyTo, toggleReaction, retrySend, discardFailed, handleJump]);
 
     const handleBottomChange = useCallback((isAtBottom: boolean) => {
         isAtBottomRef.current = isAtBottom;
@@ -304,7 +306,7 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
             onDragOver={(event) => {
                 if (event.dataTransfer.types.includes('Files')) {
                     event.preventDefault();
-                    setIsDraggingFile(true);
+                    setIsDraggingFile(!isSending);
                 }
             }}
             onDragLeave={(event) => {
@@ -468,21 +470,18 @@ export function ChatWindow({ conversation, autoFocus, onBack, headerActions, cla
                 editing={editing}
                 isDisabled={thread.status !== 'ready'}
                 {...(autoFocus ? { autoFocus } : {})}
-                onSendText={(value) => {
-                    if (sendMessage(value, replyTo ?? undefined)) {
-                        setReplyTo(null);
-                    }
-                }}
+                draftText={thread.draftText}
+                onDraftText={thread.setDraftText}
+                isSending={isSending}
+                sendFailure={thread.sendFailure}
+                onSendText={value => sendMessage(value, replyTo ?? undefined)}
                 onSaveEdit={(value) => {
                     if (editing && value !== editing.text) {
                         editMessage(editing.id, value).catch(showError);
                     }
                     setEditing(null);
                 }}
-                onCancelContext={() => {
-                    setReplyTo(null);
-                    setEditing(null);
-                }}
+                onCancelContext={() => (editing ? setEditing(null) : setReplyTo(null))}
                 onFiles={handleFiles}
                 onVoice={({ blob, durationSec }) => {
                     sendVoice(blob, durationSec, replyTo ?? undefined);

@@ -1,4 +1,4 @@
-import type { ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage, ChatReaction, ChatUser } from './chat.type.ts';
+import type { ChatAttachment, ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage, ChatReaction, ChatUser } from './chat.type.ts';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -283,6 +283,29 @@ export function filterConversations(
             || conversation.title.toLowerCase().includes(needle)
             || (conversation.orderCode ?? '').toLowerCase().includes(needle);
     });
+}
+
+/** Identifies one message to send. A retry reuses it, so the backend saves the message once. */
+export function createClientId(): string {
+    return `local-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** A message's images (or its one file or voice clip), in order. */
+export function attachmentsOf(message: Pick<ChatMessage, 'attachment' | 'attachments'>): ChatAttachment[] {
+    return message.attachments?.length ? message.attachments : message.attachment ? [message.attachment] : [];
+}
+
+/** Without a server URL the local preview is the only way to show what was sent. `previews` are in the order sent. */
+export function withLocalPreviews(message: ChatMessage, previews: string[]): ChatMessage {
+    const withPreview = (attachment: ChatAttachment, index: number): ChatAttachment => (attachment.url || !previews[index]
+        ? attachment
+        : { ...attachment, url: previews[index], isProtected: false });
+
+    return {
+        ...message,
+        ...(message.attachment ? { attachment: withPreview(message.attachment, 0) } : {}),
+        ...(message.attachments ? { attachments: message.attachments.map(withPreview) } : {}),
+    };
 }
 
 /** How many people reacted with this emoji. */

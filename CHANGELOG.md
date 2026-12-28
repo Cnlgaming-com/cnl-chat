@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.23 - 2026-12-28
+
+- **Leaving a chat keeps the unsent message.** The text, the quote and the photos are still in the
+  message box when the chat is opened again, and photos go on uploading meanwhile. Before, leaving
+  emptied the box and cancelled the uploads. Unsent messages are gone after a page reload, a logout or
+  a switch to another account. Cancelling an edit brings the unsent text back too.
+- **A message with photos shows in the chat once it is saved.** Until then it stays in the message box,
+  which is locked while it sends, also when the chat is left and opened again. If sending fails, nothing
+  is lost: the reason shows above the box and Send tries again without sending it twice. Expired photos
+  are marked in the box, each with Retry and Remove. Messages without photos show at once, as before.
+- **`markDone` no longer counts messages that an earlier look at the chat was still loading.** A jump
+  to a quoted message or search result stops when the chat is left, so the messages it would have
+  loaded aren't taken as seen when the chat is opened again.
+- **A Done pressed before an account switch is never sent for the next account.** When the session
+  changes before it is sent, it fails with `staleState` and nothing is marked done.
+- **A slow, older answer no longer undoes a reaction** in a chat that was left and opened again.
+- **The answer to a message sent just before an account switch** no longer changes the next account's
+  chat list or reloads its chats.
+
 ## 0.7.22 - 2026-12-27
 
 - **`markDone` no longer completes a message the agent hasn't seen.** It checked only for messages saved
