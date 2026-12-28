@@ -36,6 +36,15 @@ backend).
 - The staff signal carries `doneAt`, so when a colleague marks a chat done every open list shows the saved
   time at once. `capabilities.staffAlerts` includes `capabilities.doneAt`.
 
+## 0.7.22 - 2026-12-27
+
+- **`markDone` no longer completes a message the agent hasn't seen.** It checked only for messages saved
+  after its own read, so one that was saved but not yet on screen was marked done too. It now fails with
+  `staleState` when the newest messages include any the open chat hadn't shown at the press, also one
+  behind the agent's own reply, and loads them.
+- **A chat reloads every message it missed.** Catching up stopped at the agent's own reply, or after 300
+  messages, and left a hole. A chat opened again no longer counts messages from its previous opening as shown.
+
 ## 0.7.21 - 2026-12-27
 
 - **Staff conversations carry `doneAt`**, when the chat was marked done, so every agent can see the
