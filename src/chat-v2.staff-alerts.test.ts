@@ -1069,6 +1069,59 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(backend.count('MarkChatV2Read')).toBe(2);
         });
 
+        it('a read waits for the connection too: a snapshot during the outage does not end the wait', async () => {
+            fill(5);
+            await start();
+            await load();
+            backend.override.set('MarkChatV2Read', ({ input }) => {
+                backend.notices.set('003', { ...backend.notices.get('003')!, count: 0, version: 99 });
+
+                return ok('markChatV2Read', { lastReadSequence: input['sequence'] });
+            });
+            ws.options!.on!.closed!({});
+            await minutes(3);
+            expect(backend.count(ALERTS)).toBeGreaterThan(1);
+            backend.write('003', 'Still there?');
+
+            const read = transport.markRead(rowOf('003').id, { id: 'm', createdAt: 0, sequence: 's9999' } as never);
+
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(backend.count('MarkChatV2Read')).toBe(0);
+            ws.send({ kind: 'LISTENER_READY' });
+            await vi.advanceTimersByTimeAsync(4000);
+            await read;
+            expect(arrivals).toMatchObject([{ conversationId: '003', toast: true, chime: true }]);
+        });
+
+        it('a read that the end of the session cancelled fails, so it is tried again', async () => {
+            fill(5);
+            await start();
+            await load();
+            ws.options!.on!.closed!({});
+
+            const read = transport.markRead(rowOf('003').id, { id: 'm', createdAt: 0, sequence: 's9999' } as never);
+            const failure = expect(read).rejects.toThrow();
+
+            transport.disconnect();
+            await failure;
+            expect(backend.count('MarkChatV2Read')).toBe(0);
+        });
+
+        it('an old socket that closes late does not hold up the reads of the next connection', async () => {
+            fill(5);
+            await start();
+            await load();
+
+            const old = ws.options!;
+
+            transport.disconnect();
+            await start();
+            old.on!.closed!({});
+            backend.override.set('MarkChatV2Read', ({ input }) => ok('markChatV2Read', { lastReadSequence: input['sequence'] }));
+            await transport.markRead(rowOf('003').id, { id: 'm', createdAt: 0, sequence: 's9999' } as never);
+            expect(backend.count('MarkChatV2Read')).toBe(1);
+        });
+
         it('a read waits only so long for a server that does not answer', async () => {
             fill(5);
             await start();
@@ -1326,6 +1379,29 @@ describe('ChatV2Transport with staffAlerts', () => {
             await vi.advanceTimersByTimeAsync(5000);
             expect(backend.count('GetChatV2MessagesWithReactions')).toBe(1);
             expect(events).toContainEqual({ type: 'message:new', message: expect.objectContaining({ conversationId: open.id, text: 'Second' }) });
+
+            arrivals.length = 0;
+
+            // The notice was lost with it: announced before the chat shows, and so reads, the message.
+            const { inbox } = backend.write('003', 'Nobody told');
+
+            events.length = 0;
+            ws.send(inbox);
+            transport.staffAlerts!.onArrival(() => expect(events.some(event => event.type === 'message:new')).toBe(false));
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(arrivals).toMatchObject([{ conversationId: '003', preview: 'Nobody told', chime: true }]);
+            expect(events).toContainEqual({ type: 'message:new', message: expect.objectContaining({ text: 'Nobody told' }) });
+
+            // A slow answer to the normal refetch is not asked for twice.
+            const release = backend.hold('GetChatV2MessagesWithReactions');
+
+            backend.calls.length = 0;
+            ws.send(backend.write('003', 'Slow').inbox);
+            thread().sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: '003' } } });
+            await vi.advanceTimersByTimeAsync(5000);
+            release();
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(1);
 
             // Not for a chat that was left.
             ws.send(backend.write('003', 'Third').inbox);

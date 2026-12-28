@@ -1074,7 +1074,8 @@ export class ChatV2Transport implements ChatTransport {
         // An open chat reads by itself. What came while the connection was down is announced first.
         await this.alertSync.catchUp();
         if (generation !== this.generation) {
-            return;
+            // Not silently: the chat would take the message for read, also once the same agent is back.
+            throw new ChatTransportError('temporary', 'The session ended before the message was marked read.');
         }
         // "Read up to this sequence" is set-style: repeating it is safe, so a busy answer is retried.
         await this.request(MARK_READ, {
@@ -2834,19 +2835,26 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     private getWs(): ChatV2WsClient {
-        this.ws ??= this.createWsClient({
+        if (this.ws) {
+            return this.ws;
+        }
+
+        const ws = this.createWsClient({
             url: this.options.graphqlWsUrl,
             connectionParams: { chatV2Audience: this.audience },
             lazy: true,
             retryAttempts: Number.POSITIVE_INFINITY,
-            on: { closed: () => this.alertSync.lost() },
+            // An old one can close late, when the next is connected already.
+            on: { closed: () => this.ws === ws && this.alertSync.lost() },
             // Full jitter, so a backend restart doesn't bring every client back at the same moment.
             retryWait: retries => new Promise(resolve => setTimeout(resolve, jitteredWait(retries))),
             // 4403 is an Origin allowlist problem: retrying can't fix it.
             shouldRetry: event => !isCloseCode(event, ORIGIN_REFUSED),
         });
 
-        return this.ws;
+        this.ws = ws;
+
+        return ws;
     }
 
     private ensureLive(scope: Scope): void {
@@ -3207,8 +3215,12 @@ export class ChatV2Transport implements ChatTransport {
         }
         this.threadChecks.set(key, setTimeout(() => {
             this.threadChecks.delete(key);
-            if (isBehind()) {
-                void this.refresh(key);
+            if (this.refreshing.get(key)?.running) {
+                this.checkThread(scope);
+            }
+            else if (isBehind()) {
+                // Its notice can be lost as well, and once shown the message is read: the alerts come first.
+                void this.alertSync.refresh().then(() => isBehind() ? this.refresh(key) : undefined);
             }
         }, THREAD_CHECK_MS));
     }

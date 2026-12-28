@@ -77,6 +77,8 @@ export class StaffAlertSync {
     private waiters: Array<() => void> = [];
     /** Signals were lost and no snapshot asked since has told them. A new object for every loss. */
     private loss: object | null = null;
+    /** Down until `live`: what a snapshot tells meanwhile can't be all. */
+    private isDown = false;
     private readonly catchUpWaiters = new Set<() => void>();
     /** Start times of conversation reads still running: their rows can be older than a snapshot taken meanwhile. */
     private readonly reads = new Set<{ startedAt: number }>();
@@ -113,6 +115,7 @@ export class StaffAlertSync {
         this.reads.clear();
         this.earliestRead = undefined;
         this.release();
+        this.isDown = false;
         this.caughtUp();
     }
 
@@ -121,6 +124,7 @@ export class StaffAlertSync {
         if (isBack) {
             this.lost();
         }
+        this.isDown = false;
         this.plan(isBack ? Math.random() * RECONNECT_SPREAD_MS : 0);
     }
 
@@ -129,6 +133,7 @@ export class StaffAlertSync {
         // Before the first snapshot nothing counts as new.
         if (this.completedAt !== undefined) {
             this.loss = {};
+            this.isDown = true;
         }
     }
 
@@ -252,7 +257,7 @@ export class StaffAlertSync {
             this.failures = 0;
             this.blockedUntil = 0;
             this.completedAt = Date.now();
-            if (loss === this.loss) {
+            if (loss === this.loss && !this.isDown) {
                 this.caughtUp();
             }
             wait = CHECK_MIN_MS + Math.random() * CHECK_SPREAD_MS;
