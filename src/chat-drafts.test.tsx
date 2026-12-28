@@ -10,6 +10,7 @@ import type { ChatAttachment, ChatEvent, ChatEventListener, ChatMessage, ChatMes
 
 import { API, conversation, deferred, FakeBackend, FakeWs, flush, graphqlError, holdNext, ok, remoteMessage } from '../test/chat-v2-backend.ts';
 import { ChatBox } from './chat-box.tsx';
+import { ChatDraftStore } from './chat-drafts.ts';
 import { createMockChatTransport } from './chat-mock.transport.ts';
 import { ChatProvider, useChat } from './chat-provider.tsx';
 import { CHAT_COPY } from './chat-text.ts';
@@ -806,6 +807,82 @@ describe('the composer\'s draft', () => {
             expect(tray()).toEqual([]);
         });
 
+        /** The answer to a send got lost, but the server had saved the message. */
+        async function loseAnswer(names = ['a.jpg']) {
+            const app = mountApp(transport);
+            const send = await sendWithPhotos(app, 'look', names);
+            const { clientId: _clientId, ...message } = savedMessage(send.draft);
+
+            return { app, send, message };
+        }
+
+        it('S17 empties the composer when the message shows in the chat after its answer was lost', async () => {
+            const { app, send, message } = await loseAnswer();
+
+            await send.fail(new ChatTransportError('temporary'));
+            expect(trayStates()).toEqual(['uploaded']);
+            emit({ type: 'message:new', message });
+
+            expect(log().getAllByText('look')).toHaveLength(1);
+            expect(composer().value).toBe('');
+            expect(tray()).toEqual([]);
+            expect(alerts()).toEqual([]);
+            expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+            expect(transport.discardAttachment).not.toHaveBeenCalled();
+        });
+
+        it('S17 does so when the message came before the send failed', async () => {
+            const { app, send, message } = await loseAnswer();
+
+            emit({ type: 'message:new', message });
+            expectLocked();
+            await send.fail(new ChatTransportError('temporary'));
+
+            expect(composer().value).toBe('');
+            expect(tray()).toEqual([]);
+            expect(alerts()).toEqual([]);
+            expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+        });
+
+        it('S17 does so when the chat is opened again after the send failed', async () => {
+            const { app, send, message } = await loseAnswer();
+
+            app.leave();
+            await send.fail(new ChatTransportError('temporary'));
+            saved.push(message as ChatMessage);
+            await app.open();
+
+            await waitFor(() => expect(tray()).toEqual([]));
+            expect(composer().value).toBe('');
+            expect(log().getAllByText('look')).toHaveLength(1);
+        });
+
+        it('S18 keeps what was changed after the failed send, without the photos already sent', async () => {
+            const { send, message } = await loseAnswer();
+
+            await send.fail(new ChatTransportError('temporary'));
+            type('look here');
+            await addUploaded('b.jpg');
+            emit({ type: 'message:new', message });
+
+            expect(composer().value).toBe('look here');
+            expect(tray()).toHaveLength(1);
+            pressSend();
+            await waitFor(() => expect(sends).toHaveLength(2));
+            expect(sends[1]!.draft.attachments).toEqual([expect.objectContaining({ id: 'att-b.jpg' })]);
+            expect(sends[1]!.draft.clientId).not.toBe(send.draft.clientId);
+        });
+
+        it('S19 keeps a failed message when another one with the same text arrives', async () => {
+            const { send, message } = await loseAnswer();
+
+            await send.fail(new ChatTransportError('temporary'));
+            emit({ type: 'message:new', message: { ...message, attachment: uploaded('att-x', 'x.jpg'), attachments: [uploaded('att-x', 'x.jpg')] } });
+
+            expect(composer().value).toBe('look');
+            expect(trayStates()).toEqual(['uploaded']);
+        });
+
         it('S11 still shows a text-only message at once, with Retry and Discard when it fails', async () => {
             const app = mountApp(transport);
 
@@ -913,6 +990,24 @@ describe('the composer\'s draft', () => {
             expect(screen.queryByText(new RegExp(CHAT_COPY.notSent))).toBeNull();
             expect(log().getAllByText('look')).toHaveLength(1);
         });
+    });
+
+    it('S20 changes nothing in a draft whose message is on its way', async () => {
+        const drafts = new ChatDraftStore(transport);
+
+        drafts.addImages('chat', [photo('a.jpg')], transport.capabilities);
+        await waitFor(() => expect(uploads).toHaveLength(1));
+        await uploads[0]!.finish('att-a.jpg');
+        drafts.setText('chat', 'look');
+        expect(drafts.sendWithImages('chat', 'look', null, vi.fn())).toBe(true);
+
+        const sending = drafts.get('chat');
+
+        drafts.setText('chat', 'other');
+        drafts.setReplyTo('chat', { id: 'quoted' } as ChatMessage);
+        drafts.cancelImage('chat', sending.images[0]!.key);
+        drafts.addImages('chat', [photo('b.jpg')], transport.capabilities);
+        expect(drafts.get('chat')).toBe(sending);
     });
 
     describe('when the account changes', () => {

@@ -42,7 +42,7 @@ interface Draft {
     /** The files behind `state.images`, by key. */
     entries: Map<string, DraftEntry>;
     /** The last message tried. The same content goes out under the same client id. */
-    lastSend?: { content: string; clientId: string };
+    lastSend?: { content: string; clientId: string; text: string; replyToId: string | undefined; onSaved: (message: ChatMessage) => void };
 }
 
 const EMPTY: ChatDraftState = { text: '', replyTo: null, images: [], isSending: false };
@@ -189,7 +189,7 @@ export class ChatDraftStore {
         // The answer to the last try may be what got lost: the same key makes the backend replay it. It
         // refuses that key with other content.
         if (draft.lastSend?.content !== content) {
-            draft.lastSend = { content, clientId: createClientId() };
+            draft.lastSend = { content, clientId: createClientId(), text: trimmed, replyToId: replyTo?.id, onSaved };
         }
         void this.send(conversationId, draft, {
             clientId: draft.lastSend.clientId,
@@ -203,6 +203,41 @@ export class ChatDraftStore {
         }, onSaved);
 
         return true;
+    }
+
+    /**
+     * Finds a message with photos that was saved although its answer got lost, among the chat's messages.
+     * An uploaded photo belongs to one message only, so its id tells. What was changed since stays.
+     */
+    settleSent(conversationId: string, messages: ChatMessage[]): void {
+        const draft = this.drafts.get(conversationId);
+
+        // While it is on its way, its own answer settles it.
+        if (!draft?.lastSend || draft.state.isSending) {
+            return;
+        }
+
+        const { lastSend, state } = draft;
+        const ids = new Set(state.images.flatMap(({ attachment }) => (attachment?.id ? [attachment.id] : [])));
+        const saved = ids.size > 0
+            ? messages.find(message => message.delivery === 'sent' && attachmentsOf(message).some(({ id }) => id && ids.has(id)))
+            : undefined;
+
+        if (!saved) {
+            return;
+        }
+
+        const sentIds = new Set(attachmentsOf(saved).map(({ id }) => id));
+        const isSent = ({ attachment }: ChatImageDraft) => !!attachment?.id && sentIds.has(attachment.id);
+        const isUnchanged = state.text.trim() === lastSend.text && state.replyTo?.id === lastSend.replyToId;
+
+        delete draft.lastSend;
+        state.images.filter(isSent).forEach((image) => {
+            draft.entries.delete(image.key);
+            URL.revokeObjectURL(image.previewUrl);
+        });
+        this.edit(conversationId, { images: state.images.filter(image => !isSent(image)), ...(isUnchanged ? { text: '', replyTo: null } : {}) });
+        this.reportSaved(lastSend.onSaved, saved);
     }
 
     /** Forgets every draft: the account is gone. The store can be used again. */
@@ -307,6 +342,10 @@ export class ChatDraftStore {
         threads.forEach((show, index) => show(shown, index === 0 ? images.filter(isKept).map(image => image.previewUrl) : []));
         this.notify(conversationId);
         images.filter(image => !isKept(image)).forEach(image => URL.revokeObjectURL(image.previewUrl));
+        this.reportSaved(onSaved, saved);
+    }
+
+    private reportSaved(onSaved: (message: ChatMessage) => void, saved: ChatMessage): void {
         try {
             onSaved(saved);
         }

@@ -9,7 +9,8 @@
 - **A message with photos shows in the chat once it is saved.** Until then it stays in the message box,
   which is locked while it sends, also when the chat is left and opened again. If sending fails, nothing
   is lost: the reason shows above the box and Send tries again without sending it twice. Expired photos
-  are marked in the box, each with Retry and Remove. Messages without photos show at once, as before.
+  are marked in the box, each with Retry and Remove. If only the answer got lost and the message shows in
+  the chat, the box empties by itself. Messages without photos show at once, as before.
 - **`markDone` no longer counts messages that an earlier look at the chat was still loading.** A jump
   to a quoted message or search result stops when the chat is left, so the messages it would have
   loaded aren't taken as seen when the chat is opened again.

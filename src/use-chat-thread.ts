@@ -151,6 +151,9 @@ export function useChatThread(conversation: ChatConversation) {
         dispatch({ type: 'upsert', message });
     }), [drafts, conversationId]);
 
+    // Its answer may get lost while the message itself arrives here: then it is sent, not failed.
+    useEffect(() => drafts.settleSent(conversationId, state.messages), [drafts, conversationId, draft, state.messages]);
+
     const enqueue = useCallback((optimistic: ChatMessage, run: () => Promise<ChatMessage>) => {
         const clientId = optimistic.clientId!;
         const job = async () => {

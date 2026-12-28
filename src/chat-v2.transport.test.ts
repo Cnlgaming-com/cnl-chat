@@ -2550,6 +2550,25 @@ describe('ChatV2Transport for staff', () => {
                 expect(backend.calls.map(call => call.operationName)).toEqual([]);
             });
 
+            it('C1 loads nothing for the next agent when the check finds a message not shown', async () => {
+                await transport.listMessages(CHAT);
+                saved = [...saved, remoteMessage('m9', '01M6J7ZHW00000000000000009')];
+
+                const check = holdNext(backend, 'GetChatV2Messages');
+                const pressed = press();
+
+                await check.arrived;
+                transport.disconnect();
+                await transport.connect(OTHER);
+                await flush();
+                backend.calls.length = 0;
+                check.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(backend.calls.map(call => call.operationName)).toEqual([]);
+            });
+
             it('C2 refuses, sending nothing, when the next agent already has the chat open', async () => {
                 const { check, pressed } = await pressDone();
 
