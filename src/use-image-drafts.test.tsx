@@ -154,9 +154,12 @@ describe('photos in the composer', () => {
 
         act(() => void result.current.sendMessage('look'));
 
-        expect(result.current.images).toEqual([]);
-        await waitFor(() => expect(result.current.messages.at(-1)?.delivery).toBe('sent'));
+        // Until the server confirms, the photos stay in the tray and there is no bubble.
+        expect(result.current.images).toHaveLength(2);
+        expect(result.current.messages).toHaveLength(before);
+        await waitFor(() => expect(result.current.images).toEqual([]));
         expect(result.current.messages).toHaveLength(before + 1);
+        expect(result.current.messages.at(-1)?.delivery).toBe('sent');
         expect(send).toHaveBeenCalledTimes(1);
         expect(send.mock.calls[0]?.[0]).toMatchObject({ kind: 'image', text: 'look', attachments: [{ id: 'att-1' }, { id: 'att-2' }] });
         expect(result.current.messages.at(-1)?.attachments?.map(item => item.id)).toEqual(['att-1', 'att-2']);
