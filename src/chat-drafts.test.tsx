@@ -1204,6 +1204,80 @@ describe('the composer\'s draft', () => {
         });
     });
 
+    describe('the record of a photo message that was sent', () => {
+        let drafts: ChatDraftStore;
+        let onSaved: ReturnType<typeof vi.fn<(message: ChatMessage) => void>>;
+
+        const records = () => (drafts as unknown as { attempts: Map<string, unknown[]> }).attempts.get('chat')?.length ?? 0;
+        const remove = (index = 0) => drafts.cancelImage('chat', drafts.get('chat').images[index]!.key);
+
+        async function add(name: string, id?: string) {
+            const count = uploads.length;
+
+            drafts.addImages('chat', [photo(name)], transport.capabilities);
+            await waitFor(() => expect(uploads).toHaveLength(count + 1));
+            await uploads[count]!.finish(id ?? `att-${name}`);
+        }
+
+        function send() {
+            expect(drafts.sendWithImages('chat', 'look', null, onSaved)).toBe(true);
+
+            return sends.at(-1)!;
+        }
+
+        beforeEach(() => {
+            drafts = new ChatDraftStore(transport);
+            onSaved = vi.fn();
+        });
+
+        it('is gone once the last photo of a refused message is removed', async () => {
+            await add('a.jpg');
+            await add('b.jpg');
+            await send().fail(new ChatTransportError('rateLimited'));
+            remove();
+            expect(records()).toBe(1);
+            remove();
+
+            expect(records()).toBe(0);
+        });
+
+        it('is gone without photo ids, as nothing could find it, also after a lost answer or another send', async () => {
+            vi.mocked(transport.uploadAttachment).mockImplementation(async (_id, file) => ({ url: `https://cdn.test/${file.name}`, name: file.name, size: 10, mimeType: 'image/jpeg' }));
+            const addWithoutId = async (name: string) => {
+                drafts.addImages('chat', [photo(name)], transport.capabilities);
+                await waitFor(() => expect(drafts.get('chat').images.at(-1)?.status).toBe('uploaded'));
+            };
+
+            await addWithoutId('a.jpg');
+            await send().fail(new ChatTransportError('temporary'));
+            await addWithoutId('b.jpg');
+            await send().confirm();
+            expect(records()).toBe(0);
+
+            await addWithoutId('c.jpg');
+            await send().fail(new ChatTransportError('temporary'));
+            remove();
+            expect(records()).toBe(0);
+        });
+
+        it('stays while the message may be saved, also when a later try was refused, and is reported once', async () => {
+            await add('a.jpg');
+            await send().fail(new ChatTransportError('temporary'));
+
+            const last = send();
+
+            await last.fail(new ChatTransportError('rateLimited'));
+            remove();
+            expect(records()).toBe(1);
+            const message = savedMessage(last.draft);
+
+            drafts.settleSent('chat', [message]);
+            drafts.settleSent('chat', [message]);
+            expect(onSaved).toHaveBeenCalledTimes(1);
+            expect(records()).toBe(0);
+        });
+    });
+
     it('S20 changes nothing in a draft whose message is on its way', async () => {
         const drafts = new ChatDraftStore(transport);
 
@@ -1660,6 +1734,33 @@ describe('Done after a photo message was confirmed in a chat opened again (Chat 
         await act(flush);
         expect(log().getAllByText('one more thing')).toHaveLength(1);
         expect(await pressDone()).toBe('done');
+    });
+
+    it('shows a text once, as sent, when its answer got lost and the refetch brings it first', async () => {
+        const app = mountApp(transport, AGENT);
+        const answer = backend.handlers.get('SendChatV2Message')!;
+
+        await app.open();
+        await act(flush);
+        backend.on('SendChatV2Message', (call) => {
+            if (backend.count('SendChatV2Message') === 1) {
+                answer(call);
+                throw new TypeError('Failed to fetch');
+            }
+
+            return ok('sendChatV2Message', { kind: 'REPLAYED', messageId: 'm-9', conversationId: 'conv-1', sequence: 'seq-9', sentAt: '2026-11-27T03:05:00.000Z' });
+        });
+        type('look');
+        pressSend();
+        await act(async () => {
+            ws.active.find(({ payload }) => payload.variables?.['input'])!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: 'conv-1', sequence: 'seq-9' } } });
+            await flush();
+        });
+
+        expect(log().getAllByText('look')).toHaveLength(1);
+        expect(screen.queryByText(new RegExp(CHAT_COPY.notSent))).toBeNull();
+        expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+        expect(backend.count('SendChatV2Message')).toBe(2);
     });
 
     describe('another agent signs in with the chat open', () => {

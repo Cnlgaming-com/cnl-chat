@@ -44,8 +44,10 @@ interface Draft {
 }
 
 /**
- * A message with photos that was sent, until it is known to be saved. Kept apart from the draft, which
- * may have changed since: an answer can get lost although the message was saved.
+ * A message with photos that was sent, until it is known to be saved or none of its photos are in the
+ * tray any more. Kept apart from the draft, which may have changed since: an answer can get lost although
+ * the message was saved. So one that may be saved is kept without its photos too, to be reported once
+ * it shows up.
  */
 interface Attempt {
     /** The same content goes out under the same client id. */
@@ -53,6 +55,10 @@ interface Attempt {
     clientId: string;
     /** The tray's key of each photo, by the attachment id it was sent with. */
     photos: Map<string, string>;
+    /** The tray's keys of all its photos, also those the server gave no id. */
+    keys: string[];
+    /** A try ended without the server refusing it. A later refusal doesn't take that back. */
+    mayBeSaved: boolean;
     onSaved: (message: ChatMessage) => void;
 }
 
@@ -171,6 +177,7 @@ export class ChatDraftStore {
         const entry = entries.get(key);
 
         entries.delete(key);
+        this.forgetAttempts(conversationId);
         URL.revokeObjectURL(image.previewUrl);
         entry?.controller?.abort();
         if (image.status === 'uploaded') {
@@ -209,7 +216,7 @@ export class ChatDraftStore {
         // The answer to an earlier try may be what got lost: the same key makes the backend replay it. It
         // refuses that key with other content.
         const attempt = attempts.find(item => item.content === content)
-            ?? { content, clientId: createClientId(), photos: new Map(draft.state.images.flatMap(({ key, attachment }) => (attachment?.id ? [[attachment.id, key]] : []))), onSaved };
+            ?? { content, clientId: createClientId(), photos: new Map(draft.state.images.flatMap(({ key, attachment }) => (attachment?.id ? [[attachment.id, key]] : []))), keys: draft.state.images.map(({ key }) => key), mayBeSaved: false, onSaved };
 
         attempt.onSaved = onSaved;
         this.attempts.set(conversationId, [...attempts.filter(item => item !== attempt), attempt]);
@@ -331,8 +338,11 @@ export class ChatDraftStore {
             saved = await this.transport.sendMessage(message);
         }
         catch (error) {
+            const reason = getFailureReason(error) ?? 'temporary';
+
+            attempt.mayBeSaved ||= reason === 'temporary';
             if (this.isCurrent(conversationId, draft)) {
-                this.failSend(conversationId, draft, getFailureReason(error) ?? 'temporary');
+                this.failSend(conversationId, draft, reason);
             }
 
             return;
@@ -343,6 +353,7 @@ export class ChatDraftStore {
 
         this.takeAttempts(conversationId, saved, attempt);
         this.drafts.delete(conversationId);
+        this.forgetAttempts(conversationId);
         this.show(conversationId, { ...saved, clientId: message.clientId }, images, images.map(image => image.previewUrl));
         this.reportSaved(attempt, saved);
     }
@@ -354,7 +365,24 @@ export class ChatDraftStore {
     private takeAttempts(conversationId: string, saved: ChatMessage, answered?: Attempt): Attempt[] {
         const attempts = this.attempts.get(conversationId) ?? [];
         const isTaken = (attempt: Attempt) => attempt === answered || attachmentsOf(saved).some(({ id }) => !!id && attempt.photos.has(id));
-        const left = attempts.filter(attempt => !isTaken(attempt));
+
+        this.keepAttempts(conversationId, attempt => !isTaken(attempt));
+
+        return attempts.filter(isTaken);
+    }
+
+    /**
+     * Forgets the tries with no photo left in the tray: they can't be sent again. Not one that may be
+     * saved: `settleSent` finds it by its photos' ids and reports it, so without ids it goes too.
+     */
+    private forgetAttempts(conversationId: string): void {
+        const { images } = this.get(conversationId);
+
+        this.keepAttempts(conversationId, ({ keys, photos, mayBeSaved }) => (mayBeSaved && photos.size > 0) || images.some(image => keys.includes(image.key)));
+    }
+
+    private keepAttempts(conversationId: string, isKept: (attempt: Attempt) => boolean): void {
+        const left = (this.attempts.get(conversationId) ?? []).filter(isKept);
 
         if (left.length > 0) {
             this.attempts.set(conversationId, left);
@@ -362,8 +390,6 @@ export class ChatDraftStore {
         else {
             this.attempts.delete(conversationId);
         }
-
-        return attempts.filter(isTaken);
     }
 
     private settle(conversationId: string, attempts: Attempt[], saved: ChatMessage): void {
@@ -390,6 +416,7 @@ export class ChatDraftStore {
         }
         if (images.some(isSent)) {
             this.edit(conversationId, { images: images.filter(image => !isSent(image)), ...(isUnchanged ? { text: '', replyTo: null } : {}) });
+            this.forgetAttempts(conversationId);
         }
         this.show(conversationId, saved, images.filter(isSent), sent.map(({ image }) => image?.previewUrl));
         this.reportSaved(attempts.at(-1)!, saved);

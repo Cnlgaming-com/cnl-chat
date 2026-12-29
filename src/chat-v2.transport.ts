@@ -24,7 +24,6 @@ import type {
 import type {
     ChatV2Audience,
     ChatV2AuthorKind,
-    ChatV2Capabilities,
     ChatV2Conversation,
     ChatV2DoneResultKind,
     ChatV2Message,
@@ -120,6 +119,16 @@ const PREVIEW_PAGE = 5;
 const PREVIEW_CONCURRENCY = 4;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30_000;
+/** One try of a chat request fails when it has no full answer after this long. */
+export const REQUEST_TIMEOUT_MS = 30_000;
+/** The same for the one repeat of a send that got no answer. */
+const SEND_REPEAT_TIMEOUT_MS = 10_000;
+/** Times to look again, on its own, for what the backend supports after a look failed for a passing reason. */
+const CAPABILITY_RETRIES = 3;
+/** The longest wait before the first of them. Each later one waits about twice as long. */
+const CAPABILITY_RETRY_BASE_MS = 10_000;
+/** An image upload fails after this long without progress. A slow one that keeps moving goes on. */
+export const UPLOAD_IDLE_TIMEOUT_MS = 60_000;
 /** After `QUOTA_EXCEEDED` a language save waits this long before it may be sent again. */
 const LOCALE_QUOTA_WAIT_MS = 60_000;
 /** Tries for one image's bytes when the server answers 503 (busy): the first plus two retries. */
@@ -130,9 +139,12 @@ const MIME_BY_FORMAT: Record<string, string> = { JPEG: 'image/jpeg', PNG: 'image
 /** `chatV2MessagesByIds` takes at most this many ids. */
 const BY_IDS_MAX = 50;
 
-/** What changes when a message is updated in place (a reaction), to tell a refetch it changed. */
-function updateKey(message: ChatMessage): string {
-    return JSON.stringify(message.reactions.map(reaction => [reaction.emoji, reaction.count, reaction.mine, reaction.names]));
+/** What changes when a message is updated in place (its reactions, its quote), to tell a refetch it changed. */
+function updateKey({ reactions, replyTo }: ChatMessage): string {
+    return JSON.stringify([
+        reactions.map(reaction => [reaction.emoji, reaction.count, reaction.mine, reaction.names]),
+        replyTo && [replyTo.messageId, replyTo.available, replyTo.senderName, replyTo.kind, replyTo.text, replyTo.attachmentCount],
+    ]);
 }
 
 function toReactions(reactions: ChatV2Reaction[] | undefined): ChatReaction[] {
@@ -147,14 +159,15 @@ function toReactions(reactions: ChatV2Reaction[] | undefined): ChatReaction[] {
 }
 
 /**
- * Phase 1: text and images. Reply and reactions turn on when `chatV2Capabilities` (release 1C)
- * says so. Everything else stays hidden until the backend adds it.
+ * What a chat starts with: everything Chat v2 has. Staff get `conversationSearch` too. Only a backend
+ * that rejects something is asked what it supports, and then its answer replaces this.
  */
 export const CHAT_V2_CAPABILITIES: ChatCapabilities = {
-    reply: false,
+    reply: true,
     edit: false,
     delete: false,
-    reactions: false,
+    reactions: true,
+    reactionEmojis: ['👍', '❤️', '😂', '😮', '😢', '🙏'],
     search: false,
     typing: false,
     presence: false,
@@ -168,6 +181,42 @@ export const CHAT_V2_CAPABILITIES: ChatCapabilities = {
     maxImagePixels: 16_000_000,
     maxAttachmentsPerMessage: 3,
 };
+
+/** What an older backend may lack: all of it on, or all of it off. Each audience has its own. */
+function featuresFor(isStaff: boolean, isOn: boolean) {
+    return {
+        flags: {
+            has1C: isOn,
+            has1D: isOn,
+            hasFollowerNames: isOn,
+            hasCustomerId: isOn && isStaff,
+            hasDoneAt: isOn && isStaff,
+            hasWelcomeLines: isOn,
+            hasWelcomeLinesFallback: isOn,
+            staffStart: isOn && isStaff,
+            customerUnread: isOn && !isStaff,
+            orderSearch: isOn && isStaff,
+        },
+        capabilities: {
+            reply: isOn,
+            reactions: isOn,
+            reactionEmojis: isOn ? CHAT_V2_CAPABILITIES.reactionEmojis! : [],
+            conversationSearch: isOn && isStaff,
+        },
+    };
+}
+
+/** The questions about what is supported, newest first. Each asks for a field that a backend before it rejects. */
+const CAPABILITY_QUERIES = [
+    GET_CAPABILITIES_DONE_AT,
+    GET_CAPABILITIES_WELCOME_FALLBACK,
+    GET_CAPABILITIES_WELCOME_LINES,
+    GET_CAPABILITIES_CUSTOMER_ID,
+    GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_FOLLOWERS,
+    GET_CAPABILITIES_1D,
+    GET_CAPABILITIES,
+];
 
 interface Scope {
     key: string;
@@ -234,10 +283,16 @@ function reaches(messages: ChatMessage[], message: ChatMessage | null | undefine
     return !!message && messages.some(item => item.id === message.id || !isAfter(item.sequence, message.sequence));
 }
 
-type LivePayload = { query: string; variables: Record<string, unknown> };
-
 interface LiveListener {
+    /** The document that fits what the backend supports. Asked on every start, since that may change. */
+    document: () => string;
+    /** The document every backend with this subscription knows. */
+    minimum: string;
+    variables: Record<string, unknown>;
+    /** The `document` the socket doesn't know although a look didn't say so: `minimum` is used instead. */
+    refused?: string | undefined;
     stopped: boolean;
+    /** Starts since it was last ready, so 0 unless it is reconnecting. */
     attempt: number;
     /**
      * What the backend supports was checked for this start, so its READY needn't. Used up by that READY:
@@ -250,6 +305,12 @@ interface LiveListener {
     dispose?: (() => void) | undefined;
     /** The current subscription. Callbacks from an older one are ignored. */
     run?: object | undefined;
+}
+
+function liveQuery({ document, minimum, refused }: LiveListener): string {
+    const query = document();
+
+    return query === refused ? minimum : query;
 }
 
 type FetchedPage = ChatMessagePage & { nextCursor?: string };
@@ -322,8 +383,8 @@ export interface ChatV2TransportOptions {
     /** Names a conversation. Return `undefined` for the default: the order code, or `peerName`. */
     conversationTitle?: (info: ChatV2ConversationInfo) => string | undefined;
     /**
-     * Customers: the storefront content locale (`ru`, `sp` …); change it with `setLocale`. On a backend
-     * that advertises `welcomeLines`, each chat records it whenever the customer views it, so staff see
+     * Customers: the storefront content locale (`ru`, `sp` …); change it with `setLocale`. Unless the
+     * backend turns out to have no `welcomeLines`, each chat records it whenever the customer views it, so staff see
      * that chat's welcome lines in the customer's language, live, as with TalkJS.
      */
     locale?: string;
@@ -388,13 +449,32 @@ function uploadWithXhr(url: string, file: File, onProgress: (fraction: number) =
 
         const xhr = new XMLHttpRequest();
         const onAbort = () => xhr.abort();
-        const settle = () => signal?.removeEventListener('abort', onAbort);
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        let sentBytes = 0;
+        const settle = () => {
+            clearTimeout(idleTimer);
+            signal?.removeEventListener('abort', onAbort);
+        };
+        // The wait for the answer once every byte is sent counts too.
+        const restartIdleTimer = () => {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+                settle();
+                // Before the abort, whose handler would report a cancel.
+                resolve({ status: 0 });
+                xhr.abort();
+            }, UPLOAD_IDLE_TIMEOUT_MS);
+        };
 
         xhr.open('PUT', url);
         xhr.withCredentials = true;
         xhr.setRequestHeader('Content-Type', 'application/octet-stream');
         xhr.setRequestHeader('x-chat-v2-request', '1');
         xhr.upload.onprogress = (event) => {
+            if (event.loaded > sentBytes) {
+                sentBytes = event.loaded;
+                restartIdleTimer();
+            }
             if (event.lengthComputable && !signal?.aborted) {
                 onProgress(event.loaded / event.total);
             }
@@ -422,7 +502,14 @@ function uploadWithXhr(url: string, file: File, onProgress: (fraction: number) =
             reject(new ChatCancelledError());
         };
         signal?.addEventListener('abort', onAbort, { once: true });
-        xhr.send(file);
+        restartIdleTimer();
+        try {
+            xhr.send(file);
+        }
+        catch (error) {
+            settle();
+            throw error;
+        }
     });
 }
 
@@ -493,9 +580,12 @@ class PassingFailure extends ChatTransportError {
     }
 }
 
+/** No answer came (time limit, lost connection): a write may have been saved all the same. */
+class LostAnswer extends PassingFailure {}
+
 /**
- * The backend rejected the query itself (a field it doesn't know), as after a rollback to an older
- * backend. Callers still see a temporary failure; `request` re-checks capabilities and retries once.
+ * The backend rejected the query itself (a field it doesn't know), so it is older than this package.
+ * Callers still see a temporary failure; `request` asks what is supported and tries once more.
  */
 class SchemaMismatch extends ChatTransportError {
     constructor(message: string) {
@@ -503,7 +593,21 @@ class SchemaMismatch extends ChatTransportError {
     }
 }
 
-/** The capability probes: a mismatch on one of them is how the fallback learns, never a re-check. */
+/** Settles like `work`, or fails as a lost answer after `limitMs` and aborts the signal given to it. */
+function withinTimeLimit<T>(work: (signal: AbortSignal) => Promise<T>, limitMs: number): Promise<T> {
+    const controller = new AbortController();
+
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(new LostAnswer('Chat request took too long.'));
+            controller.abort();
+        }, limitMs);
+
+        work(controller.signal).then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+}
+
+/** The capability queries: a mismatch on one of them is how a look learns, never a reason for another. */
 function isCapabilityProbe(operation: { name: string }): boolean {
     return operation.name.startsWith('GetChatV2Capabilities');
 }
@@ -566,19 +670,27 @@ export class ChatV2Transport implements ChatTransport {
     private me: ChatUser | null = null;
     private ws: ChatV2WsClient | null = null;
     private mediaLoaded = false;
-    /** The backend has release 1C (reply and reactions), so messages are read with those fields. */
+    /** Release 1C (reply and reactions): messages are read with those fields. Every flag here is set by `setFeatures`. */
     private has1C = false;
-    /** The backend has release 1D: receipts and names on conversations, plus the flags below. */
+    /** Release 1D: receipts and names on conversations, plus the flags below. */
     private has1D = false;
-    private capabilityRecheck: Promise<void> | undefined;
-    /** The backend advertises `followerNames`, so conversation queries ask for follower fields. */
+    /** Everything is on as far as known, so there is nothing to ask when a connection is back. */
+    private isFull = true;
+    private capabilityRecheck: Promise<boolean> | undefined;
+    /** The backend has told this session what it supports. */
+    private hasLooked = false;
+    /** A look turned something on while `connect` was loading without it. */
+    private isBehind = false;
+    private capabilityRetries = 0;
+    private capabilityTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Conversation queries ask for follower fields. */
     private hasFollowerNames = false;
-    /** Staff: the backend advertises `customerId`, so conversation queries ask for it. */
+    /** Staff: conversation queries ask for `customerId`. */
     private hasCustomerId = false;
     private hasDoneAt = false;
-    /** The backend advertises `welcomeLines`: staff ask for them, customers record their locale. */
+    /** Staff ask for `welcomeLines`, customers record their locale. */
     private hasWelcomeLines = false;
-    /** The backend advertises `welcomeLinesFallback`: Orders with no chat get lines, customers record their language without one. */
+    /** Orders with no chat get lines, customers record their language without one. */
     private hasWelcomeLinesFallback = false;
     private locale: string | undefined;
     /** Customers: language saves by backend conversation id, plus `CUSTOMER_LOCALE_KEY`. */
@@ -617,6 +729,7 @@ export class ChatV2Transport implements ChatTransport {
         this.createWsClient = options.createWsClient ?? createClient;
         this.uploadBytes = options.uploadBytes ?? uploadWithXhr;
         this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+        this.setFeatures(featuresFor(this.isStaff, true));
     }
 
     async connect(user: ChatUser): Promise<void> {
@@ -628,22 +741,34 @@ export class ChatV2Transport implements ChatTransport {
 
         const { generation } = this;
 
-        await this.loadChatCapabilities();
-        // Disconnected (or connected again) meanwhile: this session starts nothing more.
-        if (generation !== this.generation) {
-            return;
+        try {
+            await this.startSession(generation);
         }
+        catch (error) {
+            // Disconnected (or connected again) meanwhile: nobody waits for this session any more.
+            if (generation === this.generation) {
+                throw error;
+            }
+        }
+    }
+
+    private async startSession(generation: number): Promise<void> {
+        // The same user is back on a backend known to lack something: it may have it by now.
+        if (!this.isFull) {
+            await this.look();
+            this.stopIfEnded(generation);
+        }
+        this.isBehind = false;
 
         // Each is also the availability probe: CHAT_V2_DISABLED rejects here with `chatUnavailable`.
         if (this.isStaff) {
             await this.refreshInbox(generation);
-            if (generation !== this.generation) {
-                return;
-            }
-            this.listen(INBOX_KEY, () => ({
-                query: (this.hasWelcomeLinesFallback ? INBOX_UPDATES_WITH_CUSTOMER : INBOX_UPDATES).query,
+            this.stopIfEnded(generation);
+            this.listen(INBOX_KEY, {
+                document: () => (this.hasWelcomeLinesFallback ? INBOX_UPDATES_WITH_CUSTOMER : INBOX_UPDATES).query,
+                minimum: INBOX_UPDATES.query,
                 variables: { audience: this.audience },
-            }));
+            });
 
             // Upload limits are asked per conversation; any one in the inbox gives the policy.
             const first = [...this.scopes.values()].find(scope => scope.remoteId);
@@ -656,25 +781,33 @@ export class ChatV2Transport implements ChatTransport {
             const general = this.scopeFor({});
 
             await this.refreshConversation(general);
-            if (generation !== this.generation) {
-                return;
-            }
+            this.stopIfEnded(generation);
             await this.loadMediaCapabilities(this.scopeInput(general));
         }
-        if (generation !== this.generation) {
-            return;
-        }
+        this.stopIfEnded(generation);
         this.isReady = true;
         this.saveLocales();
-        if (this.customerUnread) {
-            void this.refresh(CUSTOMER_INBOX_KEY);
-            this.listen(CUSTOMER_INBOX_KEY, () => ({ query: CUSTOMER_INBOX_UPDATES.query, variables: { audience: this.audience } }));
-        }
+        this.followCustomerInbox();
         // The same user is back: chats still on screen don't call `watch` again.
         this.scopes.forEach(scope => this.ensureLive(scope));
         this.renewFallbackWelcome();
+        if (this.isBehind) {
+            this.catchUpWithFeatures();
+        }
         this.listenToWindow();
         this.emit({ type: 'connection', status: 'connected' });
+    }
+
+    /** Customers: unread messages over all chats, live, where the backend counts them. */
+    private followCustomerInbox(): void {
+        if (this.customerUnread) {
+            void this.refresh(CUSTOMER_INBOX_KEY);
+            this.listen(CUSTOMER_INBOX_KEY, {
+                document: () => CUSTOMER_INBOX_UPDATES.query,
+                minimum: CUSTOMER_INBOX_UPDATES.query,
+                variables: { audience: this.audience },
+            });
+        }
     }
 
     /** Customers: the storefront switched language. Chats on screen record it at once; others when next shown. */
@@ -690,7 +823,6 @@ export class ChatV2Transport implements ChatTransport {
 
     disconnect(): void {
         this.endSession();
-        [...this.live.keys()].forEach(key => this.stopLive(key));
         this.ws?.dispose();
         this.ws = null;
         this.removeWindowListeners?.();
@@ -705,6 +837,24 @@ export class ChatV2Transport implements ChatTransport {
         this.localeSaves.clear();
         this.refreshing.clear();
         this.capabilityRecheck = undefined;
+        this.hasLooked = false;
+        this.capabilityRetries = 0;
+        clearTimeout(this.capabilityTimer);
+        [...this.live.keys()].forEach(key => this.stopLive(key));
+    }
+
+    /** Call after every wait, before touching chats, messages or subscriptions: they may be another user's by now. */
+    private stopIfEnded(generation: number): void {
+        if (generation !== this.generation) {
+            throw new ChatCancelledError('The chat session ended.');
+        }
+    }
+
+    /** `stopIfEnded` for what the same user may still have after connecting again. */
+    private stopIfOtherUser(account: number): void {
+        if (account !== this.account) {
+            throw new ChatCancelledError('Another user is connected.');
+        }
     }
 
     subscribe(listener: ChatEventListener): () => void {
@@ -722,13 +872,11 @@ export class ChatV2Transport implements ChatTransport {
             const generation = this.generation;
             const read = this.startRead();
             // The same query and bookkeeping as the inbox pages, so results keep the customer's name and order code.
-            const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE, search });
+            const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE, search }, generation);
 
-            return page.items.map((remote) => {
-                const scope = this.scopeForRemote(remote);
+            this.stopIfEnded(generation);
 
-                return this.toConversation(generation === this.generation ? this.applyRemote(scope, remote, read) : scope);
-            });
+            return page.items.map(remote => this.toConversation(this.applyRemote(this.scopeForRemote(remote), remote, read)));
         }
 
         return [...this.scopes.values()]
@@ -745,6 +893,9 @@ export class ChatV2Transport implements ChatTransport {
                 : { audience: this.audience, channel: 'GENERAL', customerId: params.customerId! };
             const read = this.startRead();
             const data = await this.request(GET_STAFF_CONVERSATION, { input });
+
+            this.stopIfEnded(generation);
+
             const remote = this.unwrapNullable(data.chatV2StaffConversation);
 
             if (!remote) {
@@ -762,11 +913,10 @@ export class ChatV2Transport implements ChatTransport {
             if (remote.customerName?.trim()) {
                 scope.peerName = remote.customerName.trim();
             }
-            if (generation === this.generation) {
-                this.applyRemote(scope, remote, read);
-                if (!this.mediaLoaded && scope.remoteId) {
-                    await this.loadMediaCapabilities(this.scopeInput(scope));
-                }
+            this.applyRemote(scope, remote, read);
+            if (!this.mediaLoaded && scope.remoteId) {
+                await this.loadMediaCapabilities(this.scopeInput(scope));
+                this.stopIfEnded(generation);
             }
 
             return this.toConversation(scope);
@@ -783,6 +933,9 @@ export class ChatV2Transport implements ChatTransport {
         // Staff upload limits need a conversation to ask about.
         if (!this.mediaLoaded && scope.remoteId && this.isOwnScope(scope)) {
             await this.loadMediaCapabilities(this.scopeInput(scope));
+        }
+        if (!this.isOwnScope(scope)) {
+            throw new ChatCancelledError('Another user is connected.');
         }
 
         return this.toConversation(scope);
@@ -815,9 +968,9 @@ export class ChatV2Transport implements ChatTransport {
         const view = this.viewOf(conversationId);
         const { messages, hasMore } = await this.fetchPage(scope, Math.min(Math.max(limit, 1), MAX_PAGE), cursor);
 
-        // Read for the user before: nothing of it is kept for the one connected since.
+        // Read for the user before: nothing of it is for the one connected since.
         if (!this.isOwnScope(scope)) {
-            return { messages, hasMore };
+            throw new ChatCancelledError('Another user is connected.');
         }
 
         messages.forEach((message) => {
@@ -832,7 +985,7 @@ export class ChatV2Transport implements ChatTransport {
                     view.completeTo = messages.at(-1) ?? null;
                 }
             }
-            scope.lastMessage = messages.at(-1) ?? scope.lastMessage;
+            this.noteLastMessage(scope, messages.at(-1));
             // Anything that arrived between this read and the listener's first refetch is caught here.
             if (this.live.has(conversationId)) {
                 void this.refresh(conversationId);
@@ -867,7 +1020,7 @@ export class ChatV2Transport implements ChatTransport {
                 attachmentIds: images.flatMap(image => (image.id ? [image.id] : [])),
                 ...(replyToId ? { replyToMessageId: replyToId } : {}),
             },
-        }, { write: true, isCurrent: () => this.isOwnScope(scope) });
+        }, { write: true, hasSendKey: true, isCurrent: () => this.isOwnScope(scope) });
         const result = this.unwrap(data.sendChatV2Message);
         const createdAt = new Date(result.sentAt).toISOString();
         const message: ChatMessage = {
@@ -896,7 +1049,7 @@ export class ChatV2Transport implements ChatTransport {
         }
         this.remember(message);
 
-        scope.lastMessage = message;
+        this.noteLastMessage(scope, message);
         // Not `completeTo`: a message I haven't seen may have been saved just before mine.
         view.shown.add(message.id);
         this.setRemoteId(scope, result.conversationId);
@@ -924,8 +1077,8 @@ export class ChatV2Transport implements ChatTransport {
     async toggleReaction(conversationId: string, messageId: string, emoji: string): Promise<ChatMessage> {
         const scope = this.requireScope(conversationId);
 
-        if (!this.has1C || !scope.remoteId) {
-            throw new ChatTransportError('invalidInput', 'Chat v2 reactions need release 1C.');
+        if (!this.capabilities.reactions || !scope.remoteId) {
+            throw new ChatTransportError('invalidInput', 'This chat has no reactions.');
         }
 
         const me = this.requireMe();
@@ -944,7 +1097,7 @@ export class ChatV2Transport implements ChatTransport {
         this.remember(withMyReaction(current, emoji, me.id, me.name, active));
 
         try {
-            const result = this.unwrap((await this.request(SET_REACTION, {
+            const result = this.unwrap((await this.request(() => this.capabilities.reactions && SET_REACTION, {
                 input: { audience: this.audience, conversationId: scope.remoteId, messageId, emoji, active },
             }, { idempotent: true })).setChatV2Reaction);
             const latest = this.messages.get(messageId) ?? current;
@@ -994,27 +1147,28 @@ export class ChatV2Transport implements ChatTransport {
      *
      * Aborting `signal` rejects with `ChatCancelledError` and, once an intent exists, discards it
      * (best effort). The intent and complete mutations aren't interrupted: their answer is awaited,
-     * then dropped. The bytes request and the wait between tries stop at once.
+     * then dropped. The bytes request and the wait between tries stop at once. Another user connecting
+     * meanwhile cancels it too, and nothing more is sent for them.
      */
     async uploadAttachment(conversationId: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal): Promise<ChatAttachment> {
         const scope = this.requireScope(conversationId);
-
-        await this.startForStaff(scope);
-
-        if (signal?.aborted) {
-            throw new ChatCancelledError();
-        }
+        const { account } = this;
+        const isOver = () => !!signal?.aborted || account !== this.account;
 
         let intent: { id: string };
 
         try {
+            await this.startForStaff(scope);
+            if (isOver()) {
+                throw new ChatCancelledError();
+            }
             intent = this.unwrap((await this.request(CREATE_IMAGE_INTENT, {
                 input: this.scopeInput(scope),
             }, { write: true })).createChatV2ImageIntent);
         }
         catch (error) {
-            // Cancelled while the intent was being made: the user no longer cares why it failed.
-            throw signal?.aborted ? new ChatCancelledError() : error;
+            // Cancelled while the chat or the intent was being made: the user no longer cares why it failed.
+            throw isOver() ? new ChatCancelledError() : error;
         }
 
         const report = (percent: number) => {
@@ -1024,7 +1178,7 @@ export class ChatV2Transport implements ChatTransport {
         };
 
         try {
-            const done = await this.uploadIntent(intent.id, file, report, signal);
+            const done = await this.uploadIntent(intent.id, file, report, isOver, signal);
             const url = this.resolveApiUrl(done.originalUrl);
 
             report(100);
@@ -1047,7 +1201,8 @@ export class ChatV2Transport implements ChatTransport {
             if (this.isOwnScope(scope)) {
                 void this.discardAttachment(conversationId, intent.id);
             }
-            throw isChatCancelled(error) ? new ChatCancelledError() : error;
+            // Cancelled first: why it failed after that no longer matters.
+            throw isOver() || isChatCancelled(error) ? new ChatCancelledError() : error;
         }
     }
 
@@ -1066,25 +1221,28 @@ export class ChatV2Transport implements ChatTransport {
         }
     }
 
-    private async uploadIntent(attachmentId: string, file: File, onProgress: (percent: number) => void, signal?: AbortSignal) {
+    private async uploadIntent(attachmentId: string, file: File, onProgress: (percent: number) => void, isOver: () => boolean, signal?: AbortSignal) {
         const uploadUrl = `${this.options.apiOrigin}/rest/chat-v2/images/${encodeURIComponent(attachmentId)}?audience=${this.audience}`;
-        const throwIfAborted = () => {
-            if (signal?.aborted) {
+        const throwIfOver = () => {
+            if (isOver()) {
                 throw new ChatCancelledError();
             }
         };
 
         const { generation } = this;
 
-        throwIfAborted();
+        throwIfOver();
         onProgress(5);
         for (let attempt = 1; ; attempt += 1) {
+            // Also after the wait below: another user may be connected by now.
+            throwIfOver();
+
             const response = await untilAborted(
                 this.uploadBytes(uploadUrl, file, fraction => onProgress(5 + Math.round(fraction * 85)), signal),
                 signal,
             );
 
-            throwIfAborted();
+            throwIfOver();
             if (response.status === 204) {
                 break;
             }
@@ -1103,13 +1261,13 @@ export class ChatV2Transport implements ChatTransport {
         }, { write: true })).completeChatV2ImageUpload);
 
         // Completed, but the user no longer wants it: the caller discards it.
-        throwIfAborted();
+        throwIfOver();
 
         return done;
     }
 
     async loadAttachment(url: string): Promise<Blob> {
-        const { generation } = this;
+        const { generation, account } = this;
         const response = await this.fetchImpl(url, { credentials: 'include' });
 
         if (!response.ok) {
@@ -1119,7 +1277,11 @@ export class ChatV2Transport implements ChatTransport {
             throw error;
         }
 
-        return response.blob();
+        const blob = await response.blob();
+
+        this.stopIfOtherUser(account);
+
+        return blob;
     }
 
     watch(conversationId: string): () => void {
@@ -1258,20 +1420,39 @@ export class ChatV2Transport implements ChatTransport {
     /** Staff: one page of every conversation, newest first, or of those matching `search`. */
     async listConversationPage({ search, kind, cursor }: { search?: string; kind?: ChatConversationKind; cursor?: string } = {}): Promise<ChatConversationPage> {
         const term = search?.trim().slice(0, SEARCH_MAX);
+        const isOrderSearch = !!term && kind === 'order';
+        const isOrderCursor = !!cursor?.startsWith(ORDER_SEARCH_CURSOR);
 
+        // The backend has no Order search after all: its list ends here, never mixed with plain results.
+        if (isOrderSearch && isOrderCursor && !this.orderSearch) {
+            return { conversations: [] };
+        }
         if (!this.capabilities.conversationSearch || (term && term.length < SEARCH_MIN)) {
             throw new ChatTransportError('invalidInput', 'This search is not available.');
         }
 
-        // A cursor belongs to the query that made it, even if the capability changed since.
-        if (term && kind === 'order' && (cursor ? cursor.startsWith(ORDER_SEARCH_CURSOR) : this.orderSearch)) {
-            return this.searchOrders(term, cursor?.slice(ORDER_SEARCH_CURSOR.length) || undefined);
+        const { generation } = this;
+
+        // A cursor belongs to the query that made it.
+        if (isOrderSearch && (cursor ? isOrderCursor : this.orderSearch)) {
+            try {
+                return await this.searchOrders(term, cursor?.slice(ORDER_SEARCH_CURSOR.length) || undefined, generation);
+            }
+            catch (error) {
+                this.stopIfEnded(generation);
+                if (this.orderSearch || !(error instanceof SchemaMismatch)) {
+                    throw error;
+                }
+                if (cursor) {
+                    return { conversations: [] };
+                }
+                // The plain search below instead.
+            }
         }
-        if (cursor?.startsWith(ORDER_SEARCH_CURSOR)) {
+        if (isOrderCursor) {
             throw new ChatTransportError('invalidInput', 'The page cursor is invalid.');
         }
 
-        const generation = this.generation;
         const read = this.startRead();
         const page = await this.fetchConversations({
             filter: 'ALL',
@@ -1279,11 +1460,9 @@ export class ChatV2Transport implements ChatTransport {
             ...(kind ? { channel: kind === 'order' ? 'ORDER' : 'GENERAL' } : {}),
             ...(term ? { search: term } : {}),
             ...(cursor ? { cursor } : {}),
-        });
+        }, generation);
 
-        if (generation !== this.generation) {
-            return { conversations: [] };
-        }
+        this.stopIfEnded(generation);
 
         const scopes = page.items.map(remote => this.applyRemote(this.scopeForRemote(remote), remote, read));
 
@@ -1299,17 +1478,15 @@ export class ChatV2Transport implements ChatTransport {
      * Staff Order tab: every Order matching `term`, chats first, then paid Orders nobody has written in.
      * An Order without a chat is listed under `ORDER-<orderId>` and only made on the first send.
      */
-    private async searchOrders(term: string, cursor: string | undefined): Promise<ChatConversationPage> {
-        const generation = this.generation;
+    private async searchOrders(term: string, cursor: string | undefined, generation: number): Promise<ChatConversationPage> {
         const read = this.startRead();
-        const data = await this.request(INBOX_ORDER_SEARCH, {
+        const data = await this.request(() => this.orderSearch && INBOX_ORDER_SEARCH, {
             input: { audience: this.audience, search: term, filter: 'ALL', limit: INBOX_PAGE, ...(cursor ? { cursor } : {}) },
         });
-        const page = this.unwrap(data.chatV2InboxOrderSearch);
 
-        if (generation !== this.generation) {
-            return { conversations: [] };
-        }
+        this.stopIfEnded(generation);
+
+        const page = this.unwrap(data.chatV2InboxOrderSearch);
 
         // An Order that got its first message while staff scroll can come back on a later page.
         const found = new Map<string, Scope>();
@@ -1356,8 +1533,9 @@ export class ChatV2Transport implements ChatTransport {
         };
     }
 
-    private async fetchConversations(input: Omit<ChatV2PageInput, 'audience'>) {
-        const data = await this.request(this.has1D ? GET_CONVERSATIONS_1D : GET_CONVERSATIONS, { input: { audience: this.audience, ...input } });
+    /** Call `stopIfEnded` before using the page. */
+    private async fetchConversations(input: Omit<ChatV2PageInput, 'audience'>, generation: number) {
+        const data = await this.request(() => (this.has1D ? GET_CONVERSATIONS_1D : GET_CONVERSATIONS), { input: { audience: this.audience, ...input } }, { isCurrent: () => generation === this.generation });
 
         return this.unwrap(data.chatV2Conversations);
     }
@@ -1440,7 +1618,7 @@ export class ChatV2Transport implements ChatTransport {
 
     /** Customers: unread messages over all chats, and chats that support has started meanwhile. */
     private async refreshCustomerUnread(generation: number): Promise<void> {
-        const result = this.unwrap((await this.request(GET_CUSTOMER_UNREAD, { input: { audience: this.audience } })).chatV2CustomerUnread);
+        const result = this.unwrap((await this.request(() => this.customerUnread && GET_CUSTOMER_UNREAD, { input: { audience: this.audience } })).chatV2CustomerUnread);
 
         if (generation !== this.generation) {
             return;
@@ -1468,8 +1646,26 @@ export class ChatV2Transport implements ChatTransport {
         await Promise.all(started.map(scope => this.refreshConversation(scope)));
     }
 
+    /** Not to listeners added meanwhile: once one of them has switched the user, they are the next user's. */
+    private announce(event: ChatEvent): void {
+        const { generation } = this;
+
+        for (const listener of [...this.listeners]) {
+            if (generation !== this.generation) {
+                return;
+            }
+            if (this.listeners.has(listener)) {
+                listener(event);
+            }
+        }
+    }
+
+    /** `announce`, for work that goes on after it: fails as cancelled when the app ended the session inside a listener. */
     private emit(event: ChatEvent): void {
-        this.listeners.forEach(listener => listener(event));
+        const { generation } = this;
+
+        this.announce(event);
+        this.stopIfEnded(generation);
     }
 
     private resetState(): void {
@@ -1479,18 +1675,10 @@ export class ChatV2Transport implements ChatTransport {
         this.cursors.clear();
         this.views.clear();
         this.mediaLoaded = false;
-        this.has1C = false;
-        this.has1D = false;
-        this.hasFollowerNames = false;
-        this.hasCustomerId = false;
-        this.hasDoneAt = false;
-        this.hasWelcomeLines = false;
-        this.hasWelcomeLinesFallback = false;
-        this.staffStart = false;
-        this.customerUnread = false;
-        this.orderSearch = false;
         this.messages.clear();
         this.capabilities = { ...CHAT_V2_CAPABILITIES };
+        this.setFeatures(featuresFor(this.isStaff, true));
+        this.isFull = true;
     }
 
     private requireMe(): ChatUser {
@@ -1764,7 +1952,7 @@ export class ChatV2Transport implements ChatTransport {
                 return;
             }
 
-            const data = await this.request(GET_STAFF_WELCOME_LINES, { input: { audience: this.audience, orderId } });
+            const data = await this.request(() => this.hasWelcomeLinesFallback && GET_STAFF_WELCOME_LINES, { input: { audience: this.audience, orderId } });
             const result = this.unwrapNullable(data.chatV2StaffWelcomeLines);
 
             // The chat may have started meanwhile; it brings its own lines. Or the backend was rolled back.
@@ -1850,7 +2038,7 @@ export class ChatV2Transport implements ChatTransport {
 
         const generation = this.generation;
         const read = this.startRead();
-        const data = await this.request(this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION, { input: this.scopeInput(scope) }, isCurrent ? { isCurrent } : {});
+        const data = await this.request(() => (this.has1D ? GET_CONVERSATION_1D : GET_CONVERSATION), { input: this.scopeInput(scope) }, isCurrent ? { isCurrent } : {});
         const remote = this.unwrapNullable(data.chatV2Conversation);
 
         if (generation !== this.generation) {
@@ -1866,12 +2054,9 @@ export class ChatV2Transport implements ChatTransport {
     /** Staff: the newest page of the shared inbox. */
     private async refreshInbox(generation: number): Promise<void> {
         const read = this.startRead();
-        const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE });
+        const page = await this.fetchConversations({ filter: 'ALL', limit: INBOX_PAGE }, generation);
 
-        if (generation !== this.generation) {
-            return;
-        }
-
+        this.stopIfEnded(generation);
         page.items.forEach((remote) => {
             const scope = this.scopeForRemote(remote);
 
@@ -1950,14 +2135,14 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     private async fetchPage(scope: Scope, limit: number, cursor?: string, isCurrent?: () => boolean): Promise<FetchedPage> {
-        const data = await this.request(this.has1C ? GET_MESSAGES_1C : GET_MESSAGES, {
+        const data = await this.request(() => (this.has1C ? GET_MESSAGES_1C : GET_MESSAGES), {
             input: { audience: this.audience, conversationId: scope.remoteId!, limit, ...(cursor ? { cursor } : {}) },
         }, isCurrent ? { isCurrent } : {});
         const page = this.unwrap(data.chatV2Messages);
         const messages = page.items.map(item => this.toMessage(scope, item));
         const oldest = messages[0];
 
-        if (oldest && page.nextCursor) {
+        if (oldest && page.nextCursor && this.isOwnScope(scope)) {
             this.cursors.set(`${scope.key}|${oldest.id}`, page.nextCursor);
         }
 
@@ -2010,6 +2195,8 @@ export class ChatV2Transport implements ChatTransport {
         const hasImages = attachments.some(attachment => attachment.kind !== 'file');
         const hasFiles = attachments.some(attachment => attachment.kind === 'file');
         const kind: ChatMessage['kind'] = hasImages ? 'image' : hasFiles ? 'file' : 'text';
+        // A quote never goes away, so one missing here only wasn't read.
+        const replyTo = item.replyTo ? this.toReplyPreview(item.replyTo) : this.messages.get(item.id)?.replyTo;
 
         return {
             id: item.id,
@@ -2024,7 +2211,7 @@ export class ChatV2Transport implements ChatTransport {
             text: item.body,
             ...(attachments.length > 0 ? { attachments } : {}),
             ...(kind === 'file' && attachments.length === 1 ? { attachment: attachments[0] } : {}),
-            ...(item.replyTo ? { replyTo: this.toReplyPreview(item.replyTo) } : {}),
+            ...(replyTo ? { replyTo } : {}),
             reactions: toReactions(item.reactions),
             createdAt: new Date(item.sentAt).toISOString(),
             delivery: 'sent',
@@ -2070,6 +2257,13 @@ export class ChatV2Transport implements ChatTransport {
         };
     }
 
+    /** Answers can arrive out of order: an older message never replaces a newer one. */
+    private noteLastMessage(scope: Scope, message: ChatMessage | undefined): void {
+        if (message && !(scope.lastMessage && isAfter(scope.lastMessage.sequence, message.sequence))) {
+            scope.lastMessage = message;
+        }
+    }
+
     private remember(message: ChatMessage): void {
         this.messages.set(message.id, message);
     }
@@ -2080,7 +2274,7 @@ export class ChatV2Transport implements ChatTransport {
             return [];
         }
 
-        const data = await this.request(GET_MESSAGES_BY_IDS, {
+        const data = await this.request(() => this.has1C && GET_MESSAGES_BY_IDS, {
             input: { audience: this.audience, conversationId: scope.remoteId, ids: ids.slice(0, BY_IDS_MAX) },
         });
 
@@ -2111,13 +2305,73 @@ export class ChatV2Transport implements ChatTransport {
         }
     }
 
-    /** One re-check at a time, shared by everyone who needs it (a recovered listener, a rejected query). */
-    private recheckCapabilities(): Promise<void> {
+    /** Turns on what `features` has, and turns off the rest. */
+    private setFeatures({ flags, capabilities }: ReturnType<typeof featuresFor>): void {
+        Object.assign(this, flags);
+        this.capabilities = { ...this.capabilities, ...capabilities };
+        if (!this.hasWelcomeLinesFallback) {
+            this.dropFallbackWelcome();
+        }
+
+        const unreadListener = this.live.get(CUSTOMER_INBOX_KEY);
+
+        if (unreadListener && !this.customerUnread) {
+            this.stopLive(CUSTOMER_INBOX_KEY);
+            // It was the one reconnecting, and never will.
+            if (unreadListener.attempt > 0 && [...this.live.values()].every(listener => listener.attempt === 0)) {
+                this.emit({ type: 'connection', status: 'connected' });
+            }
+        }
+    }
+
+    /**
+     * The backend rejected a request as unknown: asks what it supports. True when that is known now, so
+     * asking again may help.
+     *
+     * When the backend can't tell, nothing known changes. Only a chat that can't start without an answer
+     * (a read, before `connect` is done and before any look has succeeded in this session) goes on with
+     * what every backend has; a later look turns the rest on.
+     */
+    private async learnFromRejection(isRead: boolean): Promise<boolean> {
+        const { generation } = this;
+
+        if (await this.recheckCapabilities()) {
+            return true;
+        }
+        if (!isRead || this.isReady || this.hasLooked || generation !== this.generation) {
+            return false;
+        }
+        this.setFeatures(featuresFor(this.isStaff, false));
+
+        return true;
+    }
+
+    /**
+     * A look at the start, after a reconnect or after a failed look. Its success also gives subscriptions
+     * on their minimum the full document again. One that a rejection caused doesn't: during a deploy the
+     * full document, its rejection and the next look could keep each other going.
+     */
+    private async look(): Promise<boolean> {
+        const isKnown = await this.recheckCapabilities();
+
+        if (isKnown) {
+            this.live.forEach((listener, key) => {
+                listener.refused = undefined;
+                this.restartIfOutdated(key, listener);
+            });
+        }
+
+        return isKnown;
+    }
+
+    /** One look at a time, shared by everyone who needs it. False when it failed or its session is over. Never rejects. */
+    private recheckCapabilities(): Promise<boolean> {
         if (this.capabilityRecheck) {
             return this.capabilityRecheck;
         }
 
-        const recheck = this.loadChatCapabilities().finally(() => {
+        // It only rejects when the app ended the session inside an event.
+        const recheck = this.loadChatCapabilities().catch(() => false).finally(() => {
             // A new session may have its own by now.
             if (this.capabilityRecheck === recheck) {
                 this.capabilityRecheck = undefined;
@@ -2130,98 +2384,110 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     /**
-     * What the backend can do. Each release added fields and flags that an older backend rejects, so
-     * this asks for `doneAt` (staff only), then `welcomeLinesFallback`, then `welcomeLines`, then `customerId`, then `inboxOrderSearch`, then `followerNames`, then release 1D, then 1C (reply and reactions), then goes without.
-     * The answer is taken at once at the end, so nothing sees half of it, and only by the session that asked.
+     * Asks what the backend supports. Each release added fields and flags that an older backend rejects, so
+     * this goes down `CAPABILITY_QUERIES` to the first it knows; one that knows none is from before 1C.
+     * The answer replaces everything at once, and only for the session that asked. When the backend
+     * can't tell (busy, no answer), nothing known changes and it is asked again later.
      */
-    private async loadChatCapabilities(): Promise<void> {
-        const { generation } = this;
+    private async loadChatCapabilities(): Promise<boolean> {
+        const { generation, isStaff } = this;
         const isCurrent = () => generation === this.generation;
-        const found = {
-            has1C: false,
-            has1D: false,
-            hasFollowerNames: false,
-            hasCustomerId: false,
-            hasDoneAt: false,
-            hasWelcomeLines: false,
-            hasWelcomeLinesFallback: false,
-            staffStart: false,
-            customerUnread: false,
-            orderSearch: false,
-        };
-        let capabilities: Partial<ChatCapabilities> = { reply: false, reactions: false };
-        let result: ChatV2Capabilities | null;
+        const found = featuresFor(isStaff, false);
 
-        try {
+        // Only staff conversations have `doneAt`.
+        for (const query of CAPABILITY_QUERIES.slice(isStaff ? 0 : 1)) {
             try {
-                try {
-                    try {
-                        try {
-                            try {
-                                try {
-                                    result = (this.isStaff ? await this.loadDoneAtCapabilities(isCurrent) : null)
-                                        ?? this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_FALLBACK, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
-                                    found.hasDoneAt = !!result?.doneAt;
-                                    found.hasWelcomeLinesFallback = !!result?.welcomeLinesFallback;
-                                }
-                                catch {
-                                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_WELCOME_LINES, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
-                                }
-                                found.hasWelcomeLines = !!result?.welcomeLines;
-                            }
-                            catch {
-                                result = this.unwrapNullable((await this.request(GET_CAPABILITIES_CUSTOMER_ID, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
-                            }
-                            found.hasCustomerId = this.isStaff && !!result?.customerId;
-                        }
-                        catch {
-                            result = this.unwrapNullable((await this.request(GET_CAPABILITIES_ORDER_SEARCH, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
-                        }
-                        found.orderSearch = this.isStaff && !!result?.inboxOrderSearch;
-                    }
-                    catch {
-                        result = this.unwrapNullable((await this.request(GET_CAPABILITIES_FOLLOWERS, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
-                    }
-                    found.hasFollowerNames = !!result?.followerNames;
+                const data = await this.request(query, { input: { audience: this.audience } }, { isCurrent });
+                const result = this.unwrapNullable(data.chatV2Capabilities);
+                const emojis = result?.reactionEmojis ?? [];
+
+                // A flag this query didn't ask for is missing, so it counts as off.
+                found.flags = {
+                    has1C: true,
+                    has1D: query !== GET_CAPABILITIES,
+                    hasFollowerNames: !!result?.followerNames,
+                    hasCustomerId: isStaff && !!result?.customerId,
+                    hasDoneAt: isStaff && !!result?.doneAt,
+                    hasWelcomeLines: !!result?.welcomeLines,
+                    hasWelcomeLinesFallback: !!result?.welcomeLinesFallback,
+                    staffStart: isStaff && !!result?.staffStart,
+                    customerUnread: !isStaff && !!result?.customerUnread,
+                    orderSearch: isStaff && !!result?.inboxOrderSearch,
+                };
+                found.capabilities = {
+                    reply: !!result?.reply,
+                    reactions: !!result?.reactions && emojis.length > 0,
+                    reactionEmojis: emojis,
+                    conversationSearch: isStaff && !!result?.inboxSearch,
+                };
+                break;
+            }
+            catch (error) {
+                if (!isCurrent()) {
+                    return false;
                 }
-                catch {
-                    result = this.unwrapNullable((await this.request(GET_CAPABILITIES_1D, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
+                // Only a rejected query tells an older backend. Any other failure tells nothing.
+                if (!(error instanceof SchemaMismatch)) {
+                    this.missCapabilities(error);
+
+                    return false;
                 }
-                found.has1D = true;
-                found.staffStart = this.isStaff && !!result?.staffStart;
-                found.customerUnread = !this.isStaff && !!result?.customerUnread;
-            }
-            catch {
-                result = this.unwrapNullable((await this.request(GET_CAPABILITIES, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
-            }
-            found.has1C = true;
-            capabilities = {
-                reply: !!result?.reply,
-                reactions: !!result?.reactions && result.reactionEmojis.length > 0,
-                ...(result?.reactionEmojis.length ? { reactionEmojis: result.reactionEmojis } : {}),
-                conversationSearch: this.isStaff && !!result?.inboxSearch,
-            };
-        }
-        catch {
-            // Before release 1C, or chat can't be reached.
-        }
-        if (generation === this.generation) {
-            Object.assign(this, found);
-            this.capabilities = { ...this.capabilities, ...capabilities };
-            if (!this.hasWelcomeLinesFallback) {
-                this.dropFallbackWelcome();
             }
         }
+        if (!isCurrent()) {
+            return false;
+        }
+
+        const hasGained = Object.entries(found.flags).some(([flag, isOn]) => isOn && !this[flag as keyof typeof found.flags]);
+
+        this.isFull = JSON.stringify(found) === JSON.stringify(featuresFor(isStaff, true));
+        this.hasLooked = true;
+        this.capabilityRetries = 0;
+        clearTimeout(this.capabilityTimer);
+        this.setFeatures(found);
+        this.live.forEach((listener, key) => this.restartIfOutdated(key, listener));
+        if (hasGained) {
+            this.catchUpWithFeatures();
+        }
+
+        return true;
     }
 
-    /** Staff: the newest flags, or `null` on a backend without `doneAt`. */
-    private async loadDoneAtCapabilities(isCurrent: () => boolean): Promise<ChatV2Capabilities | null> {
-        try {
-            return this.unwrapNullable((await this.request(GET_CAPABILITIES_DONE_AT, { input: { audience: this.audience } }, { isCurrent })).chatV2Capabilities);
+    /** Keeps what is known, and looks again after a while. After `CAPABILITY_RETRIES` only a reconnect does. */
+    private missCapabilities(error: unknown): void {
+        const reason = getFailureReason(error);
+
+        this.isFull = false;
+        clearTimeout(this.capabilityTimer);
+        // Any other reason (signed out, chat switched off) doesn't pass on its own.
+        if ((reason !== 'temporary' && reason !== 'rateLimited') || this.capabilityRetries >= CAPABILITY_RETRIES) {
+            return;
         }
-        catch {
-            return null;
+
+        const backoff = Math.min(RETRY_MAX_MS, CAPABILITY_RETRY_BASE_MS * 2 ** this.capabilityRetries);
+
+        this.capabilityRetries += 1;
+        this.capabilityTimer = setTimeout(() => void this.look(), backoff / 2 + Math.random() * (backoff / 2));
+    }
+
+    /** A look turned something on: starts what `connect` would have started, and reloads what is on screen. */
+    private catchUpWithFeatures(): void {
+        if (!this.isReady) {
+            this.isBehind = true;
+
+            return;
         }
+        [...this.live.keys()].forEach(key => void this.refresh(key));
+        if (!this.live.has(CUSTOMER_INBOX_KEY)) {
+            this.followCustomerInbox();
+        }
+        this.saveLocales(true);
+        this.renewFallbackWelcome();
+        this.scopes.forEach((scope) => {
+            if (!scope.remoteId && this.watchers.get(scope.key)) {
+                void this.reloadConversation(scope);
+            }
+        });
     }
 
     private resolveApiUrl(path: string | null | undefined): string | undefined {
@@ -2256,41 +2522,54 @@ export class ChatV2Transport implements ChatTransport {
         if (!this.isReady || !remoteId || !this.watchers.get(scope.key) || !this.isOwnScope(scope)) {
             return;
         }
-        this.listen(scope.key, () => ({
-            query: (this.has1C ? CONVERSATION_UPDATES_1C : CONVERSATION_UPDATES).query,
+        this.listen(scope.key, {
+            document: () => (this.has1C ? CONVERSATION_UPDATES_1C : CONVERSATION_UPDATES).query,
+            minimum: CONVERSATION_UPDATES.query,
             variables: { input: { audience: this.audience, conversationId: remoteId } },
-        }));
+        });
     }
 
-    /**
-     * Keeps a hint subscription open for `key` until `stopLive`, reconnecting with backoff. `payload` is
-     * asked on every start, since the backend may support another document by then.
-     */
-    private listen(key: string, payload: () => LivePayload): void {
+    /** Keeps a hint subscription open for `key` until `stopLive`, reconnecting with backoff. */
+    private listen(key: string, subscription: Pick<LiveListener, 'document' | 'minimum' | 'variables'>): void {
         if (this.live.has(key)) {
             return;
         }
 
-        const listener: LiveListener = { stopped: false, attempt: 0, isChecked: true };
+        const listener: LiveListener = { ...subscription, stopped: false, attempt: 0, isChecked: true };
 
         this.live.set(key, listener);
-        this.startLive(key, payload, listener);
+        this.startLive(key, listener);
     }
 
-    private startLive(key: string, payload: () => LivePayload, listener: LiveListener): void {
+    /** Subscribes again when the backend supports another document by now. */
+    private restartIfOutdated(key: string, listener: LiveListener): void {
+        if (!listener.run || liveQuery(listener) === listener.query) {
+            return;
+        }
+
+        const { dispose } = listener;
+
+        // Forgotten first, so closing it isn't taken for a failure.
+        listener.run = undefined;
+        dispose?.();
+        listener.isChecked = true;
+        this.startLive(key, listener);
+    }
+
+    private startLive(key: string, listener: LiveListener): void {
         if (listener.stopped) {
             return;
         }
 
         const run = {};
-        const current = payload();
-        const fail = (error: unknown) => this.failLive(key, payload, listener, run, error);
+        const query = liveQuery(listener);
+        const fail = (error: unknown) => this.failLive(key, listener, run, error);
 
         listener.run = run;
-        listener.query = current.query;
-        listener.dispose = this.getWs().subscribe<Record<string, ChatV2Signal>>(current, {
+        listener.query = query;
+        listener.dispose = this.getWs().subscribe<Record<string, ChatV2Signal>>({ query, variables: listener.variables }, {
             next: ({ data, errors }) => {
-                if (listener.run !== run) {
+                if (listener.stopped || listener.run !== run) {
                     return;
                 }
 
@@ -2305,7 +2584,8 @@ export class ChatV2Transport implements ChatTransport {
                 const signal = data ? Object.values(data)[0] : undefined;
 
                 if (signal?.kind === 'LISTENER_READY') {
-                    void this.onLiveReady(key, payload, listener, run);
+                    // It only rejects when the app ended the session inside an event.
+                    void this.onLiveReady(key, listener, run).catch(() => undefined);
 
                     return;
                 }
@@ -2356,28 +2636,27 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     /** Listening from here on: catch up on what changed before. */
-    private async onLiveReady(key: string, payload: () => LivePayload, listener: LiveListener, run: object): Promise<void> {
+    private async onLiveReady(key: string, listener: LiveListener, run: object): Promise<void> {
         const { isChecked } = listener;
         const isBack = !isChecked || listener.attempt > 0;
 
         listener.attempt = 0;
         listener.isChecked = false;
         this.emit({ type: 'connection', status: 'connected' });
-        // Back after a dropped connection: the backend may have changed meanwhile (a deploy or a
-        // rollback), so learn what it supports before the catch-up refetch.
+        if (listener.stopped) {
+            return;
+        }
+        // Back after a dropped connection: a backend that lacked something may have it by now (a deploy),
+        // so ask before the catch-up refetch. A rollback shows by itself: that refetch is rejected.
         if (!isChecked) {
-            await this.recheckCapabilities();
+            if (!this.isFull || listener.refused) {
+                await this.look();
+            }
             if (listener.stopped) {
                 return;
             }
-            if (listener.run === run && payload().query !== listener.query) {
-                const { dispose } = listener;
-
-                // Forgotten first, so closing it isn't taken for a failure.
-                listener.run = undefined;
-                dispose?.();
-                listener.isChecked = true;
-                this.startLive(key, payload, listener);
+            if (listener.run === run) {
+                this.restartIfOutdated(key, listener);
             }
         }
         if (isBack) {
@@ -2393,7 +2672,7 @@ export class ChatV2Transport implements ChatTransport {
      * One failure per subscription: graphql-ws can report an error and then complete the same one,
      * and only the first may schedule a retry, or the conversation would end up listening twice.
      */
-    private failLive(key: string, payload: () => LivePayload, listener: LiveListener, run: object, error: unknown): void {
+    private failLive(key: string, listener: LiveListener, run: object, error: unknown): void {
         if (listener.stopped || listener.run !== run) {
             return;
         }
@@ -2411,32 +2690,40 @@ export class ChatV2Transport implements ChatTransport {
             listener.timer = undefined;
         }
         // Access problems won't fix themselves; anything else reconnects with backoff.
-        if (reason === 'signedOut' || reason === 'orderUnavailable' || reason === 'chatUnavailable') {
+        const isFinal = reason === 'signedOut' || reason === 'orderUnavailable' || reason === 'chatUnavailable';
+
+        if (isFinal) {
             this.stopLive(key);
-            // Replace any "Reconnecting…" this listener showed with a state that says what happened.
-            const status = ({ chatUnavailable: 'unavailable', signedOut: 'failed', orderUnavailable: 'connected' } as const)[reason];
-
-            this.emit({ type: 'connection', status });
-
-            return;
         }
-        this.emit({ type: 'connection', status: 'reconnecting' });
-        listener.timer = setTimeout(() => {
-            const start = () => this.startLive(key, payload, listener);
+        else {
+            // Before the event, so a session that the app ends inside it takes the timer along.
+            listener.timer = setTimeout(() => void this.restartLive(key, listener, error instanceof SchemaMismatch), jitteredWait(listener.attempt));
+            listener.attempt += 1;
+        }
+        // Replace any "Reconnecting…" a stopped listener showed with a state that says what happened.
+        this.announce({ type: 'connection', status: isFinal ? ({ chatUnavailable: 'unavailable', signedOut: 'failed', orderUnavailable: 'connected' } as const)[reason] : 'reconnecting' });
+    }
 
-            listener.timer = undefined;
-            // The backend doesn't know this document: learn which one it does before asking again.
-            if (error instanceof SchemaMismatch) {
-                void this.recheckCapabilities().then(() => {
-                    listener.isChecked = true;
-                    start();
-                });
+    /**
+     * Starts a failed subscription again. When the backend didn't know its document, a look tells which one
+     * it does. If it can't (it fails, or the socket is on another version than the look), this
+     * subscription alone goes on with its minimum, and doesn't look again until it is back.
+     */
+    private async restartLive(key: string, listener: LiveListener, isRejected: boolean): Promise<void> {
+        const { query } = listener;
+
+        listener.timer = undefined;
+        if (isRejected) {
+            // Unless another look has changed the document since, or one was already no help.
+            if (query === listener.document() && query !== listener.refused) {
+                await this.recheckCapabilities();
+                if (query === listener.document()) {
+                    listener.refused = query;
+                }
             }
-            else {
-                start();
-            }
-        }, jitteredWait(listener.attempt));
-        listener.attempt += 1;
+            listener.isChecked = true;
+        }
+        this.startLive(key, listener);
     }
 
     private stopLive(key: string): void {
@@ -2528,7 +2815,7 @@ export class ChatV2Transport implements ChatTransport {
                 return;
             }
 
-            // A lost MESSAGE_UPDATED hint: a message we have whose reactions changed meanwhile.
+            // A lost MESSAGE_UPDATED hint, or a message first read without its quote.
             messages.forEach((message) => {
                 const previous = this.messages.get(message.id);
 
@@ -2562,7 +2849,7 @@ export class ChatV2Transport implements ChatTransport {
         if (isAfter(latest?.sequence, completeTo?.sequence)) {
             view.completeTo = latest;
         }
-        scope.lastMessage = latest ?? scope.lastMessage;
+        this.noteLastMessage(scope, latest);
         await this.refreshConversation(scope, isCurrent);
     }
 
@@ -2616,12 +2903,21 @@ export class ChatV2Transport implements ChatTransport {
      * Retry stays the user's choice. An `idempotent` write (set-style, like a reaction) is a write
      * that may be repeated, so it is retried like a read. `isCurrent` is asked before every try
      * (`attempt` 0 is the first) and before re-checking what the backend supports; `false` cancels the
-     * operation without sending anything more. So does another user connecting meanwhile.
+     * operation without sending anything more. So does another user connecting meanwhile. Each try has
+     * `REQUEST_TIMEOUT_MS`; running out of time counts as a lost request. A write with a send key
+     * (`hasSendKey`) that got no answer is sent once more, unless its session ended: the backend knows the
+     * key, so it answers for a message it had saved and never saves it twice.
+     *
+     * Give a function for an operation that depends on what the backend supports: it is asked on every
+     * try, and a falsy answer means the backend doesn't have it. When the backend rejects the operation as
+     * unknown, that is looked up and the operation is sent once more. A write rejected again fails. A read
+     * rejected again (a deploy under way) counts as failed for a passing reason, so it gets the tries of
+     * any read, each with one look at most.
      */
     private async request<TResult, TVariables>(
-        operation: ChatV2Operation<TResult, TVariables>,
+        operation: ChatV2Operation<TResult, TVariables> | (() => ChatV2Operation<TResult, TVariables> | false),
         variables: TVariables,
-        { write = false, idempotent = false, isCurrent }: { write?: boolean; idempotent?: boolean; isCurrent?: (attempt: number) => boolean } = {},
+        { write = false, idempotent = false, hasSendKey = false, isCurrent }: { write?: boolean; idempotent?: boolean; hasSendKey?: boolean; isCurrent?: (attempt: number) => boolean } = {},
     ): Promise<TResult> {
         const isWrite = write || idempotent;
         const { generation, account } = this;
@@ -2630,27 +2926,64 @@ export class ChatV2Transport implements ChatTransport {
                 throw new ChatCancelledError('No longer needed.');
             }
         };
+        const pick = () => {
+            const picked = typeof operation === 'function' ? operation() : operation;
+
+            return picked && this.withConversationFields(picked);
+        };
         let rechecked = false;
 
         for (let attempt = 0; ; attempt++) {
             stopIfOver(attempt);
+
+            const current = pick();
+
+            if (!current) {
+                throw new SchemaMismatch('The backend does not have this.');
+            }
             try {
-                return await this.requestOnce(this.withConversationFields(operation), variables, isWrite);
+                const data = await this.requestOnce(current, variables, isWrite);
+
+                this.stopIfOtherUser(account);
+
+                return data;
             }
             catch (error) {
                 this.noteSignedOut(error, generation);
-                // The backend no longer knows a field we asked for (rolled back while open): learn what it
-                // supports now and send this request once more. A rejected query ran nothing, so a write may repeat.
-                if (error instanceof SchemaMismatch && !rechecked && !isCapabilityProbe(operation)) {
+                const isRejected = error instanceof SchemaMismatch && !isCapabilityProbe(current);
+
+                // A rejected query ran nothing, so a write may be sent again too.
+                if (isRejected && !rechecked) {
                     rechecked = true;
                     stopIfOver(attempt);
-                    await this.recheckCapabilities();
+
+                    const next = pick();
+                    // Another request's look may have found out while this one was on its way.
+                    const isKnown = !next || next.query !== current.query;
+
+                    // Its session is over: looking is up to the next one.
+                    if (generation !== this.generation || !(isKnown || await this.learnFromRejection(!isWrite))) {
+                        throw error;
+                    }
                     attempt -= 1;
                     continue;
                 }
-                if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !isPassingFailure(error)) {
+                if (hasSendKey && error instanceof LostAnswer && generation === this.generation && !this.isSignedOut && (!isCurrent || isCurrent(attempt))) {
+                    const data = await this.requestOnce(current, variables, isWrite, SEND_REPEAT_TIMEOUT_MS).catch((repeatError: unknown) => {
+                        this.noteSignedOut(repeatError, generation);
+                        // Not the repeat's own reason (a quota, say): the message may still be saved.
+                        throw error;
+                    });
+
+                    this.stopIfOtherUser(account);
+
+                    return data;
+                }
+                if ((write && !idempotent) || attempt + 1 >= READ_ATTEMPTS || !(isPassingFailure(error) || (isRejected && !isWrite && generation === this.generation))) {
                     throw error;
                 }
+                // Only a rejected read gets here with it set by this try: the next one may look again.
+                rechecked &&= !isRejected;
                 await this.sleep(jitteredWait(attempt + 1));
             }
         }
@@ -2667,28 +3000,36 @@ export class ChatV2Transport implements ChatTransport {
         operation: ChatV2Operation<TResult, TVariables>,
         variables: TVariables,
         write: boolean,
+        limitMs = REQUEST_TIMEOUT_MS,
     ): Promise<TResult> {
         let payload: { data?: TResult | null; errors?: GraphQLErrorShape[] };
 
         try {
-            const response = await this.fetchImpl(this.options.graphqlUrl, {
-                method: 'POST',
-                credentials: 'include',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'apollo-require-preflight': 'true',
-                    // Authoritative primary reads. Token-based reads are an optimization to agree with BE.
-                    'X-Chat-Consistency': 'primary',
-                    // Geo mode routes chat writes to the write origin by this header.
-                    ...(write ? { 'X-Chat-Route': 'write' } : {}),
-                },
-                body: JSON.stringify({ query: operation.query, operationName: operation.name, variables }),
-            });
+            payload = await withinTimeLimit(async (signal) => {
+                const response = await this.fetchImpl(this.options.graphqlUrl, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'apollo-require-preflight': 'true',
+                        // Authoritative primary reads. Token-based reads are an optimization to agree with BE.
+                        'X-Chat-Consistency': 'primary',
+                        // Geo mode routes chat writes to the write origin by this header.
+                        ...(write ? { 'X-Chat-Route': 'write' } : {}),
+                    },
+                    signal,
+                    body: JSON.stringify({ query: operation.query, operationName: operation.name, variables }),
+                });
 
-            payload = await response.json() as typeof payload;
+                return await response.json() as typeof payload;
+            }, limitMs);
         }
-        catch {
-            throw new PassingFailure('Chat request did not complete.');
+        catch (error) {
+            // Something did answer, but not chat: a proxy's error page, say.
+            if (error instanceof SyntaxError) {
+                throw new PassingFailure('Chat answer could not be read.');
+            }
+            throw new LostAnswer('Chat request did not complete.');
         }
 
         const [firstError] = payload.errors ?? [];

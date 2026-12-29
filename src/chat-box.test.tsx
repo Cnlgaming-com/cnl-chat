@@ -544,7 +544,7 @@ describe('ChatBox with a Phase 1 backend', () => {
             disconnect() {}
         };
         transport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false });
-        transport.capabilities = CHAT_V2_CAPABILITIES;
+        transport.capabilities = { ...CHAT_V2_CAPABILITIES, reply: false, reactions: false };
     });
 
     afterEach(() => {

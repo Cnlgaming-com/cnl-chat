@@ -1,5 +1,8 @@
 /** Test helpers: a fake Chat v2 backend and live-update socket for `ChatV2Transport`. */
+import type { GraphQLSchema } from 'graphql';
 import type { ClientOptions, Sink } from 'graphql-ws';
+
+import { buildSchema, getOperationAST, getVariableValues, parse, validate } from 'graphql';
 
 export const REMOTE_ID = '11111111-1111-4111-8111-111111111111';
 export const API = 'http://api.test';
@@ -10,6 +13,8 @@ export interface Call {
     variables: { input?: Record<string, unknown> };
     headers: Record<string, string>;
     credentials?: RequestCredentials;
+    /** Not understood: the backend ran nothing. */
+    isRejected?: boolean;
 }
 
 export type Handler = (call: Call) => unknown;
@@ -54,21 +59,257 @@ export function conversation(extra: Record<string, unknown> = {}) {
     };
 }
 
+/** What each level added, oldest first. A level knows everything up to its own name. */
+export const LEVELS = [
+    'before1C',
+    '1C',
+    '1D',
+    'followerNames',
+    'inboxOrderSearch',
+    'customerId',
+    'welcomeLines',
+    'welcomeLinesFallback',
+    'doneAt',
+] as const;
+type ReleasedLevel = typeof LEVELS[number];
+/** `production`: `chatV2Capabilities` has every field, but the welcome lines themselves aren't there. */
+export type Level = ReleasedLevel | 'production';
+
+/** The capability query that came with each level, and the field a backend before it rejects. */
+const PROBES: Array<{ level: ReleasedLevel; name: string; field: string; type: string }> = [
+    { level: '1C', name: 'GetChatV2Capabilities', field: 'chatV2Capabilities', type: 'Query' },
+    ...([
+        ['1D', 'Full', 'staffStart'],
+        ['followerNames', 'Followers', 'followerNames'],
+        ['inboxOrderSearch', 'OrderSearch', 'inboxOrderSearch'],
+        ['customerId', 'CustomerId', 'customerId'],
+        ['welcomeLines', 'WelcomeLines', 'welcomeLines'],
+        ['welcomeLinesFallback', 'WelcomeFallback', 'welcomeLinesFallback'],
+        ['doneAt', 'DoneAt', 'doneAt'],
+    ] as const).map(([level, suffix, field]) => ({ level, name: `GetChatV2Capabilities${suffix}`, field, type: 'T_ChatV2Capabilities' })),
+];
+
+export const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+/** The answer of a backend at `level` to its own capability query. */
+function capabilitiesOf(level: ReleasedLevel, isProduction: boolean) {
+    const added = (name: ReleasedLevel, fields: Record<string, unknown>) => (LEVELS.indexOf(name) <= LEVELS.indexOf(level) ? fields : {});
+
+    return {
+        reply: true,
+        reactions: true,
+        reactionEmojis: REACTION_EMOJIS,
+        ...added('1D', { staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: true }),
+        ...added('followerNames', { followerNames: true }),
+        ...added('inboxOrderSearch', { inboxOrderSearch: true }),
+        ...added('customerId', { customerId: true }),
+        ...added('welcomeLines', { welcomeLines: !isProduction }),
+        ...added('welcomeLinesFallback', { welcomeLinesFallback: !isProduction }),
+        ...added('doneAt', { doneAt: true }),
+    };
+}
+
+/** The part of the backend's schema this package uses, as it was at `level`. */
+function schemaOf(level: Level): GraphQLSchema {
+    const rank = LEVELS.indexOf(level === 'production' ? 'doneAt' : level);
+    const flag = (name: ReleasedLevel, sdl: string) => (rank >= LEVELS.indexOf(name) ? sdl : '');
+    /** The welcome lines: production has only their capability flags. */
+    const welcome = (name: ReleasedLevel, sdl: string) => (level === 'production' ? '' : flag(name, sdl));
+    const response = (name: string, result: string) => `type ${name} { success: Boolean! message: String result: ${result} }`;
+    const attachment = 'id: String! kind: String fileName: String available: Boolean byteSize: Int format: String width: Int height: Int mime: String originalUrl: String';
+
+    return buildSchema(`
+enum E_ChatV2Audience { CUSTOMER STAFF }
+enum E_ChatV2Channel { GENERAL ORDER }
+enum E_ChatV2InboxFilter { ALL FOLLOWING }
+
+input Input_ChatV2Scope { audience: E_ChatV2Audience! channel: E_ChatV2Channel orderId: String conversationId: String }
+input Input_ChatV2StaffConversation { audience: E_ChatV2Audience! channel: E_ChatV2Channel! orderId: String customerId: String }
+input Input_ChatV2Page { audience: E_ChatV2Audience! cursor: String limit: Int filter: E_ChatV2InboxFilter search: String ${flag('1D', 'channel: E_ChatV2Channel')} }
+input Input_ChatV2Messages { audience: E_ChatV2Audience! conversationId: String! cursor: String limit: Int }
+input Input_SendChatV2Message {
+  audience: E_ChatV2Audience! channel: E_ChatV2Channel orderId: String conversationId: String
+  sendKey: String! text: String attachmentIds: [String!] ${flag('1C', 'replyToMessageId: String')}
+}
+input Input_MarkChatV2Read { audience: E_ChatV2Audience! conversationId: String! sequence: String! }
+input Input_MarkChatV2Done { audience: E_ChatV2Audience! conversationId: String! expectedLatestMessageSequence: String! doneKey: String! }
+input Input_ChatV2ImageIntent { audience: E_ChatV2Audience! channel: E_ChatV2Channel orderId: String conversationId: String }
+input Input_ChatV2ImageId { audience: E_ChatV2Audience! attachmentId: String! }
+
+type T_ChatV2Conversation {
+  id: ID! channel: E_ChatV2Channel! orderId: String latestMessageSequence: String! lastMessageAt: String lastReadSequence: String!
+  unreadCount: Int! unreadCountCapped: Boolean! done: Boolean! doneRevision: Int! doneThroughSequence: String markDoneAvailable: Boolean!
+  ${flag('1D', 'peerLastReadSequence: String! customerName: String orderCode: String')}
+  ${flag('followerNames', 'followerNames: [String!] following: Boolean!')}
+  ${flag('customerId', 'customerId: String')}
+  ${welcome('welcomeLines', 'welcomeLines: [String!]')}
+  ${flag('doneAt', 'doneAt: String')}
+}
+type T_ChatV2ConversationPage { items: [T_ChatV2Conversation!]! nextCursor: String }
+type T_ChatV2Attachment { ${attachment} }
+type T_ChatV2Message {
+  id: String! authorId: String! authorName: String kind: String! sequence: String! sentAt: String! contentFormat: String! body: String!
+  attachments: [T_ChatV2Attachment!]!
+  ${flag('1C', 'replyTo: T_ChatV2ReplyPreview reactions: [T_ChatV2Reaction!]!')}
+}
+type T_ChatV2MessagePage { items: [T_ChatV2Message!]! nextCursor: String }
+type T_ChatV2Send { kind: String! conversationId: String! messageId: String! sequence: String! sentAt: String! }
+type T_ChatV2Read { lastReadSequence: String! }
+type T_ChatV2Done { kind: String! changed: Boolean! done: Boolean! doneRevision: Int! }
+type T_ChatV2MediaCapabilities { uploadAvailable: Boolean! formats: [String!]! maxAttachments: Int! maxBytes: Int! maxEdge: Int! maxPixels: Int! }
+type T_ChatV2ImageIntent { ${attachment} state: String! }
+type T_ChatV2Signal {
+  kind: String! conversationId: String sequence: String
+  ${flag('1C', 'messageId: String')}
+  ${welcome('welcomeLinesFallback', 'customerId: String')}
+}
+${response('R_Conversation', 'T_ChatV2Conversation')}
+${response('R_Conversations', 'T_ChatV2ConversationPage')}
+${response('R_Messages', 'T_ChatV2MessagePage')}
+${response('R_Send', 'T_ChatV2Send')}
+${response('R_Read', 'T_ChatV2Read')}
+${response('R_Done', 'T_ChatV2Done')}
+${response('R_Media', 'T_ChatV2MediaCapabilities')}
+${response('R_Image', 'T_ChatV2ImageIntent')}
+
+type Query {
+  chatV2Conversation(input: Input_ChatV2Scope!): R_Conversation!
+  chatV2StaffConversation(input: Input_ChatV2StaffConversation!): R_Conversation!
+  chatV2Conversations(input: Input_ChatV2Page!): R_Conversations!
+  chatV2Messages(input: Input_ChatV2Messages!): R_Messages!
+  chatV2MediaCapabilities(input: Input_ChatV2Scope!): R_Media!
+}
+type Mutation {
+  sendChatV2Message(input: Input_SendChatV2Message!): R_Send!
+  markChatV2Read(input: Input_MarkChatV2Read!): R_Read!
+  markChatV2Done(input: Input_MarkChatV2Done!): R_Done!
+  createChatV2ImageIntent(input: Input_ChatV2ImageIntent!): R_Image!
+  completeChatV2ImageUpload(input: Input_ChatV2ImageId!): R_Image!
+  discardChatV2Image(input: Input_ChatV2ImageId!): R_Image!
+}
+type Subscription {
+  chatV2Updates(input: Input_ChatV2Messages!): T_ChatV2Signal!
+  chatV2Inbox(audience: E_ChatV2Audience!): T_ChatV2Signal!
+}
+${flag('1C', `
+type T_ChatV2ReplyPreview { messageId: String! available: Boolean! sequence: String authorName: String kind: String body: String attachmentCount: Int! }
+type T_ChatV2Reaction { emoji: String! count: Int! mine: Boolean! names: [String!]! }
+type T_ChatV2ReactionResult { messageId: String! reactions: [T_ChatV2Reaction!]! consistencyToken: String }
+type T_ChatV2Capabilities {
+  reply: Boolean! reactions: Boolean! reactionEmojis: [String!]!
+  ${flag('1D', 'staffStart: Boolean! inboxSearch: Boolean! readReceipts: Boolean! customerUnread: Boolean!')}
+  ${flag('followerNames', 'followerNames: Boolean!')}
+  ${flag('inboxOrderSearch', 'inboxOrderSearch: Boolean!')}
+  ${flag('customerId', 'customerId: Boolean!')}
+  ${flag('welcomeLines', 'welcomeLines: Boolean!')}
+  ${flag('welcomeLinesFallback', 'welcomeLinesFallback: Boolean!')}
+  ${flag('doneAt', 'doneAt: Boolean!')}
+}
+input Input_ChatV2Capabilities { audience: E_ChatV2Audience! }
+input Input_ChatV2MessagesByIds { audience: E_ChatV2Audience! conversationId: String! ids: [String!]! }
+input Input_SetChatV2Reaction { audience: E_ChatV2Audience! conversationId: String! messageId: String! emoji: String! active: Boolean! }
+${response('R_Capabilities', 'T_ChatV2Capabilities')}
+${response('R_MessagesByIds', '[T_ChatV2Message!]')}
+${response('R_Reaction', 'T_ChatV2ReactionResult')}
+extend type Query {
+  chatV2Capabilities(input: Input_ChatV2Capabilities!): R_Capabilities!
+  chatV2MessagesByIds(input: Input_ChatV2MessagesByIds!): R_MessagesByIds!
+}
+extend type Mutation { setChatV2Reaction(input: Input_SetChatV2Reaction!): R_Reaction! }
+`)}
+${flag('1D', `
+input Input_OpenChatV2Conversation { audience: E_ChatV2Audience! channel: E_ChatV2Channel! orderId: String customerId: String }
+input Input_ChatV2CustomerUnread { audience: E_ChatV2Audience! }
+type T_ChatV2CustomerUnreadItem { conversationId: String! channel: E_ChatV2Channel! orderId: String orderCode: String unreadCount: Int! }
+type T_ChatV2CustomerUnread { unreadCount: Int! unreadCountCapped: Boolean! items: [T_ChatV2CustomerUnreadItem!]! }
+${response('R_CustomerUnread', 'T_ChatV2CustomerUnread')}
+extend type Query { chatV2CustomerUnread(input: Input_ChatV2CustomerUnread!): R_CustomerUnread! }
+extend type Mutation { openChatV2Conversation(input: Input_OpenChatV2Conversation!): R_Conversation! }
+extend type Subscription { chatV2CustomerInbox(audience: E_ChatV2Audience!): T_ChatV2Signal! }
+`)}
+${flag('inboxOrderSearch', `
+input Input_ChatV2InboxOrderSearch { audience: E_ChatV2Audience! search: String! cursor: String limit: Int filter: E_ChatV2InboxFilter }
+type T_ChatV2InboxOrderSearchRow { orderId: String! orderCode: String customerId: String customerName: String conversation: T_ChatV2Conversation }
+type T_ChatV2InboxOrderSearchPage { items: [T_ChatV2InboxOrderSearchRow!]! nextCursor: String }
+${response('R_InboxOrderSearch', 'T_ChatV2InboxOrderSearchPage')}
+extend type Query { chatV2InboxOrderSearch(input: Input_ChatV2InboxOrderSearch!): R_InboxOrderSearch! }
+`)}
+${welcome('welcomeLines', `
+input Input_SetChatV2CustomerLocale { conversationId: String${rank >= LEVELS.indexOf('welcomeLinesFallback') ? '' : '!'} locale: String! }
+type T_ChatV2CustomerLocale { changed: Boolean! }
+${response('R_CustomerLocale', 'T_ChatV2CustomerLocale')}
+extend type Mutation { setChatV2CustomerLocale(input: Input_SetChatV2CustomerLocale!): R_CustomerLocale! }
+`)}
+${welcome('welcomeLinesFallback', `
+input Input_ChatV2StaffWelcomeLines { audience: E_ChatV2Audience! orderId: String! }
+type T_ChatV2StaffWelcomeLines { customerId: String lines: [String!]! }
+${response('R_StaffWelcomeLines', 'T_ChatV2StaffWelcomeLines')}
+extend type Query { chatV2StaffWelcomeLines(input: Input_ChatV2StaffWelcomeLines!): R_StaffWelcomeLines! }
+`)}`);
+}
+
+const schemas = new Map<Level, GraphQLSchema>();
+
+/** Why a backend at `level` doesn't take this operation, as a GraphQL server finds out before running it. */
+function findRejection(level: Level, query: string, variables: Record<string, unknown>): { code: string; message: string } | undefined {
+    const schema = schemas.get(level) ?? schemaOf(level);
+
+    schemas.set(level, schema);
+
+    const document = parse(query);
+    const [problem] = validate(schema, document);
+
+    if (problem) {
+        return { code: 'GRAPHQL_VALIDATION_FAILED', message: problem.message };
+    }
+
+    const [badVariable] = getVariableValues(schema, getOperationAST(document)?.variableDefinitions ?? [], variables).errors ?? [];
+
+    return badVariable && { code: 'BAD_USER_INPUT', message: badVariable.message };
+}
+
+/**
+ * Whether a capability handler answers like a backend without that query. One that fails in any
+ * other way (busy, silent, a lost connection) belongs to a backend that knows it.
+ */
+function isRejecting(handler: Handler, operationName: string): boolean {
+    try {
+        const answer = handler({ operationName, variables: { input: {} }, headers: {} });
+
+        if (answer instanceof Promise) {
+            answer.catch(() => undefined);
+
+            return false;
+        }
+
+        return (answer as ReturnType<typeof graphqlError>).errors?.[0]?.extensions.code === 'GRAPHQL_VALIDATION_FAILED';
+    }
+    catch {
+        return false;
+    }
+}
+
+/** The one a new `FakeWs` belongs to: tests make the backend first. */
+let newestBackend: FakeBackend | undefined;
+
+/**
+ * Answers with its handlers, but first rejects what its level doesn't know, as the real one does.
+ * The level is the newest whose capability query is answered, or the one given to `setLevel`.
+ */
 export class FakeBackend {
+    private readonly rejectedProbes = new Set<string>();
+    private isProduction = false;
+    /** Answers every request for what the backend supports instead, e.g. as busy. The level stays. */
+    failLook: Handler | undefined;
     calls: Call[] = [];
     assetReads: Array<{ url: string; init?: RequestInit | undefined }> = [];
     handlers = new Map<string, Handler>();
 
     constructor() {
+        newestBackend = this;
         this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
-        // Before welcomeLinesFallback, welcomeLines, customerId, inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
-        this.on('GetChatV2CapabilitiesDoneAt', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "doneAt" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesWelcomeFallback', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "welcomeLinesFallback" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesWelcomeLines', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "welcomeLines" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesCustomerId', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "customerId" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "inboxOrderSearch" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesFull', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "staffStart" on type "T_ChatV2Capabilities".'));
+        // Before release 1C, unless a test turns more on.
+        this.setLevel('before1C');
         this.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
             uploadAvailable: true,
             formats: ['JPEG', 'PNG'],
@@ -81,6 +322,42 @@ export class FakeBackend {
 
     on(operationName: string, handler: Handler) {
         this.handlers.set(operationName, handler);
+        if (PROBES.some(probe => probe.name === operationName)) {
+            this.rejectedProbes[isRejecting(handler, operationName) ? 'add' : 'delete'](operationName);
+        }
+    }
+
+    /** Becomes a backend of `level`, also while a transport uses it (a deploy or a rollback). */
+    setLevel(level: Level) {
+        const released = level === 'production' ? 'doneAt' : level;
+
+        this.isProduction = level === 'production';
+        PROBES.forEach((probe) => {
+            const isKnown = LEVELS.indexOf(probe.level) <= LEVELS.indexOf(released);
+
+            this.on(probe.name, () => (isKnown
+                ? ok('chatV2Capabilities', capabilitiesOf(probe.level, level === 'production'))
+                : graphqlError('GRAPHQL_VALIDATION_FAILED', `Cannot query field "${probe.field}" on type "${probe.type}".`)));
+        });
+    }
+
+    get level(): Level {
+        return this.isProduction ? 'production' : PROBES.findLast(probe => !this.rejectedProbes.has(probe.name))?.level ?? 'before1C';
+    }
+
+    /** Why this backend doesn't take an operation, if it doesn't. */
+    reject(query: string, variables: Record<string, unknown>) {
+        return findRejection(this.level, query, variables);
+    }
+
+    /** Requests for what the backend supports, by name. */
+    get looks() {
+        return this.calls.map(call => call.operationName).filter(name => PROBES.some(probe => probe.name === name));
+    }
+
+    /** Every request this backend understood. */
+    get answered() {
+        return this.calls.filter(call => !call.isRejected);
     }
 
     count(operationName: string) {
@@ -111,7 +388,16 @@ export class FakeBackend {
 
         this.calls.push(call);
 
-        const handler = this.handlers.get(body.operationName);
+        const failLook = PROBES.some(probe => probe.name === body.operationName) ? this.failLook : undefined;
+        const rejection = failLook ? undefined : this.reject(body.query ?? '', body.variables);
+
+        if (rejection) {
+            call.isRejected = true;
+
+            return new Response(JSON.stringify(graphqlError(rejection.code, rejection.message)), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+
+        const handler = failLook ?? this.handlers.get(body.operationName);
 
         if (!handler) {
             throw new Error(`No handler for ${body.operationName}`);
@@ -126,6 +412,8 @@ export class FakeWs {
     subscriptions: Array<{ payload: { query: string; variables?: Record<string, unknown> | null }; sink: Sink; disposed: boolean }> = [];
     disposed = false;
 
+    constructor(private readonly backend = newestBackend) {}
+
     create = (options: ClientOptions) => {
         this.options = options;
 
@@ -134,6 +422,17 @@ export class FakeWs {
                 const entry = { payload, sink, disposed: false };
 
                 this.subscriptions.push(entry);
+
+                // Over the socket the reason comes without a code.
+                const rejection = this.backend?.reject(payload.query, payload.variables ?? {});
+
+                if (rejection) {
+                    void Promise.resolve().then(() => {
+                        if (!entry.disposed) {
+                            sink.error([{ message: rejection.message }]);
+                        }
+                    });
+                }
 
                 return () => {
                     entry.disposed = true;
@@ -189,7 +488,8 @@ export function holdNext(backend: FakeBackend, operationName: string, { late = f
     const gate = deferred();
     let isHeld = false;
 
-    backend.on(operationName, async (call) => {
+    // Not `on`: holding an answer doesn't change what the backend knows.
+    backend.handlers.set(operationName, async (call) => {
         if (isHeld) {
             return answer(call);
         }
