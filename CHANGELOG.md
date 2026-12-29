@@ -43,6 +43,7 @@ Everything below needs a backend with `staffAlerts` that has its switch on.
   The inbox works meanwhile. When alerts turn on, older messages don't ring.
 - **A message that the open chat reads at once is announced once**, also when a snapshot comes in between. One
   that a reply or Done had already handled by then is not announced by that snapshot.
+- **An open chat asks at most three times for a message that its row tells of and the server doesn't list.**
 - **Staff alerts are pushed, not polled.** `transport.staffAlerts` (`StaffAlertStore`) says which chats
   wait for an answer and since when, this agent's unread messages per kind, the server clock, and when
   new messages arrive (`onArrival`: a list with one item per chat, with `unreadCount`, `toast` and `chime`, so the app

@@ -1634,6 +1634,28 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(backend.names).toEqual([]);
         });
 
+        it('stops asking for a message of the open chat that the server never lists, and asks again for the next one', async () => {
+            fill(5);
+            await start();
+            await load();
+
+            const open = rowOf('003');
+
+            transport.watch(open.id);
+            await transport.listMessages(open.id);
+            await settle();
+            backend.override.set('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: [], nextCursor: null }));
+            backend.calls.length = 0;
+            ws.send(backend.write('003', 'Never listed').inbox);
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(backend.count('GetChatV2MessagesWithReactions')).toBe(3);
+
+            ws.send(backend.write('003', 'Listed again').inbox);
+            backend.override.clear();
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(events).toContainEqual({ type: 'message:new', message: expect.objectContaining({ conversationId: open.id, text: 'Listed again' }) });
+        });
+
         it('shows a "thanks" in a colleague\'s chat whose signal was lost (48)', async () => {
             fill(3);
             await start();

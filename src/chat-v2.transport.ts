@@ -122,6 +122,8 @@ const MAX_PAGE = 50;
 const LIVE_PAGE = 30;
 /** How long an open chat may lack a message its row has told of, before it is fetched. */
 const THREAD_CHECK_MS = 2000;
+/** How often it asks for one missing message: the server may never list it. The next message starts again. */
+const THREAD_CHECK_TRIES = 3;
 const INBOX_PAGE = 50;
 /** The same on a backend with `capabilities.staffAlerts`, where the list stays current by itself. */
 const STAFF_ALERTS_INBOX_PAGE = 20;
@@ -732,6 +734,8 @@ export class ChatV2Transport implements ChatTransport {
     private readonly live = new Map<string, LiveListener>();
     private readonly refreshing = new Map<string, { running: boolean; dirty: boolean }>();
     private readonly threadChecks = new Map<string, ReturnType<typeof setTimeout>>();
+    /** By chat: the missing message `checkThread` last asked for, and how often. */
+    private readonly threadTries = new Map<string, { sequence: string; count: number }>();
     private me: ChatUser | null = null;
     private ws: ChatV2WsClient | null = null;
     private mediaLoaded = false;
@@ -977,6 +981,7 @@ export class ChatV2Transport implements ChatTransport {
         this.refreshing.clear();
         this.threadChecks.forEach(timer => clearTimeout(timer));
         this.threadChecks.clear();
+        this.threadTries.clear();
         this.capabilityRecheck = undefined;
         this.hasLooked = false;
         this.capabilityRetries = 0;
@@ -3815,7 +3820,11 @@ export class ChatV2Transport implements ChatTransport {
             return this.live.has(key) && !!view?.isLoaded && isAfter(scope.lastMessage?.sequence, view.completeTo?.sequence);
         };
 
-        if (!this.hasStaffAlerts || this.threadChecks.has(key) || !isBehind()) {
+        const sequence = scope.lastMessage?.sequence;
+        const tries = this.threadTries.get(key);
+        const count = tries && tries.sequence === sequence ? tries.count : 0;
+
+        if (!sequence || !this.hasStaffAlerts || this.threadChecks.has(key) || !isBehind() || count >= THREAD_CHECK_TRIES) {
             return;
         }
         this.threadChecks.set(key, setTimeout(() => {
@@ -3827,6 +3836,7 @@ export class ChatV2Transport implements ChatTransport {
                 // Its notice can be lost as well, and once shown the message is read: the alerts come first.
                 const { generation } = this;
 
+                this.threadTries.set(key, { sequence, count: count + 1 });
                 void this.alertSync.refresh().then(() => generation === this.generation && isBehind() ? this.refresh(key) : undefined);
             }
         }, THREAD_CHECK_MS));
