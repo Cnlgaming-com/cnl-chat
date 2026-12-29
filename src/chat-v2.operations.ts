@@ -79,7 +79,7 @@ export interface ChatV2Conversation {
     doneRevision: number;
     /** Sequence of the last message the most recent Done covered. */
     doneThroughSequence?: string | null;
-    /** Staff only: when the most recent Done was saved. Asked for only when `capabilities.doneAt` is true. */
+    /** Staff only: when the most recent Done was saved. Not asked for on a backend known to lack it. */
     doneAt?: string | null;
     /** Staff viewers get followers (excluding the viewer) in first-reply order; customers get names in GENERAL (`[]` when none) and `null` in ORDER. */
     followerNames?: string[] | null;
@@ -92,9 +92,9 @@ export interface ChatV2Conversation {
     customerName?: string | null;
     /** Release 1D, staff only. */
     orderCode?: string | null;
-    /** Staff only: the customer's user id. Asked for only when `capabilities.customerId` is true. */
+    /** Staff only: the customer's user id. Not asked for on a backend known to lack it. */
     customerId?: string | null;
-    /** Staff only: the welcome lines in the customer's language. Asked for only when `capabilities.welcomeLines` is true. */
+    /** Staff only: the welcome lines in the customer's language. Not asked for on a backend known to lack them. */
     welcomeLines?: string[] | null;
 }
 
@@ -226,8 +226,8 @@ export interface ChatV2Signal {
 const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision doneThroughSequence markDoneAvailable';
 /** Release 1D (read receipts, names, staff start, search). A backend without it rejects these fields. */
 /**
- * Follower conversation fields, added to conversation queries only when the backend advertises
- * `capabilities.followerNames`.
+ * Follower conversation fields, added to conversation queries unless the backend is known to lack
+ * them (`capabilities.followerNames`).
  */
 const FOLLOWER_CONVERSATION_FIELDS = 'followerNames following';
 
@@ -238,14 +238,14 @@ export function withFollowerConversationFields<TResult, TVariables>(op: ChatV2Op
         : op;
 }
 
-/** Added to conversation queries only when the backend advertises `capabilities.customerId`. */
+/** Added to staff conversation queries unless the backend is known to lack it (`capabilities.customerId`). */
 export function withCustomerIdConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
     return op.query.includes('doneThroughSequence')
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence customerId') }
         : op;
 }
 
-/** Added to conversation queries only when the backend advertises `capabilities.doneAt`. */
+/** Added to staff conversation queries unless the backend is known to lack it (`capabilities.doneAt`). */
 export function withDoneAtConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
     return op.query.includes('doneThroughSequence')
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence doneAt') }
@@ -394,7 +394,7 @@ query GetChatV2CapabilitiesOrderSearch($input: Input_ChatV2Capabilities!) {
   }
 }`);
 
-/** Added to conversation queries only when the backend advertises `capabilities.welcomeLines`. */
+/** Added to staff conversation queries unless the backend is known to lack it (`capabilities.welcomeLines`). */
 export function withWelcomeLinesConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
     return op.query.includes('doneThroughSequence')
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence welcomeLines') }

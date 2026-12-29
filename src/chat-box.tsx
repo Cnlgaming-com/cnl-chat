@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 
 import type { ChatConversation, ChatFailureReason } from './chat.type.ts';
 
+import { useChatDraftStore } from './chat-drafts.ts';
 import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
 import { chatThemeStyle } from './chat-theme.ts';
@@ -40,9 +41,13 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
     const { transport, me, connection, retryConnection, loginPrompt, appearance } = useChat();
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
-    const [conversation, setConversation] = useState<ChatConversation | null>(null);
+    // Every account has its own drafts, so they tell whose chat was opened.
+    const account = useChatDraftStore();
+    const [opened, setOpened] = useState<{ account: object; conversation: ChatConversation } | null>(null);
+    const [failed, setFailed] = useState<{ account: object; reason: ChatFailureReason | 'unknown' } | null>(null);
+    const conversation = opened?.account === account ? opened.conversation : null;
     /** Why opening failed; `null` while it hasn't. */
-    const [openFailure, setOpenFailure] = useState<ChatFailureReason | 'unknown' | null>(null);
+    const openFailure = failed?.account === account ? failed.reason : null;
     const [openAttempt, setOpenAttempt] = useState(0);
     const meId = me?.id;
     const isFilled = className?.includes('h-full');
@@ -56,7 +61,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
         let cancelled = false;
 
         // eslint-disable-next-line react-hooks/set-state-in-effect
-        setOpenFailure(null);
+        setFailed(null);
         transport.openConversation({
             ...(orderId ? { orderId } : {}),
             ...(orderCode ? { orderCode } : {}),
@@ -64,26 +69,26 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
             ...(customerId ? { customerId } : {}),
             ...(skipUpdateOrder ? { skipUpdateOrder } : {}),
         })
-            .then((opened) => {
+            .then((next) => {
                 if (!cancelled) {
-                    setConversation(opened);
+                    setOpened({ account, conversation: next });
                 }
             })
             .catch((error: unknown) => {
                 if (!cancelled) {
-                    setOpenFailure(getFailureReason(error) ?? 'unknown');
+                    setFailed({ account, reason: getFailureReason(error) ?? 'unknown' });
                 }
             });
 
         return () => {
             cancelled = true;
         };
-    }, [transport, meId, connection, orderId, orderCode, customerName, customerId, skipUpdateOrder, openAttempt]);
+    }, [transport, account, meId, connection, orderId, orderCode, customerName, customerId, skipUpdateOrder, openAttempt]);
 
     // Keep the header current: a chat that starts on the first message gets the server's name and code.
     useEffect(() => transport.subscribe((event) => {
         if (event.type === 'conversation') {
-            setConversation(current => (current?.id === event.conversation.id ? event.conversation : current));
+            setOpened(current => (current?.conversation.id === event.conversation.id ? { ...current, conversation: event.conversation } : current));
         }
     }), [transport]);
 

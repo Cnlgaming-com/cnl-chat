@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.7.23 - 2026-12-29
+
+- **Leaving a chat keeps the unsent message.** The text, the quote and the photos are still in the
+  message box when the chat is opened again, and photos go on uploading meanwhile. Before, leaving
+  emptied the box and cancelled the uploads. Unsent messages are gone after a page reload, a logout or
+  a switch to another account. Cancelling an edit brings the unsent text back too.
+- **A message with photos shows in the chat once it is saved.** Until then it stays in the message box,
+  which is locked while it sends, also when the chat is left and opened again. If sending fails, nothing
+  is lost: the reason shows above the box and Send tries again without sending it twice. Expired photos
+  are marked in the box, each with Retry and Remove. If only the answer got lost and the message shows in
+  the chat, its photos leave the box by themselves, and so do its text and quote unless they were changed
+  since. `onMessageSent` is called once for it too. Messages without photos show at once, as before.
+- **`markDone` no longer counts messages that an earlier look at the chat was still loading.** A jump
+  to a quoted message or search result stops when the chat is left, so the messages it would have
+  loaded aren't taken as seen when the chat is opened again.
+- **A Done pressed before an account switch is never sent for the next account.** When the session
+  changes before it is sent, it fails with `staleState` and nothing is marked done.
+- **A slow, older answer no longer undoes a reaction** in a chat that was left and opened again.
+- **The answer to a message sent just before an account switch** no longer changes the next account's
+  chat list or reloads its chats.
+- **A chat left open during an account switch starts afresh for the next account.** It shows none of the
+  previous user's failed or unsent messages, never sends their text, files or voice clips as the next
+  user, and loads its messages again. The same user reconnecting keeps the open chat as it is.
+- **A chat window given another conversation** no longer shows messages still loading for the one before.
+- **A file added while a message is being edited** no longer takes the quote of the unsent message.
+- **Mock transport:** a photo upload on its way finishes when the same user reconnects.
+- **Chat requests no longer wait forever.** Each try gets 30 seconds, then fails as `temporary`. Loading
+  (and changes that are safe to repeat, like a reaction) is tried again by itself, as after a lost
+  connection. Done can be pressed again.
+- **A message no longer shows as both sent and failed.** When no answer comes, it is sent once more with
+  the same key, so one that was already saved shows as sent, and never twice. If that gets no answer
+  within 10 seconds either, it shows as not sent, with Retry. Not after an error answer, a logout or a
+  switch to another account.
+- **A photo upload fails after 60 seconds without progress**, and can be retried or removed. A slow upload
+  that keeps moving isn't stopped. A custom `uploadBytes` sets its own limit.
+- **Every feature is on when a chat starts, welcome lines included.** The transport no longer asks
+  `chatV2Capabilities` first, so an up-to-date backend gets one request less for each chat start. Apps
+  change nothing. `CHAT_V2_CAPABILITIES` now has `reply` and `reactions` on, with the six emoji, and
+  `transport.capabilities` shows them before `connect`.
+- **An older backend still works.** When it rejects something it doesn't know, the transport asks once what
+  it supports, turns off the rest and sends the request once more. The first use of a missing feature
+  costs one rejected request and one look, shared by all requests rejected together. The backend must
+  keep `chatV2Capabilities`.
+- **Chat keeps working during a deploy**, when servers of two versions answer. Loading that is rejected
+  again after a look is tried up to three times. A live subscription that is still not understood goes on
+  with fewer fields and changes nothing else.
+- **A feature the backend answers `false` for is turned off only when a look happens**, so after a
+  rejected request. The same goes for an emoji list other than the default.
+- **A slow or busy backend no longer hides features for good.** If the look fails, the chat keeps what it
+  knows. Only one that can't start otherwise starts with text and images only. It looks again up to three
+  times by itself and on every reconnect; reply, reactions and the rest then turn on without a reload.
+- **A search or a chat still loading during an account switch** is cancelled, and never shows up in the next
+  account's chat list. Nothing goes on for a session that the app ends while it handles a chat event.
+- **A quoted message appears after a refetch**, also when the message was first loaded without its quote.
+  A quote that changed, or whose original was removed, is updated too.
+- **Unread counts stop quietly on a backend without them**, instead of showing "Reconnecting" again and again.
+- **A cancelled photo upload is always reported as cancelled**, also when its last step fails. One still
+  running when another user signs in is never completed for them.
+- **Photo messages that were refused are forgotten** once their photos have left the message box. One whose
+  answer got lost is still remembered, so `onMessageSent` is called when it turns out to be saved.
+
 ## 0.7.22 - 2026-12-27
 
 - **`markDone` no longer completes a message the agent hasn't seen.** It checked only for messages saved

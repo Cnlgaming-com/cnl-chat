@@ -1,174 +1,13 @@
-import type { ClientOptions, Sink } from 'graphql-ws';
-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { UploadResponse } from './chat-v2.transport.ts';
 import type { ChatEvent } from './chat.type.ts';
 
 import { getFailureReason, isChatCancelled } from './chat-transport.error.ts';
+import { API, conversation, FakeBackend, FakeWs, flush, graphqlError, holdNext, ok, REMOTE_ID, remoteMessage } from '../test/chat-v2-backend.ts';
 import { ChatV2Transport, toChatV2Error, toSendKey, UPLOAD_ATTEMPTS, uploadRetryWait } from './chat-v2.transport.ts';
 
 const ME = { id: 'user-1', name: 'Linh' };
-const REMOTE_ID = '11111111-1111-4111-8111-111111111111';
-const API = 'http://api.test';
-
-interface Call {
-    operationName: string;
-    query?: string;
-    variables: { input?: Record<string, unknown> };
-    headers: Record<string, string>;
-    credentials?: RequestCredentials;
-}
-
-type Handler = (call: Call) => unknown;
-
-function ok(field: string, result: unknown) {
-    return { data: { [field]: { success: true, message: 'OK', result } } };
-}
-
-function graphqlError(code: string, message: string) {
-    return { errors: [{ message, extensions: { code } }] };
-}
-
-function remoteMessage(id: string, sequence: string, extra: Record<string, unknown> = {}) {
-    return {
-        id,
-        authorId: 'agent-7',
-        authorName: 'An',
-        kind: 'AGENT',
-        sequence,
-        sentAt: '2026-11-27T03:00:00.000Z',
-        contentFormat: 'PLAIN',
-        body: `body ${id}`,
-        attachments: [],
-        ...extra,
-    };
-}
-
-function conversation(extra: Record<string, unknown> = {}) {
-    return {
-        id: REMOTE_ID,
-        channel: 'GENERAL',
-        orderId: null,
-        latestMessageSequence: '01M6J7ZHW00000000000000002',
-        lastMessageAt: '2026-11-27T03:00:00.000Z',
-        lastReadSequence: '01M6J7ZHW00000000000000001',
-        unreadCount: 1,
-        unreadCountCapped: false,
-        done: false,
-        doneRevision: 0,
-        markDoneAvailable: true,
-        ...extra,
-    };
-}
-
-class FakeBackend {
-    calls: Call[] = [];
-    assetReads: Array<{ url: string; init?: RequestInit | undefined }> = [];
-    handlers = new Map<string, Handler>();
-
-    constructor() {
-        this.on('GetChatV2Conversation', () => ok('chatV2Conversation', null));
-        // Before welcomeLinesFallback, welcomeLines, customerId, inboxOrderSearch, followerNames and release 1D, unless a test turns them on.
-        this.on('GetChatV2CapabilitiesDoneAt', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "doneAt" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesWelcomeFallback', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "welcomeLinesFallback" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesWelcomeLines', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "welcomeLines" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesCustomerId', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "customerId" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesOrderSearch', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "inboxOrderSearch" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesFollowers', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2CapabilitiesFull', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "staffStart" on type "T_ChatV2Capabilities".'));
-        this.on('GetChatV2MediaCapabilities', () => ok('chatV2MediaCapabilities', {
-            uploadAvailable: true,
-            formats: ['JPEG', 'PNG'],
-            maxAttachments: 3,
-            maxBytes: 4 * 1024 * 1024,
-            maxEdge: 3000,
-            maxPixels: 9_000_000,
-        }));
-    }
-
-    on(operationName: string, handler: Handler) {
-        this.handlers.set(operationName, handler);
-    }
-
-    count(operationName: string) {
-        return this.calls.filter(call => call.operationName === operationName).length;
-    }
-
-    last(operationName: string) {
-        return this.calls.filter(call => call.operationName === operationName).at(-1)!;
-    }
-
-    fetch: typeof fetch = async (input, init) => {
-        const url = String(input);
-
-        if (!url.endsWith('/graphql')) {
-            this.assetReads.push({ url, init });
-
-            return new Response('image-bytes', { status: 200 });
-        }
-
-        const body = JSON.parse(String(init?.body)) as { operationName: string; query?: string; variables: Call['variables'] };
-        const call: Call = {
-            operationName: body.operationName,
-            ...(body.query ? { query: body.query } : {}),
-            variables: body.variables,
-            headers: init?.headers as Record<string, string>,
-            ...(init?.credentials ? { credentials: init.credentials } : {}),
-        };
-
-        this.calls.push(call);
-
-        const handler = this.handlers.get(body.operationName);
-
-        if (!handler) {
-            throw new Error(`No handler for ${body.operationName}`);
-        }
-
-        return new Response(JSON.stringify(await handler(call)), { status: 200, headers: { 'Content-Type': 'application/json' } });
-    };
-}
-
-class FakeWs {
-    options?: ClientOptions;
-    subscriptions: Array<{ payload: { query: string; variables?: Record<string, unknown> | null }; sink: Sink; disposed: boolean }> = [];
-    disposed = false;
-
-    create = (options: ClientOptions) => {
-        this.options = options;
-
-        return {
-            subscribe: (payload: { query: string; variables?: Record<string, unknown> | null }, sink: Sink) => {
-                const entry = { payload, sink, disposed: false };
-
-                this.subscriptions.push(entry);
-
-                return () => {
-                    entry.disposed = true;
-                };
-            },
-            dispose: async () => {
-                this.disposed = true;
-            },
-        };
-    };
-
-    get active() {
-        return this.subscriptions.filter(entry => !entry.disposed);
-    }
-
-    signal(kind: string, sequence: string | null = null) {
-        this.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind, conversationId: REMOTE_ID, sequence } } });
-    }
-}
-
-async function flush() {
-    for (let index = 0; index < 10; index += 1) {
-        await Promise.resolve();
-        await new Promise(resolve => setTimeout(resolve, 0));
-    }
-}
-
 describe('ChatV2Transport', () => {
     let backend: FakeBackend;
     let ws: FakeWs;
@@ -240,6 +79,147 @@ describe('ChatV2Transport', () => {
 
             expect(getFailureReason(error)).toBe('temporary');
             expect(backend.count('SendChatV2Message')).toBe(1);
+        });
+
+        describe('a send without an answer', () => {
+            const draft = { clientId: 'local-1', conversationId: `GENERAL-${ME.id}`, kind: 'text' as const, text: 'hi' };
+            const REPLAYED = ok('sendChatV2Message', { kind: 'REPLAYED', conversationId: REMOTE_ID, messageId: 'm1', sequence: 's1', sentAt: '2026-11-27T03:00:00.000Z' });
+            const never = () => new Promise<never>(() => undefined);
+            const sentInputs = () => backend.calls.filter(call => call.operationName === 'SendChatV2Message').map(call => call.variables.input);
+
+            /** Loses the answer to the first send; later ones get `answer`. */
+            function loseFirst(answer: () => unknown) {
+                backend.on('SendChatV2Message', () => {
+                    if (backend.count('SendChatV2Message') === 1) {
+                        throw new TypeError('Failed to fetch');
+                    }
+
+                    return answer();
+                });
+            }
+
+            it('is sent once more after 30 seconds, fails after 10 more, and Retry repeats its key', async () => {
+                await transport.connect(ME);
+                backend.on('SendChatV2Message', never);
+                vi.useFakeTimers();
+
+                const settled = vi.fn();
+                const sending = transport.sendMessage(draft).catch((caught: unknown) => caught);
+
+                void sending.then(settled);
+                await vi.advanceTimersByTimeAsync(29_999);
+                expect(sentInputs()).toHaveLength(1);
+                await vi.advanceTimersByTimeAsync(1);
+                expect(sentInputs()).toHaveLength(2);
+                expect(sentInputs()[1]).toEqual(sentInputs()[0]);
+                await vi.advanceTimersByTimeAsync(9_999);
+                expect(settled).not.toHaveBeenCalled();
+                await vi.advanceTimersByTimeAsync(1);
+                expect(settled).toHaveBeenCalledTimes(1);
+
+                expect(getFailureReason(await sending)).toBe('temporary');
+                await vi.advanceTimersByTimeAsync(120_000);
+                expect(sentInputs()).toHaveLength(2);
+
+                backend.on('SendChatV2Message', () => REPLAYED);
+                expect((await transport.sendMessage(draft)).id).toBe('m1');
+                expect(sentInputs()[2]?.['sendKey']).toBe(sentInputs()[0]?.['sendKey']);
+            });
+
+            it('succeeds with the saved message after a lost connection, although the chat got its id meanwhile', async () => {
+                await transport.connect(ME);
+                loseFirst(() => REPLAYED);
+                // The input must stay what it was, not name the conversation known since.
+                const fetchOnce = backend.handlers.get('SendChatV2Message')!;
+
+                backend.on('SendChatV2Message', async (call) => {
+                    if (backend.count('SendChatV2Message') === 1) {
+                        backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation()));
+                        await transport.openConversation({});
+                    }
+
+                    return fetchOnce(call);
+                });
+
+                expect(await transport.sendMessage(draft)).toMatchObject({ id: 'm1', clientId: 'local-1', delivery: 'sent' });
+                expect(sentInputs()).toHaveLength(2);
+                expect(sentInputs()[1]).toEqual(sentInputs()[0]);
+            });
+
+            it('fails as before when the repeat is refused, since the first may be saved', async () => {
+                await transport.connect(ME);
+                loseFirst(() => graphqlError('QUOTA_EXCEEDED', 'Too many.'));
+
+                expect(getFailureReason(await transport.sendMessage(draft).catch((caught: unknown) => caught))).toBe('temporary');
+                expect(sentInputs()).toHaveLength(2);
+            });
+
+            it.each([
+                ['another user connected', () => transport.connect({ id: 'user-2', name: 'Bao' })],
+                ['the user signed out', async () => transport.disconnect()],
+                ['the backend said the session is over', async () => {
+                    backend.on('GetChatV2Conversation', () => graphqlError('UNAUTHENTICATED', 'no'));
+                    await transport.openConversation({}).catch(() => undefined);
+                }],
+            ])('is not repeated once %s', async (_name, change) => {
+                await transport.connect(ME);
+                backend.on('SendChatV2Message', async () => {
+                    await change();
+                    throw new TypeError('Failed to fetch');
+                });
+
+                await expect(transport.sendMessage(draft)).rejects.toBeTruthy();
+                await flush();
+                expect(sentInputs()).toHaveLength(1);
+            });
+
+            it.each(['RETRYABLE_DEPENDENCY', 'QUOTA_EXCEEDED', 'STALE_STATE', 'INVALID_INPUT', 'UNAUTHENTICATED'])('is not what an error answer is: %s is not repeated', async (code) => {
+                await transport.connect(ME);
+                backend.on('SendChatV2Message', () => graphqlError(code, 'no'));
+
+                await expect(transport.sendMessage(draft)).rejects.toBeTruthy();
+                expect(sentInputs()).toHaveLength(1);
+            });
+
+            it('is not what a proxy\'s error page is: that is not repeated', async () => {
+                await transport.connect(ME);
+                const { fetch: answer } = backend;
+
+                backend.on('SendChatV2Message', () => REPLAYED);
+                transport.disconnect();
+                transport = new ChatV2Transport({
+                    graphqlUrl: `${API}/graphql`,
+                    graphqlWsUrl: 'ws://api.test/graphql',
+                    apiOrigin: API,
+                    createWsClient: ws.create,
+                    fetch: async (input, init) => {
+                        const response = await answer(input, init);
+
+                        return String(init?.body).includes('SendChatV2Message') ? new Response('<html>Bad gateway</html>', { status: 502 }) : response;
+                    },
+                });
+                await transport.connect(ME);
+
+                expect(getFailureReason(await transport.sendMessage(draft).catch((caught: unknown) => caught))).toBe('temporary');
+                expect(sentInputs()).toHaveLength(1);
+            });
+        });
+
+        it('tries a read again when it gets no answer within the time limit', async () => {
+            const conversationHandler = backend.handlers.get('GetChatV2Conversation')!;
+            let silent = 1;
+
+            backend.on('GetChatV2Conversation', call => (silent-- > 0 ? new Promise<never>(() => undefined) : conversationHandler(call)));
+            vi.useFakeTimers();
+
+            const connecting = transport.connect(ME);
+
+            await vi.advanceTimersByTimeAsync(29_999);
+            expect(backend.count('GetChatV2Conversation')).toBe(1);
+            await vi.advanceTimersByTimeAsync(1);
+            await connecting;
+
+            expect(backend.count('GetChatV2Conversation')).toBe(2);
         });
 
         it('takes image limits from the backend media policy', async () => {
@@ -318,7 +298,7 @@ describe('ChatV2Transport', () => {
             const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
             expect(capOps).toEqual(['GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
-            const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+            const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
             expect(conversationCalls.length).toBeGreaterThan(0);
             expect(conversationCalls.some(call => call.query?.includes('followerNames') || call.query?.includes('following'))).toBe(false);
         });
@@ -339,7 +319,7 @@ describe('ChatV2Transport', () => {
             await transport.connect(ME);
             await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
 
-            const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+            const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
             expect(conversationCalls.length).toBeGreaterThan(0);
             expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following'))).toBe(true);
         });
@@ -571,7 +551,7 @@ describe('ChatV2Transport', () => {
             backend.on('SetChatV2CustomerLocale', () => (failures-- > 0 ? graphqlError('RETRYABLE_DEPENDENCY', 'Retry.') : ok('setChatV2CustomerLocale', { changed: true })));
             backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', conversation()));
             const withLocale = () => new ChatV2Transport({ graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://x', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create, sleep: async () => undefined, locale: 'ru' });
-            const recorded = () => backend.calls.filter(call => call.operationName === 'SetChatV2CustomerLocale').map(call => call.variables.input);
+            const recorded = () => backend.answered.filter(call => call.operationName === 'SetChatV2CustomerLocale').map(call => call.variables.input);
             const general = `GENERAL-${ME.id}`;
 
             transport = withLocale();
@@ -624,7 +604,7 @@ describe('ChatV2Transport', () => {
             backend.on('SetChatV2CustomerLocale', () => ok('setChatV2CustomerLocale', { changed: true }));
             backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', null));
             const withLocale = () => new ChatV2Transport({ graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://x', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create, sleep: async () => undefined, locale: 'tr' });
-            const customerLevel = () => backend.calls.filter(call => call.operationName === 'SetChatV2CustomerLocale' && !call.variables.input?.['conversationId']).map(call => call.variables.input);
+            const customerLevel = () => backend.answered.filter(call => call.operationName === 'SetChatV2CustomerLocale' && !call.variables.input?.['conversationId']).map(call => call.variables.input);
 
             backend.on('GetChatV2CapabilitiesWelcomeLines', () => ok('chatV2Capabilities', {
                 reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: false, followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true,
@@ -742,6 +722,163 @@ describe('ChatV2Transport', () => {
 
             expect(getFailureReason(error)).toBe('invalidInput');
             expect(backend.count('SendChatV2Message')).toBe(0);
+        });
+    });
+
+    describe('the newest message of a conversation', () => {
+        const GENERAL = `GENERAL-${ME.id}`;
+        const sentAt = { a: '2026-11-27T03:01:00.000Z', b: '2026-11-27T03:02:00.000Z' };
+        const text = (clientId: 'a' | 'b') => ({ clientId, conversationId: GENERAL, kind: 'text' as const, text: clientId });
+        const saved = (key: 'a' | 'b', kind: string) => ok('sendChatV2Message', { kind, conversationId: REMOTE_ID, messageId: `m-${key}`, sequence: key === 'a' ? 's1' : 's2', sentAt: sentAt[key] });
+        const inList = async () => (await transport.listConversations()).find(item => item.id === GENERAL);
+
+        beforeEach(() => {
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', conversation({ latestMessageSequence: 's2', lastMessageAt: sentAt.b, unreadCount: 0 })));
+        });
+
+        it('stays when the answer to an older one comes only with its repeat', async () => {
+            let loseAnswer = () => {};
+
+            backend.on('SendChatV2Message', ({ variables }) => {
+                if (variables.input?.['sendKey'] === 'b') {
+                    return saved('b', 'CREATED');
+                }
+
+                return backend.calls.filter(call => call.variables.input?.['sendKey'] === 'a').length === 1
+                    ? new Promise((_resolve, reject) => {
+                            loseAnswer = () => reject(new TypeError('Failed to fetch'));
+                        })
+                    : saved('a', 'REPLAYED');
+            });
+            await transport.connect(ME);
+
+            const older = transport.sendMessage(text('a'));
+
+            await transport.sendMessage(text('b'));
+            await flush();
+            events.length = 0;
+            loseAnswer();
+            expect((await older).id).toBe('m-a');
+            await flush();
+
+            expect(await inList()).toMatchObject({ lastMessage: { id: 'm-b' }, unreadCount: 0, updatedAt: sentAt.b });
+            const shown = events.flatMap(event => (event.type === 'conversation' ? [event.conversation] : []));
+
+            expect(shown.length).toBeGreaterThan(0);
+            expect(new Set(shown.map(({ lastMessage, updatedAt }) => `${lastMessage?.id} ${updatedAt}`))).toEqual(new Set([`m-b ${sentAt.b}`]));
+        });
+
+        it.each([
+            ['first page', false],
+            ['refetch', true],
+        ])('stays when a %s read before it lands after it', async (_name, isRefetch) => {
+            backend.on('GetChatV2Messages', () => ok('chatV2Messages', { items: [remoteMessage('m-a', 's1')], nextCursor: null }));
+            backend.on('SendChatV2Message', () => saved('b', 'CREATED'));
+            await transport.connect(ME);
+            if (isRefetch) {
+                transport.watch(GENERAL);
+                await transport.listMessages(GENERAL);
+                await flush();
+            }
+
+            const read = holdNext(backend, 'GetChatV2Messages');
+            const loading = isRefetch ? ws.signal('MESSAGE') : transport.listMessages(GENERAL);
+
+            await read.arrived;
+            await transport.sendMessage(text('b'));
+            read.release();
+            await loading;
+            await flush();
+
+            expect((await inList())?.lastMessage?.id).toBe('m-b');
+        });
+    });
+
+    describe('sending while the account changes', () => {
+        const OTHER = { id: 'user-2', name: 'Bao' };
+        const ORDER = 'ORDER-o-9';
+        const draft = { clientId: 'local-1', conversationId: ORDER, kind: 'image' as const, text: 'look', attachments: [{ id: 'att-1', url: '', name: 'a.jpg', size: 1, mimeType: 'image/jpeg' }] };
+        const threadEvents = () => events.filter(event => event.type === 'message:new' || event.type === 'message:updated' || event.type === 'conversation');
+
+        beforeEach(async () => {
+            backend.on('SendChatV2Message', () => ok('sendChatV2Message', { kind: 'CREATED', conversationId: REMOTE_ID, messageId: 'm9', sequence: 's9', sentAt: '2026-11-27T03:00:00.000Z' }));
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-9' });
+        });
+
+        it('P6 an answer that arrives once another user is connected gives them no event and starts no request', async () => {
+            const send = holdNext(backend, 'SendChatV2Message');
+            const sent = transport.sendMessage(draft).catch(() => undefined);
+
+            await send.arrived;
+            transport.disconnect();
+            await transport.connect(OTHER);
+            await transport.openConversation({ orderId: 'o-9' });
+            transport.watch(ORDER);
+            await transport.listMessages(ORDER);
+            await flush();
+            events.length = 0;
+            backend.calls.length = 0;
+
+            send.release();
+            await sent;
+            await flush();
+
+            expect(threadEvents()).toEqual([]);
+            expect(backend.calls.map(call => call.operationName)).toEqual([]);
+        });
+
+        it('P6 the same user reconnected still gets the message and the conversation', async () => {
+            const send = holdNext(backend, 'SendChatV2Message');
+            const sent = transport.sendMessage(draft);
+
+            await send.arrived;
+            transport.disconnect();
+            await transport.connect(ME);
+            await flush();
+            events.length = 0;
+            send.release();
+
+            expect(await sent).toMatchObject({ id: 'm9', clientId: 'local-1', senderId: ME.id, delivery: 'sent' });
+            await flush();
+            expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: ORDER }) });
+        });
+
+        it('P6b does not repeat a send the backend did not understand once another user is connected', async () => {
+            const answer = backend.handlers.get('SendChatV2Message')!;
+            let tries = 0;
+
+            backend.on('SendChatV2Message', call => (tries++ === 0 ? graphqlError('GRAPHQL_VALIDATION_FAILED', 'Unknown field.') : answer(call)));
+
+            const send = holdNext(backend, 'SendChatV2Message');
+            const sent = transport.sendMessage(draft).catch(() => undefined);
+
+            await send.arrived;
+            transport.disconnect();
+            await transport.connect(OTHER);
+            send.release();
+            await sent;
+            await flush();
+
+            expect(backend.count('SendChatV2Message')).toBe(1);
+        });
+
+        it('F5 a send the backend did not understand asks for nothing more once another user is connected', async () => {
+            backend.on('SendChatV2Message', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Unknown field.'));
+
+            const send = holdNext(backend, 'SendChatV2Message');
+            const sent = transport.sendMessage(draft).catch(() => undefined);
+
+            await send.arrived;
+            transport.disconnect();
+            await transport.connect(OTHER);
+            await flush();
+            backend.calls.length = 0;
+            send.release();
+            await sent;
+            await flush();
+
+            expect(backend.calls.map(call => call.operationName)).toEqual([]);
         });
     });
 
@@ -941,6 +1078,89 @@ describe('ChatV2Transport', () => {
                 expect(backend.count('DiscardChatV2Image')).toBe(1);
             });
 
+            it.each([
+                ['is refused', () => graphqlError('STALE_STATE', 'expired')],
+                ['gets no answer', () => {
+                    throw new TypeError('Failed to fetch');
+                }],
+            ])('while the upload is completed: is a cancel, not a failure, when that %s', async (_name, answer) => {
+                backend.on('CompleteChatV2ImageUpload', () => {
+                    controller.abort();
+
+                    return answer();
+                });
+                await transport.connect(ME);
+
+                const error = await upload();
+
+                await flush();
+                expect(isChatCancelled(error)).toBe(true);
+                expect(getFailureReason(error)).toBeUndefined();
+                expect(backend.count('DiscardChatV2Image')).toBe(1);
+            });
+
+            it.each([
+                ['the bytes are up', 204],
+                ['the server is busy', 503],
+            ])('by another user connecting: sends nothing more once %s', async (_name, status) => {
+                const waiting: Array<(response: UploadResponse) => void> = [];
+
+                withUpload({ uploadBytes: () => new Promise(resolve => waiting.push(resolve)) });
+                await transport.connect(ME);
+
+                const pending = upload();
+
+                await flush();
+                transport.disconnect();
+                await transport.connect({ id: 'user-2', name: 'Bao' });
+                waiting[0]!({ status });
+                // Without this a second try would wait for ever.
+                await flush();
+                waiting[1]?.({ status: 204 });
+
+                const error = await pending;
+
+                await flush();
+                expect(isChatCancelled(error)).toBe(true);
+                expect(waiting).toHaveLength(1);
+                expect(backend.count('CompleteChatV2ImageUpload')).toBe(0);
+                expect(backend.count('DiscardChatV2Image')).toBe(0);
+            });
+
+            it('by another user connecting while waiting to retry a busy server: sends no more bytes for them', async () => {
+                let attempts = 0;
+                let isUploading = false;
+                let endWait = () => {};
+
+                withUpload({
+                    uploadBytes: async () => {
+                        attempts += 1;
+
+                        return { status: attempts === 1 ? 503 : 204 };
+                    },
+                    sleep: async () => {
+                        if (isUploading) {
+                            await new Promise<void>((resolve) => {
+                                endWait = resolve;
+                            });
+                        }
+                    },
+                });
+                await transport.connect(ME);
+                isUploading = true;
+
+                const pending = upload();
+
+                await flush();
+                isUploading = false;
+                transport.disconnect();
+                await transport.connect({ id: 'user-2', name: 'Bao' });
+                endWait();
+
+                expect(isChatCancelled(await pending)).toBe(true);
+                expect(attempts).toBe(1);
+            });
+
             it('after it finished: discardAttachment gives the image back', async () => {
                 await transport.connect(ME);
 
@@ -996,6 +1216,102 @@ describe('ChatV2Transport', () => {
                 finally {
                     vi.unstubAllGlobals();
                 }
+            });
+        });
+
+        describe('time limit of the default uploader', () => {
+            class SilentXhr {
+                static last: SilentXhr;
+                upload: { onprogress?: (event: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+                aborted = false;
+                onabort?: () => void;
+                constructor() {
+                    SilentXhr.last = this;
+                }
+
+                open() {}
+                setRequestHeader() {}
+                send() {}
+                abort() {
+                    this.aborted = true;
+                    this.onabort?.();
+                }
+
+                progress(loaded: number) {
+                    this.upload.onprogress?.({ lengthComputable: true, loaded, total: 100 });
+                }
+            }
+
+            afterEach(() => {
+                vi.restoreAllMocks();
+                vi.unstubAllGlobals();
+            });
+
+            it('fails an upload that stops moving, not a slow one', async () => {
+                vi.stubGlobal('XMLHttpRequest', SilentXhr);
+                backend.on('DiscardChatV2Image', () => ok('discardChatV2Image', { id: 'att-1', state: 'ABANDONED' }));
+                transport.disconnect();
+                transport = new ChatV2Transport({
+                    graphqlUrl: `${API}/graphql`,
+                    graphqlWsUrl: 'ws://api.test/graphql',
+                    apiOrigin: API,
+                    fetch: backend.fetch,
+                    createWsClient: ws.create,
+                });
+                await transport.connect(ME);
+                vi.useFakeTimers();
+
+                const settled = vi.fn();
+                const pending = transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png'), () => undefined).catch((caught: unknown) => caught);
+
+                void pending.then(settled);
+                await vi.advanceTimersByTimeAsync(0);
+                for (const loaded of [10, 20, 30]) {
+                    await vi.advanceTimersByTimeAsync(59_999);
+                    SilentXhr.last.progress(loaded);
+                }
+                await vi.advanceTimersByTimeAsync(59_999);
+                // The same byte count again is no progress.
+                SilentXhr.last.progress(30);
+                expect(settled).not.toHaveBeenCalled();
+                await vi.advanceTimersByTimeAsync(1);
+                expect(settled).toHaveBeenCalledTimes(1);
+
+                const error = await pending;
+
+                expect(isChatCancelled(error)).toBe(false);
+                expect(getFailureReason(error)).toBe('temporary');
+                expect(SilentXhr.last.aborted).toBe(true);
+                expect(backend.count('DiscardChatV2Image')).toBe(1);
+            });
+
+            it('leaves no timer and no abort listener behind when the browser refuses to send', async () => {
+                class RefusingXhr extends SilentXhr {
+                    override send() {
+                        throw new Error('refused');
+                    }
+                }
+
+                vi.stubGlobal('XMLHttpRequest', RefusingXhr);
+                transport.disconnect();
+                transport = new ChatV2Transport({ graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://api.test/graphql', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create });
+                await transport.connect(ME);
+                vi.useFakeTimers();
+
+                const { signal } = new AbortController();
+                const started = vi.spyOn(globalThis, 'setTimeout');
+                const cleared = vi.spyOn(globalThis, 'clearTimeout');
+                const added = vi.spyOn(signal, 'addEventListener');
+                const removed = vi.spyOn(signal, 'removeEventListener');
+
+                await expect(transport.uploadAttachment(`GENERAL-${ME.id}`, new File(['x'], 'a.png'), () => undefined, signal)).rejects.toThrow('refused');
+
+                const idle = started.mock.calls.findIndex(([, ms]) => ms === 60_000);
+
+                expect(idle).toBeGreaterThanOrEqual(0);
+                expect(cleared).toHaveBeenCalledWith(started.mock.results[idle]!.value);
+                expect(added).toHaveBeenCalled();
+                expect(removed.mock.calls.map(([, listener]) => listener)).toEqual(expect.arrayContaining(added.mock.calls.map(([, listener]) => listener)));
             });
         });
 
@@ -1114,14 +1430,6 @@ describe('ChatV2Transport', () => {
                     release = () => resolve(ok('chatV2Messages', { items: page, nextCursor: null }));
                 });
             });
-            backend.fetch = (async (_input, init) => {
-                const body = JSON.parse(String(init?.body)) as { operationName: string; variables: Call['variables'] };
-                const result = await backend.handlers.get(body.operationName)!({ operationName: body.operationName, variables: body.variables, headers: {} });
-
-                backend.calls.push({ operationName: body.operationName, variables: body.variables, headers: {} });
-
-                return new Response(JSON.stringify(result));
-            }) as typeof fetch;
             transport = new ChatV2Transport({ graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://x', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create });
             await transport.connect(ME);
             // The thread's first page; it is the baseline for later refetches.
@@ -1451,6 +1759,84 @@ describe('ChatV2Transport', () => {
             expect(events).toContainEqual({ type: 'message:updated', message: expect.objectContaining({ id: 'm1', reactions: [expect.objectContaining({ emoji: '👍' })] }) });
             expect(events.some(event => event.type === 'message:new')).toBe(false);
         });
+
+        describe('a reaction read that lands late', () => {
+            const withReactions = (list: typeof reactions) => remoteMessage('m1', 's1', { replyTo: null, reactions: list });
+            const updates = () => events.filter(event => event.type === 'message:updated');
+            let leave: () => void;
+
+            /** The chat is open and a hint has started a read, which saw the reaction `seen`. */
+            async function startRead(seen: typeof reactions) {
+                await transport.connect(ME);
+                leave = transport.watch(GENERAL);
+                await transport.listMessages(GENERAL);
+                await flush();
+                backend.on('GetChatV2MessagesByIds', () => ok('chatV2MessagesByIds', [withReactions(seen)]));
+
+                const read = holdNext(backend, 'GetChatV2MessagesByIds');
+
+                ws.active.at(-1)!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE_UPDATED', conversationId: REMOTE_ID, sequence: null, messageId: 'm1' } } });
+                await read.arrived;
+
+                return read;
+            }
+
+            const HEART = [{ emoji: '❤️', count: 1, mine: false, names: ['An'] }];
+            const MY_LIKE = [{ emoji: '👍', count: 1, mine: true, names: [ME.name] }];
+
+            it('R1 is not announced when the chat was left and opened again', async () => {
+                const read = await startRead(HEART);
+
+                leave();
+                transport.watch(GENERAL);
+                await transport.listMessages(GENERAL);
+                await flush();
+                events.length = 0;
+                read.release();
+                await flush();
+
+                expect(updates()).toEqual([]);
+            });
+
+            it('R1 does not replace the copy the new opening loaded', async () => {
+                const read = await startRead([]);
+
+                leave();
+                transport.watch(GENERAL);
+                page = [withReactions(MY_LIKE)];
+                await transport.listMessages(GENERAL);
+                await flush();
+                read.release();
+                await flush();
+                await transport.toggleReaction(GENERAL, 'm1', '👍');
+
+                // The new opening shows my reaction, so a click takes it off.
+                expect(backend.last('SetChatV2Reaction').variables.input?.['active']).toBe(false);
+            });
+
+            it('R2 is announced while the chat stays open', async () => {
+                const read = await startRead(HEART);
+
+                expect(updates()).toEqual([]);
+                read.release();
+                await flush();
+
+                expect(updates()).toEqual([{ type: 'message:updated', message: expect.objectContaining({ id: 'm1', reactions: [expect.objectContaining({ emoji: '❤️' })] }) }]);
+            });
+
+            it('R3 is not announced when the chat was opened again but has not loaded', async () => {
+                const read = await startRead(HEART);
+
+                leave();
+                transport.watch(GENERAL);
+                await flush();
+                events.length = 0;
+                read.release();
+                await flush();
+
+                expect(updates()).toEqual([]);
+            });
+        });
     });
 });
 
@@ -1483,7 +1869,7 @@ describe('ChatV2Transport for a customer with release 1D', () => {
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
         expect(capOps).toEqual(['GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
-        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.some(call => /\b(followerNames|following)\b/.test(call.query ?? ''))).toBe(false);
     });
@@ -1518,6 +1904,188 @@ describe('ChatV2Transport for a customer with release 1D', () => {
     it('closes the unread listener on disconnect', () => {
         transport.disconnect();
         expect(ws.active).toHaveLength(0);
+    });
+});
+
+describe('when the look at what the backend supports fails', () => {
+    const NEWEST = 'GetChatV2CapabilitiesWelcomeFallback';
+    const CHAT = `GENERAL-${ME.id}`;
+    const ALL = {
+        reply: true,
+        reactions: true,
+        reactionEmojis: ['👍'],
+        staffStart: false,
+        inboxSearch: false,
+        readReceipts: true,
+        customerUnread: true,
+        followerNames: false,
+        inboxOrderSearch: false,
+        customerId: false,
+        welcomeLines: true,
+        welcomeLinesFallback: true,
+    };
+    const never = () => new Promise<never>(() => undefined);
+    const busy = () => graphqlError('RETRYABLE_DEPENDENCY', 'busy');
+    let backend: FakeBackend;
+    let ws: FakeWs;
+    let transport: ChatV2Transport;
+
+    const probes = () => backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
+    const isLive = (query: string) => ws.active.some(({ payload }) => payload.query.includes(query));
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        backend = new FakeBackend();
+        ws = new FakeWs();
+        backend.on(NEWEST, () => ok('chatV2Capabilities', ALL));
+        // It rejects a field, as `ALL` says, so the first read makes the transport look.
+        for (const name of ['GetChatV2Conversation', 'GetChatV2ConversationWithReceipts']) {
+            backend.on(name, ({ query }) => (query?.includes('followerNames')
+                ? graphqlError('GRAPHQL_VALIDATION_FAILED', 'Cannot query field "followerNames" on type "T_ChatV2Conversation".')
+                : ok('chatV2Conversation', conversation())));
+        }
+        for (const name of ['GetChatV2Messages', 'GetChatV2MessagesWithReactions']) {
+            backend.on(name, () => ok('chatV2Messages', { items: [remoteMessage('m1', 's1')], nextCursor: null }));
+        }
+        backend.on('GetChatV2CustomerUnread', () => ok('chatV2CustomerUnread', { items: [], unreadCount: 0, unreadCountCapped: false }));
+        transport = new ChatV2Transport({
+            graphqlUrl: `${API}/graphql`,
+            graphqlWsUrl: 'ws://api.test/graphql',
+            apiOrigin: API,
+            fetch: backend.fetch,
+            createWsClient: ws.create,
+            sleep: async () => undefined,
+        });
+    });
+
+    afterEach(() => {
+        transport.disconnect();
+        vi.useRealTimers();
+    });
+
+    it.each([
+        // Three tries of 30 seconds.
+        ['a time limit', never, 90_000],
+        ['a busy backend', busy, 0],
+        ['a lost connection', () => {
+            throw new TypeError('Failed to fetch');
+        }, 0],
+    ])('%s: asks no older question, and turns everything on once a later look succeeds', async (_name, failure, duration) => {
+        backend.on(NEWEST, failure);
+
+        const connecting = transport.connect(ME);
+
+        await vi.advanceTimersByTimeAsync(duration);
+        await connecting;
+        expect(probes()).toEqual([NEWEST, NEWEST, NEWEST]);
+        expect(transport.capabilities).toMatchObject({ reply: false, reactions: false });
+        transport.watch(CHAT);
+        await transport.listMessages(CHAT);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(isLive('ChatV2UpdatesWithMessage')).toBe(false);
+
+        const events: ChatEvent[] = [];
+
+        transport.subscribe(event => events.push(event));
+        backend.on(NEWEST, () => ok('chatV2Capabilities', ALL));
+        await vi.advanceTimersByTimeAsync(10_000);
+
+        expect(transport.capabilities).toMatchObject({ reply: true, reactions: true, reactionEmojis: ['👍'] });
+        // The app sees new capabilities with the next conversation event.
+        expect(events.some(event => event.type === 'conversation')).toBe(true);
+        expect(backend.count('GetChatV2MessagesWithReactions')).toBe(1);
+        expect(backend.count('GetChatV2CustomerUnread')).toBe(1);
+        expect(ws.active).toHaveLength(2);
+        expect(isLive('ChatV2UpdatesWithMessage')).toBe(true);
+        expect(isLive('ChatV2CustomerInboxUpdates')).toBe(true);
+    });
+
+    it('keeps what is known when the same user connects again, and when a dropped connection is back', async () => {
+        await transport.connect(ME);
+        transport.watch(CHAT);
+        ws.active.forEach(({ sink }) => sink.next({ data: { chatV2Updates: { kind: 'LISTENER_READY' } } }));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(transport.capabilities.reply).toBe(true);
+
+        backend.on(NEWEST, busy);
+        transport.disconnect();
+        await transport.connect(ME);
+        expect(transport.capabilities).toMatchObject({ reply: true, reactions: true });
+
+        ws.active[0]!.sink.next({ data: { chatV2Updates: { kind: 'LISTENER_READY' } } });
+        await vi.advanceTimersByTimeAsync(0);
+        ws.active[0]!.sink.next({ data: { chatV2Updates: { kind: 'LISTENER_READY' } } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(transport.capabilities).toMatchObject({ reply: true, reactions: true });
+        expect(new Set(probes())).toEqual(new Set([NEWEST]));
+    });
+
+    it('looks again three times by itself, then when a dropped connection is back', async () => {
+        backend.on(NEWEST, busy);
+        await transport.connect(ME);
+        transport.watch(CHAT);
+        ws.signal('LISTENER_READY');
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        // Four looks of three tries each.
+        expect(probes()).toEqual(Array.from({ length: 12 }, () => NEWEST));
+
+        backend.on(NEWEST, () => ok('chatV2Capabilities', ALL));
+        ws.signal('LISTENER_READY');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(transport.capabilities.reply).toBe(true);
+        expect(ws.active).toHaveLength(2);
+    });
+
+    it.each([
+        ['a disconnect', undefined],
+        ['the same user connects again', ME],
+        ['another user connects', { id: 'user-2', name: 'Bao' }],
+    ])('looks for nothing after %s when a read from before is not understood', async (_name, next) => {
+        await transport.connect(ME);
+        backend.on('GetChatV2MessagesWithReactions', () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Unknown field.'));
+
+        const read = holdNext(backend, 'GetChatV2MessagesWithReactions');
+        const loading = transport.listMessages(CHAT).catch((caught: unknown) => caught);
+
+        await read.arrived;
+        transport.disconnect();
+        if (next) {
+            await transport.connect(next);
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        backend.calls.length = 0;
+        backend.on(NEWEST, busy);
+        read.release();
+
+        expect(await loading).toBeInstanceOf(Error);
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        expect(probes()).toEqual([]);
+    });
+
+    it('looks for nothing when a subscription is ready again only after a disconnect', async () => {
+        await transport.connect(ME);
+        transport.watch(CHAT);
+
+        const { sink } = ws.active.at(-1)!;
+        const ready = () => sink.next({ data: { chatV2Updates: { kind: 'LISTENER_READY' } } });
+
+        ready();
+        await vi.advanceTimersByTimeAsync(0);
+        transport.disconnect();
+        backend.calls.length = 0;
+        ready();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(backend.calls).toEqual([]);
+    });
+
+    it('stops looking after a disconnect', async () => {
+        backend.on(NEWEST, busy);
+        await transport.connect(ME);
+        transport.disconnect();
+        await vi.advanceTimersByTimeAsync(3_600_000);
+
+        expect(probes()).toEqual([NEWEST, NEWEST, NEWEST]);
     });
 });
 
@@ -1845,7 +2413,7 @@ describe('ChatV2Transport for staff', () => {
             expect(backend.count('OpenChatV2Conversation')).toBe(0);
             expect((await transport.listConversations()).map(item => item.id)).not.toContain('ORDER-o-new');
             // Finds it by Order directly instead of paging through the inbox.
-            expect(backend.count('GetChatV2ConversationsWithReceipts')).toBe(1);
+            expect(backend.answered.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts')).toHaveLength(1);
         });
 
         it('uses customerName as the peer name for an unstarted Order chat, and keeps the orderCode as title', async () => {
@@ -1937,6 +2505,29 @@ describe('ChatV2Transport for staff', () => {
             expect(backend.count('OpenChatV2Conversation')).toBe(1);
         });
 
+        it.each([
+            ['was not understood', 'GRAPHQL_VALIDATION_FAILED'],
+            ['failed for a passing reason', 'RETRYABLE_DEPENDENCY'],
+        ])('F5 asks for nothing more once another agent is connected and starting the chat for a first send %s', async (_name, code) => {
+            backend.on('OpenChatV2Conversation', () => graphqlError(code, 'Refused.'));
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-9', orderCode: 'CNL-9' });
+
+            const start = holdNext(backend, 'OpenChatV2Conversation');
+            const sent = transport.sendMessage({ clientId: 'c1', conversationId: 'ORDER-o-9', kind: 'text', text: 'Hi' }).catch(() => undefined);
+
+            await start.arrived;
+            transport.disconnect();
+            await transport.connect({ ...ME, id: 'agent-9' });
+            await flush();
+            backend.calls.length = 0;
+            start.release();
+            await sent;
+            await flush();
+
+            expect(backend.calls.map(call => call.operationName)).toEqual([]);
+        });
+
         it('creates the conversation before the first upload too', async () => {
             backend.on('CreateChatV2ImageIntent', () => ok('createChatV2ImageIntent', { id: 'att-1', state: 'UPLOADING' }));
             backend.on('CompleteChatV2ImageUpload', () => ok('completeChatV2ImageUpload', { id: 'att-1', state: 'READY', originalUrl: '/x' }));
@@ -1946,6 +2537,24 @@ describe('ChatV2Transport for staff', () => {
             await transport.uploadAttachment('ORDER-o-new', new File(['x'], 'a.png', { type: 'image/png' }), () => undefined);
 
             expect(backend.last('CreateChatV2ImageIntent').variables.input).toEqual({ audience: 'STAFF', conversationId: 'conv-started' });
+        });
+
+        it('reports a cancel while the conversation is created for an upload, not why that failed', async () => {
+            const controller = new AbortController();
+
+            backend.on('OpenChatV2Conversation', () => {
+                controller.abort();
+
+                return graphqlError('STALE_STATE', 'The Order changed.');
+            });
+            await transport.connect(ME);
+            await transport.openConversation({ orderId: 'o-new' });
+
+            const error = await transport.uploadAttachment('ORDER-o-new', new File(['x'], 'a.png', { type: 'image/png' }), () => undefined, controller.signal).catch((caught: unknown) => caught);
+
+            expect(isChatCancelled(error)).toBe(true);
+            expect(getFailureReason(error)).toBeUndefined();
+            expect(backend.count('CreateChatV2ImageIntent')).toBe(0);
         });
 
         it('explains an unpaid Order on the message, and can retry', async () => {
@@ -2528,6 +3137,207 @@ describe('ChatV2Transport for staff', () => {
             expect(await press()).toBe('notStarted');
             expect(backend.count('MarkChatV2Done')).toBe(0);
         });
+
+        describe('when the session changes', () => {
+            const CHAT = 'GENERAL-conv-general';
+            const OTHER = { ...ME, id: 'agent-9' };
+            const marks = () => backend.count('MarkChatV2Done');
+
+            /** Everything is on screen, Done is pressed and its check is still being read. */
+            async function pressDone() {
+                await transport.listMessages(CHAT);
+
+                const check = holdNext(backend, 'GetChatV2Messages');
+                const pressed = press();
+
+                await check.arrived;
+
+                return { check, pressed };
+            }
+
+            it.each([['another agent', OTHER], ['the same agent', ME]])('C1 refuses, sending nothing, once %s has connected again during the check', async (_name, next) => {
+                const { check, pressed } = await pressDone();
+
+                transport.disconnect();
+                await transport.connect(next);
+                await flush();
+                backend.calls.length = 0;
+                check.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(marks()).toBe(0);
+                // Nor does it start a refetch for the new session.
+                expect(backend.calls.map(call => call.operationName)).toEqual([]);
+            });
+
+            it('C1 loads nothing for the next agent when the check finds a message not shown', async () => {
+                await transport.listMessages(CHAT);
+                saved = [...saved, remoteMessage('m9', '01M6J7ZHW00000000000000009')];
+
+                const check = holdNext(backend, 'GetChatV2Messages');
+                const pressed = press();
+
+                await check.arrived;
+                transport.disconnect();
+                await transport.connect(OTHER);
+                await flush();
+                backend.calls.length = 0;
+                check.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(backend.calls.map(call => call.operationName)).toEqual([]);
+            });
+
+            it('C2 refuses, sending nothing, when the next agent already has the chat open', async () => {
+                const { check, pressed } = await pressDone();
+
+                transport.disconnect();
+                await transport.connect(OTHER);
+                transport.watch(CHAT);
+                await transport.listMessages(CHAT);
+                await flush();
+                check.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(marks()).toBe(0);
+            });
+
+            it('C3 still completes when the same agent leaves and opens the chat again', async () => {
+                const leave = transport.watch(CHAT);
+                const { check, pressed } = await pressDone();
+
+                leave();
+                transport.watch(CHAT);
+                check.release();
+
+                expect(await pressed).toBe('done');
+                expect(marks()).toBe(1);
+            });
+
+            /** The backend doesn't understand the first Done, as after a rollback. */
+            function refuseFirstDone() {
+                const answer = backend.handlers.get('MarkChatV2Done')!;
+                let tries = 0;
+
+                backend.on('MarkChatV2Done', call => (tries++ === 0 ? graphqlError('GRAPHQL_VALIDATION_FAILED', 'Unknown field.') : answer(call)));
+            }
+
+            it('C4 does not send Done again for a new session after the backend did not understand it', async () => {
+                await transport.listMessages(CHAT);
+                refuseFirstDone();
+
+                const mutation = holdNext(backend, 'MarkChatV2Done');
+                const pressed = press();
+
+                await mutation.arrived;
+                expect(marks()).toBe(1);
+                transport.disconnect();
+                await transport.connect(OTHER);
+                mutation.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(marks()).toBe(1);
+            });
+
+            it('C6 sends Done again in the same session after the backend did not understand it', async () => {
+                await transport.listMessages(CHAT);
+                refuseFirstDone();
+
+                expect(await press()).toBe('done');
+                expect(marks()).toBe(2);
+            });
+
+            it('C7 refuses, sending nothing, when chat was disconnected during the check', async () => {
+                const { check, pressed } = await pressDone();
+
+                transport.disconnect();
+                check.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(marks()).toBe(0);
+            });
+
+            const nextSessions = [['another agent', OTHER], ['the same agent', ME]] as const;
+
+            it.each(nextSessions.flatMap(([name, next]) => [
+                [name, 'was not understood', 'GRAPHQL_VALIDATION_FAILED', next] as const,
+                [name, 'failed for a passing reason', 'RETRYABLE_DEPENDENCY', next] as const,
+            ]))('F5 asks for nothing more once %s is connected and the check %s', async (_name, _why, code, next) => {
+                await transport.listMessages(CHAT);
+
+                const answer = backend.handlers.get('GetChatV2Messages')!;
+                let isFirst = true;
+
+                backend.on('GetChatV2Messages', (call) => {
+                    if (isFirst) {
+                        isFirst = false;
+
+                        return graphqlError(code, 'Refused.');
+                    }
+
+                    return answer(call);
+                });
+
+                const check = holdNext(backend, 'GetChatV2Messages');
+                const pressed = press();
+
+                await check.arrived;
+                transport.disconnect();
+                await transport.connect(next);
+                await flush();
+                backend.calls.length = 0;
+                check.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(backend.calls.map(call => call.operationName)).toEqual([]);
+            });
+
+            it.each(nextSessions)('F5 asks for nothing more once %s is connected and Done was not understood', async (_name, next) => {
+                await transport.listMessages(CHAT);
+                refuseFirstDone();
+
+                const mutation = holdNext(backend, 'MarkChatV2Done');
+                const pressed = press();
+
+                await mutation.arrived;
+                transport.disconnect();
+                await transport.connect(next);
+                await flush();
+                backend.calls.length = 0;
+                mutation.release();
+
+                expect(await pressed).toBe('staleState');
+                await flush();
+                expect(backend.calls.map(call => call.operationName)).toEqual([]);
+            });
+        });
+
+        it('C5 works when all is shown, and passes on what the backend and an empty chat answer', async () => {
+            await transport.listMessages('GENERAL-conv-general');
+            expect(await press()).toBe('done');
+
+            backend.on('MarkChatV2Done', () => graphqlError('STALE_STATE', 'A newer message arrived. Refresh before marking done.'));
+            expect(await press()).toBe('staleState');
+
+            saved = [];
+            expect(await press()).toBe('notStarted');
+        });
+
+        it('C8 is refused for a customer and for an unknown conversation', async () => {
+            expect(await transport.markDone('nope').then(() => 'done', getFailureReason)).toBe('invalidInput');
+
+            transport.disconnect();
+            createStaffTransport({ audience: 'CUSTOMER' });
+            await transport.connect(ME);
+            expect(await transport.markDone(`GENERAL-${ME.id}`).then(() => 'done', getFailureReason)).toBe('invalidInput');
+            expect(backend.count('MarkChatV2Done')).toBe(0);
+        });
     });
 
     it('reads conversation state and plain message pages for app rules', async () => {
@@ -2560,7 +3370,7 @@ describe('ChatV2Transport for staff', () => {
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
         expect(capOps).toEqual(['GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
-        let conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        let conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.some(call => call.query?.includes('followerNames') || call.query?.includes('following'))).toBe(false);
 
@@ -2583,7 +3393,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         await transport.listConversations();
 
-        conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following'))).toBe(true);
     });
@@ -2592,7 +3402,7 @@ describe('ChatV2Transport for staff', () => {
         backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: inbox.map(item => ({ ...item, customerId: `user-${item.id}` })), nextCursor: null }));
         await transport.connect(ME);
         await transport.listConversations();
-        expect(backend.calls.filter(call => call.query?.includes('doneThroughSequence')).some(call => call.query?.includes('customerId'))).toBe(false);
+        expect(backend.answered.filter(call => call.query?.includes('doneThroughSequence')).some(call => call.query?.includes('customerId'))).toBe(false);
 
         backend.calls.length = 0;
         backend.on('GetChatV2CapabilitiesCustomerId', () => ok('chatV2Capabilities', {
@@ -2603,7 +3413,7 @@ describe('ChatV2Transport for staff', () => {
         const conversations = await transport.listConversations();
 
         expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId']);
-        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId'))).toBe(true);
         expect(conversations.find(item => item.remoteId === inbox[0]!.id)?.customerId).toBe(`user-${inbox[0]!.id}`);
@@ -2615,7 +3425,7 @@ describe('ChatV2Transport for staff', () => {
         backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: [{ ...first!, done: true, doneAt }, { ...second!, done: false, doneAt }], nextCursor: null }));
         await transport.connect(ME);
         await transport.listConversations();
-        expect(backend.calls.some(call => call.operationName !== 'GetChatV2CapabilitiesDoneAt' && call.query?.includes('doneAt'))).toBe(false);
+        expect(backend.answered.some(call => call.query?.includes('doneAt'))).toBe(false);
 
         backend.calls.length = 0;
         backend.on('GetChatV2CapabilitiesDoneAt', () => ok('chatV2Capabilities', {
@@ -2625,8 +3435,8 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         const conversations = await transport.listConversations();
 
-        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesDoneAt']);
-        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        expect(backend.looks).toEqual([]);
+        const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence doneAt'))).toBe(true);
         expect(conversations.find(item => item.remoteId === first!.id)?.doneAt).toBe(doneAt);
@@ -2668,7 +3478,7 @@ describe('ChatV2Transport for staff', () => {
         const conversations = await transport.listConversations();
 
         expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines']);
-        const conversationCalls = backend.calls.filter(call => call.query?.includes('doneThroughSequence'));
+        const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId welcomeLines'))).toBe(true);
         expect(conversations.find(item => item.remoteId === inbox[0]!.id)?.welcomeLines).toEqual(lines);

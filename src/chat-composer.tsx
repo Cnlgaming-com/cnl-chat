@@ -7,7 +7,7 @@ import { Button, Dropdown, Input, Progress, Tooltip } from 'antd';
 import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 
 import type { ChatText } from './chat-text.ts';
-import type { ChatCapabilities, ChatMessage } from './chat.type.ts';
+import type { ChatCapabilities, ChatFailureReason, ChatMessage } from './chat.type.ts';
 import type { ChatImageDraft } from './use-image-drafts.ts';
 import type { VoiceRecorderError, VoiceRecording } from './use-voice-recorder.ts';
 
@@ -32,6 +32,13 @@ interface ChatComposerProps {
     ref?: React.Ref<ChatComposerHandle>;
     replyTo: ChatMessage | null;
     editing: ChatMessage | null;
+    /** The message being written. An edit has its own text and leaves this alone. */
+    draftText: string;
+    onDraftText: (text: string) => void;
+    /** A message with photos is on its way: it stays in the composer, locked, until the server answers. */
+    isSending?: boolean;
+    /** Why that message wasn't sent. */
+    sendFailure?: ChatFailureReason | undefined;
     isDisabled?: boolean;
     autoFocus?: boolean;
     onSendText: (text: string) => void;
@@ -57,7 +64,7 @@ export function describeImageFailure(image: Pick<ChatImageDraft, 'error' | 'fail
     return image.failureReason ? text(FAILURE_COPY[image.failureReason]) : text('imageFailed');
 }
 
-function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; onCancel: (key: string) => void; onRetry: (key: string) => void }) {
+function ImageTray({ images, isLocked, onCancel, onRetry }: { images: ChatImageDraft[]; isLocked: boolean; onCancel: (key: string) => void; onRetry: (key: string) => void }) {
     const chatText = useChatText();
     const { text } = chatText;
     const { capabilities } = useChat();
@@ -92,6 +99,7 @@ function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; on
                                                 size="small"
                                                 aria-label={`${text('imageRetry')}: ${failure}`}
                                                 icon={<ReloadOutlined />}
+                                                disabled={isLocked}
                                                 onClick={() => onRetry(image.key)}
                                                 className="absolute! inset-0 m-auto! text-white!"
                                             />
@@ -105,6 +113,7 @@ function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; on
                             aria-label={closeLabel}
                             title={closeLabel}
                             icon={<CloseOutlined />}
+                            disabled={isLocked}
                             onClick={() => onCancel(image.key)}
                             className="absolute! -top-1.5 -right-1.5 size-5! min-w-0! bg-black/70! text-[10px]! text-white!"
                         />
@@ -115,14 +124,14 @@ function ImageTray({ images, onCancel, onRetry }: { images: ChatImageDraft[]; on
     );
 }
 
-function ContextBanner({ title, body, closeLabel, onClose }: { title: string; body: string; closeLabel: string; onClose: () => void }) {
+function ContextBanner({ title, body, closeLabel, isLocked, onClose }: { title: string; body: string; closeLabel: string; isLocked: boolean; onClose: () => void }) {
     return (
         <div className="flex items-center gap-2 border-0 border-t border-solid border-(--cnl-chat-border) bg-(--cnl-chat-quote-bg) px-3 py-1.5">
             <div className="min-w-0 flex-1 border-0 border-l-2 border-solid border-(--cnl-chat-accent) pl-2 text-xs">
                 <div className="font-semibold text-(--cnl-chat-accent)">{title}</div>
                 <div className="truncate text-(--cnl-chat-muted)">{body}</div>
             </div>
-            <Button type="text" size="small" aria-label={closeLabel} icon={<CloseOutlined />} onClick={onClose} className={ICON_BUTTON} />
+            <Button type="text" size="small" aria-label={closeLabel} icon={<CloseOutlined />} disabled={isLocked} onClick={onClose} className={ICON_BUTTON} />
         </div>
     );
 }
@@ -142,6 +151,10 @@ export function ChatComposer({
     ref,
     replyTo,
     editing,
+    draftText,
+    onDraftText,
+    isSending = false,
+    sendFailure,
     isDisabled = false,
     autoFocus = false,
     onSendText,
@@ -167,7 +180,10 @@ export function ChatComposer({
     ];
     const [onlyAttachItem] = attachItems.length === 1 ? attachItems : [];
     const fileAccept = capabilities.files ? undefined : (capabilities.imageMimeTypes?.join(',') ?? 'image/*');
-    const [value, setValue] = useState('');
+    const [editText, setEditText] = useState('');
+    const value = editing ? editText : draftText;
+    /** Only the message on its way is locked: an edit is a request of its own. */
+    const isLocked = isSending && !editing;
     const inputRef = useRef<TextAreaRef>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -185,7 +201,7 @@ export function ChatComposer({
         }
     };
     // An edit is text only; a new message also needs every photo uploaded.
-    const canSubmit = !isDisabled && (editing ? value.trim().length > 0 : canSendMessage(value, images));
+    const canSubmit = !isDisabled && !isLocked && (editing ? value.trim().length > 0 : canSendMessage(value, images));
 
     useEffect(() => {
         onTypingRef.current = onTyping;
@@ -193,28 +209,22 @@ export function ChatComposer({
 
     useImperativeHandle(ref, () => ({ focus: () => inputRef.current?.focus() }), []);
 
-    // Starting an edit loads that message's text. Leaving edit mode empties the box again.
+    // Starting an edit loads that message's text. Leaving edit mode brings the draft back.
     const editingId = editing?.id;
     const editingText = editing?.text;
 
     useEffect(() => {
         if (editingId) {
-            setValue(editingText ?? ''); // eslint-disable-line react-hooks/set-state-in-effect
+            setEditText(editingText ?? ''); // eslint-disable-line react-hooks/set-state-in-effect
             inputRef.current?.focus();
         }
 
         return () => {
             if (editingId) {
-                setValue('');
+                setEditText('');
             }
         };
     }, [editingId, editingText]);
-
-    useEffect(() => {
-        if (replyTo) {
-            inputRef.current?.focus();
-        }
-    }, [replyTo]);
 
     const stopTyping = () => {
         if (typingTimer.current) {
@@ -237,11 +247,15 @@ export function ChatComposer({
     }, []);
 
     const handleChange = (next: string) => {
-        setValue(next);
-
         if (editing) {
+            setEditText(next);
+
             return;
         }
+        if (isLocked) {
+            return;
+        }
+        onDraftText(next);
         if (!next.trim()) {
             stopTyping();
 
@@ -270,7 +284,6 @@ export function ChatComposer({
         }
         else {
             onSendText(trimmed);
-            setValue('');
         }
         inputRef.current?.focus();
     };
@@ -322,19 +335,19 @@ export function ChatComposer({
                 inputRef.current?.focus();
             }}
         >
-            <Button type="text" aria-label={text('emojiPicker')} icon={<SmileOutlined />} className={ICON_BUTTON} />
+            <Button type="text" aria-label={text('emojiPicker')} icon={<SmileOutlined />} disabled={isLocked} className={ICON_BUTTON} />
         </ChatEmojiPicker>
     );
     const attachButtons = (
         <>
             {!editing && attachItems.length > 1 && (
-                <Dropdown trigger={['click']} placement="topLeft" menu={{ items: attachItems, onClick: ({ key }) => handleAttach(key) }}>
-                    <Button type="text" aria-label={text('attachMenu')} icon={<PaperClipOutlined />} className={ICON_BUTTON} />
+                <Dropdown trigger={['click']} placement="topLeft" disabled={isLocked} menu={{ items: attachItems, onClick: ({ key }) => handleAttach(key) }}>
+                    <Button type="text" aria-label={text('attachMenu')} icon={<PaperClipOutlined />} disabled={isLocked} className={ICON_BUTTON} />
                 </Dropdown>
             )}
             {!editing && onlyAttachItem && (
                 <Tooltip title={onlyAttachItem.label}>
-                    <Button type="text" aria-label={onlyAttachItem.label} icon={onlyAttachItem.icon} onClick={() => handleAttach(onlyAttachItem.key)} className={ICON_BUTTON} />
+                    <Button type="text" aria-label={onlyAttachItem.label} icon={onlyAttachItem.icon} disabled={isLocked} onClick={() => handleAttach(onlyAttachItem.key)} className={ICON_BUTTON} />
                 </Tooltip>
             )}
         </>
@@ -360,6 +373,8 @@ export function ChatComposer({
             placeholder={text(isClassic ? 'messageInputClassic' : 'messageInput')}
             value={value}
             maxLength={CHAT_MAX_TEXT_LENGTH}
+            // Not `disabled`, which would take the focus away.
+            readOnly={isLocked}
             autoSize={{ minRows: 1, maxRows: 5 }}
             autoFocus={autoFocus}
             onChange={event => handleChange(event.target.value)}
@@ -388,13 +403,14 @@ export function ChatComposer({
     );
     const sendOrRecord = value.trim() || editing || images.length > 0 || !capabilities.voice
         ? (
-                <Tooltip title={text(editing ? 'save' : 'send')}>
+                <Tooltip title={text(editing ? 'save' : isLocked ? 'sendingTick' : 'send')}>
                     <Button
                         type={isClassic ? 'text' : 'primary'}
                         shape="circle"
                         aria-label={text(editing ? 'save' : 'send')}
                         icon={<SendOutlined />}
                         disabled={!canSubmit}
+                        loading={isLocked}
                         onClick={submit}
                         className={isClassic ? `${ICON_BUTTON} disabled:opacity-50` : 'ml-1 shrink-0 bg-(--cnl-chat-accent)! disabled:opacity-50'}
                     />
@@ -406,11 +422,20 @@ export function ChatComposer({
                 </Tooltip>
             );
 
+    const aboveBox = (
+        <>
+            {banner && <ContextBanner {...banner} closeLabel={text('cancel')} isLocked={isLocked} onClose={onCancelContext} />}
+            {!editing && images.length > 0 && <ImageTray images={images} isLocked={isLocked} onCancel={onCancelImage} onRetry={onRetryImage} />}
+            {!editing && sendFailure && (
+                <div role="alert" className="px-3 pt-2 text-xs text-red">{`${text('notSent')}: ${text(FAILURE_COPY[sendFailure])}`}</div>
+            )}
+        </>
+    );
+
     if (isClassic) {
         return (
             <div className="shrink-0">
-                {banner && <ContextBanner {...banner} closeLabel={text('cancel')} onClose={onCancelContext} />}
-                {!editing && images.length > 0 && <ImageTray images={images} onCancel={onCancelImage} onRetry={onRetryImage} />}
+                {aboveBox}
                 <div className="flex items-end gap-2 bg-(--cnl-chat-composer-bg) px-4 py-3">
                     <div className="flex min-w-0 flex-1 items-end rounded-lg bg-(--cnl-chat-input-bg) py-1 pr-1 pl-3">
                         {textArea}
@@ -426,8 +451,7 @@ export function ChatComposer({
 
     return (
         <div className="shrink-0">
-            {banner && <ContextBanner {...banner} closeLabel={text('cancel')} onClose={onCancelContext} />}
-            {!editing && images.length > 0 && <ImageTray images={images} onCancel={onCancelImage} onRetry={onRetryImage} />}
+            {aboveBox}
             <div className="flex items-end gap-1 border-0 border-t border-solid border-(--cnl-chat-border) p-2.5">
                 {emojiButton}
                 {attachButtons}

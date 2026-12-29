@@ -1,15 +1,21 @@
 import type { ReactNode } from 'react';
 
-import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MockChatTransport } from './chat-mock.transport.ts';
-import type { ChatConversation } from './chat.type.ts';
+import type { ChatConversation, ChatMessage, ChatTransport, ChatUser } from './chat.type.ts';
+import type { Deferred } from '../test/chat-v2-backend.ts';
+import type { ChatThread } from './use-chat-thread.ts';
 
+import { API, conversation as remoteConversation, deferred, FakeBackend, FakeWs, flush, graphqlError, ok, remoteMessage } from '../test/chat-v2-backend.ts';
+import { ChatBox } from './chat-box.tsx';
 import { createMockChatTransport } from './chat-mock.transport.ts';
-import { ChatProvider } from './chat-provider.tsx';
-import { ChatTransportError } from './chat-transport.error.ts';
-import { CHAT_V2_CAPABILITIES } from './chat-v2.transport.ts';
+import { ChatProvider, useChat } from './chat-provider.tsx';
+import { ChatTransportError, getFailureReason } from './chat-transport.error.ts';
+import { CHAT_V2_CAPABILITIES, ChatV2Transport } from './chat-v2.transport.ts';
+import { ChatWindow } from './chat-window.tsx';
 import { useChatThread } from './use-chat-thread.ts';
 
 const ME = { id: 'me', name: 'Me' };
@@ -374,5 +380,396 @@ describe('useChatThread', () => {
         act(() => result.current.retryLoad());
         await waitFor(() => expect(result.current.status).toBe('ready'));
         expect(result.current.loadFailure).toBeUndefined();
+    });
+});
+
+/** The hook as a chat window uses it: mounted while its chat is open. */
+function OpenThread({ conversation, onThread }: { conversation: ChatConversation; onThread: (thread: ChatThread) => void }) {
+    const { watchConversation } = useChat();
+    const thread = useChatThread(conversation);
+
+    useEffect(() => watchConversation(conversation.id), [watchConversation, conversation.id]);
+    useEffect(() => {
+        onThread(thread);
+    });
+
+    return null;
+}
+
+/** Opens and leaves chats while the provider stays mounted, as an app does. */
+function mountChats(transport: ChatTransport, me: ChatUser) {
+    let thread: ChatThread | undefined;
+    let openings = 0;
+    const tree = (children?: ReactNode) => <ChatProvider transport={transport} me={me}>{children}</ChatProvider>;
+    const view = render(tree());
+
+    return {
+        thread: () => thread!,
+        ids: () => thread!.messages.map(message => message.id),
+        /** `sameWindow` keeps the mounted hook and only gives it another chat. */
+        async open(conversation: ChatConversation, { sameWindow = false } = {}) {
+            openings += sameWindow ? 0 : 1;
+            thread = undefined;
+            view.rerender(tree(<OpenThread key={openings} conversation={conversation} onThread={next => (thread = next)} />));
+            await waitFor(() => expect(thread?.status).toBe('ready'));
+        },
+        leave() {
+            view.rerender(tree());
+        },
+    };
+}
+
+describe('jumping to an older message', () => {
+    let transport: MockChatTransport;
+    let general: ChatConversation;
+    let order: ChatConversation;
+    /** Pages asked for before a message, oldest-first ids. */
+    let olderReads: string[];
+    /** Set to hold the next older page until it is settled. */
+    let holdOlder: Deferred<void> | undefined;
+
+    beforeEach(async () => {
+        transport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false });
+        await transport.connect(ME);
+        general = await transport.openConversation({});
+        order = await transport.openConversation({ orderId: '48213', orderCode: 'CNL-48213' });
+        olderReads = [];
+        holdOlder = undefined;
+    });
+
+    afterEach(() => {
+        cleanup();
+        transport.disconnect();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+
+    /** Gives the general chat `count` messages from support, `m-1` the oldest. */
+    function serveHistory(count: number, last: Partial<ChatMessage> = {}) {
+        const history = Array.from({ length: count }, (_, index): ChatMessage => ({
+            id: `m-${index + 1}`,
+            conversationId: general.id,
+            senderId: 'agent-1',
+            senderName: 'Mai',
+            kind: 'text',
+            text: `message ${index + 1}`,
+            reactions: [],
+            createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+            delivery: 'sent',
+            ...(index === count - 1 ? last : {}),
+        }));
+        const list = transport.listMessages;
+
+        transport.listMessages = async (conversationId, options = {}) => {
+            if (conversationId !== general.id) {
+                return list(conversationId, options);
+            }
+
+            const { beforeId, limit = 30 } = options;
+            const end = beforeId ? history.findIndex(message => message.id === beforeId) : history.length;
+            const start = Math.max(0, end - limit);
+
+            if (beforeId) {
+                const held = holdOlder;
+
+                holdOlder = undefined;
+                olderReads.push(beforeId);
+                await held?.promise;
+            }
+
+            return { messages: history.slice(start, end), hasMore: start > 0 };
+        };
+    }
+
+    describe('A1 a chat left during the jump and opened again (Chat v2)', () => {
+        const AGENT = { id: 'agent-7', name: 'An' };
+        const id = (number: number) => `m-${String(number).padStart(3, '0')}`;
+        let backend: FakeBackend;
+        let staff: ChatV2Transport;
+        let chats: ReturnType<typeof mountChats>;
+        let chat: ChatConversation;
+        /** How many customer messages are saved. */
+        let saved: number;
+        /** How many more reads of the newest page succeed: the background refetch after a load may not. */
+        let newestReads: number;
+        let page70: Deferred<void>;
+        let jumped: Promise<boolean>;
+
+        const cursorReads = (cursor: string) => backend.calls.filter(call => call.operationName === 'GetChatV2Messages' && call.variables.input?.['cursor'] === cursor).length;
+        const pressDone = async () => {
+            let outcome: string | undefined;
+
+            await act(async () => {
+                outcome = await staff.markDone(chat.id).then(() => 'done', getFailureReason);
+                await flush();
+            });
+
+            return outcome;
+        };
+
+        /**
+         * The chat was complete up to message 5. 95 more came, and only the newest page of them has
+         * loaded when a jump to message 2 is started and the chat is left and opened again.
+         */
+        beforeEach(async () => {
+            backend = new FakeBackend();
+            page70 = deferred();
+            saved = 5;
+            newestReads = Infinity;
+
+            const remote = () => remoteConversation({ id: 'conv-1', latestMessageSequence: `seq-${id(saved)}` });
+
+            backend.on('GetChatV2Conversations', () => ok('chatV2Conversations', { items: [remote()], nextCursor: null }));
+            backend.on('GetChatV2Conversation', () => ok('chatV2Conversation', remote()));
+            backend.on('MarkChatV2Done', () => ok('markChatV2Done', { kind: 'COMPLETED', changed: true, done: true, doneRevision: 1 }));
+            backend.on('GetChatV2Messages', async ({ variables }) => {
+                const { cursor, limit } = variables.input as { cursor?: string; limit: number };
+
+                if (!cursor && limit === 30 && newestReads-- <= 0) {
+                    return graphqlError('INVALID_INPUT', 'Refused.');
+                }
+                if (cursor === '70') {
+                    await page70.promise;
+                }
+
+                const end = cursor ? Number(cursor) : saved;
+                const start = Math.max(0, end - limit);
+                const items = Array.from({ length: end - start }, (_, index) => remoteMessage(id(start + index + 1), `seq-${id(start + index + 1)}`, {
+                    kind: 'CUSTOMER',
+                    authorId: 'cust-1',
+                    sentAt: new Date(Date.UTC(2026, 10, 27, 0, start + index)).toISOString(),
+                }));
+
+                return ok('chatV2Messages', { items, nextCursor: start > 0 ? String(start) : null });
+            });
+            staff = new ChatV2Transport({
+                audience: 'STAFF',
+                graphqlUrl: `${API}/graphql`,
+                graphqlWsUrl: 'ws://api.test/graphql',
+                apiOrigin: API,
+                fetch: backend.fetch,
+                createWsClient: new FakeWs().create,
+                sleep: async () => undefined,
+            });
+
+            let isConnected = false;
+
+            staff.subscribe((event) => {
+                isConnected ||= event.type === 'connection' && event.status === 'connected';
+            });
+            chats = mountChats(staff, AGENT);
+            await waitFor(() => expect(isConnected).toBe(true));
+            chat = (await staff.listConversations())[0]!;
+            await chats.open(chat);
+            await act(flush);
+            chats.leave();
+
+            saved = 100;
+            newestReads = 1;
+            await chats.open(chat);
+            await act(flush);
+            expect(chats.ids()).toHaveLength(30);
+
+            jumped = chats.thread().ensureLoaded(id(2));
+            await act(flush);
+            expect(cursorReads('70')).toBe(1);
+            chats.leave();
+            newestReads = 1;
+            await chats.open(chat);
+            await act(flush);
+            page70.resolve();
+            await act(flush);
+        });
+
+        afterEach(() => {
+            cleanup();
+            staff.disconnect();
+        });
+
+        it('A1 stops the old jump: it asks for no further page and finds nothing', async () => {
+            expect(cursorReads('40')).toBe(0);
+            expect(await jumped).toBe(false);
+            expect(chats.ids()).toHaveLength(30);
+        });
+
+        it('A1 refuses Done until every message it covers was displayed in this opening', async () => {
+            await jumped;
+            newestReads = Infinity;
+
+            expect(await pressDone()).toBe('staleState');
+            expect(await pressDone()).toBe('done');
+            expect(chats.ids()).toEqual(expect.arrayContaining(Array.from({ length: 95 }, (_, index) => id(index + 6))));
+        });
+    });
+
+    it('A2 loads the pages up to a quoted message and highlights it when the chat stays open', async () => {
+        const restore = [
+            vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(1000),
+            vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(300),
+        ];
+
+        vi.stubGlobal('CSS', { escape: (value: string) => value });
+        window.matchMedia ??= vi.fn().mockImplementation(() => ({
+            matches: false,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+        }));
+        globalThis.ResizeObserver ??= class {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+        serveHistory(100, { replyTo: { messageId: 'm-5', senderName: 'Mai', kind: 'text', text: 'the quoted one' } });
+
+        try {
+            render(<ChatProvider transport={transport} me={ME}><ChatBox /></ChatProvider>);
+            fireEvent.click(await screen.findByRole('button', { name: /the quoted one/ }, { timeout: 10_000 }));
+
+            await waitFor(() => expect(document.querySelector('[data-message-id="m-5"] .group')?.className).toContain('ring-2'));
+            expect(olderReads).toEqual(['m-71', 'm-41', 'm-11']);
+        }
+        finally {
+            restore.forEach(spy => spy.mockRestore());
+        }
+    }, 15_000);
+
+    it('A3 passes on a page that fails, keeps what is shown, and can jump again', async () => {
+        serveHistory(100);
+        const chats = mountChats(transport, ME);
+
+        await chats.open(general);
+        holdOlder = deferred();
+        holdOlder.reject(new ChatTransportError('temporary'));
+
+        await act(async () => expect(await chats.thread().ensureLoaded('m-5').catch(getFailureReason)).toBe('temporary'));
+        expect(chats.ids()).toHaveLength(30);
+
+        await act(async () => expect(await chats.thread().ensureLoaded('m-5')).toBe(true));
+        expect(chats.ids()).toContain('m-5');
+    });
+
+    it.each([
+        ['each in its own window', false],
+        ['in the same window', true],
+    ])('A4 stops a jump when the agent goes to another chat and back, %s', async (_name, sameWindow) => {
+        serveHistory(100);
+        const chats = mountChats(transport, ME);
+
+        await chats.open(general);
+
+        const page = deferred();
+
+        holdOlder = page;
+
+        const jumped = chats.thread().ensureLoaded('m-5');
+
+        await chats.open(order, { sameWindow });
+        await chats.open(general, { sameWindow });
+        olderReads.length = 0;
+        await act(async () => {
+            page.resolve();
+            await flush();
+        });
+
+        expect(olderReads).toEqual([]);
+        expect(await jumped).toBe(false);
+    });
+
+    it('A5 breaks nothing when the page fails after the chat was left', async () => {
+        serveHistory(100);
+        const chats = mountChats(transport, ME);
+
+        await chats.open(general);
+
+        const page = deferred();
+
+        holdOlder = page;
+
+        const jumped = chats.thread().ensureLoaded('m-5').catch(() => false);
+
+        chats.leave();
+        await chats.open(general);
+        olderReads.length = 0;
+        await act(async () => {
+            page.reject(new ChatTransportError('temporary'));
+            await flush();
+        });
+
+        expect(await jumped).toBe(false);
+        expect(olderReads).toEqual([]);
+        expect(chats.thread().status).toBe('ready');
+        expect(chats.ids()).toHaveLength(30);
+    });
+
+    it.each([
+        ['A6 finds a message that is already loaded without asking for a page', 100, 'm-90', true, 0],
+        ['A7 gives up when the history has no such message', 70, 'gone', false, 2],
+        ['A8 gives up after 20 pages', 2000, 'm-1', false, 20],
+    ])('%s', async (_name, count, target, isFound, reads) => {
+        serveHistory(count);
+        const chats = mountChats(transport, ME);
+
+        await chats.open(general);
+        await act(async () => expect(await chats.thread().ensureLoaded(target)).toBe(isFound));
+
+        expect(olderReads).toHaveLength(reads);
+    });
+
+    describe('a mounted window given another chat', () => {
+        const shownOfGeneral = () => screen.queryAllByText(/^message \d+$/).length;
+
+        /** The general chat has loaded its newest page and is reading the one before it. */
+        async function giveOrder() {
+            const older = deferred();
+            const tree = (conversation: ChatConversation) => <ChatProvider transport={transport} me={ME}><ChatWindow conversation={conversation} /></ChatProvider>;
+
+            window.matchMedia ??= vi.fn().mockImplementation(() => ({
+                matches: false,
+                addEventListener: vi.fn(),
+                removeEventListener: vi.fn(),
+                addListener: vi.fn(),
+                removeListener: vi.fn(),
+            }));
+            globalThis.ResizeObserver ??= class {
+                observe() {}
+                unobserve() {}
+                disconnect() {}
+            };
+            serveHistory(100);
+            holdOlder = older;
+
+            const view = render(tree(general));
+
+            await screen.findByText('message 100', undefined, { timeout: 10_000 });
+            expect(shownOfGeneral()).toBe(30);
+            // At the top, the list asks for older messages.
+            fireEvent.scroll(screen.getByRole('log'));
+            await waitFor(() => expect(olderReads).toEqual(['m-71']));
+            view.rerender(tree(order));
+            await screen.findByText('Hi, how long will delivery take?');
+
+            return older;
+        }
+
+        it('F10 shows none of the previous chat\'s messages', async () => {
+            await giveOrder();
+
+            expect(shownOfGeneral()).toBe(0);
+        }, 15_000);
+
+        it('F10 adds nothing when an older page of the previous chat arrives late', async () => {
+            const older = await giveOrder();
+            const before = shownOfGeneral();
+
+            await act(async () => {
+                older.resolve();
+                await flush();
+            });
+
+            expect(shownOfGeneral()).toBe(before);
+            expect(screen.getByText('Hi, how long will delivery take?')).toBeTruthy();
+        }, 15_000);
     });
 });
