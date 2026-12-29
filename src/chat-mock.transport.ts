@@ -79,7 +79,10 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
     const support: ChatUser = { id: SUPPORT.id, name: supportTeamName };
     const listeners = new Set<ChatEventListener>();
     const threads = new Map<string, MockThread>();
+    /** What only happens while connected: `disconnect` stops it. */
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    /** Uploads on their way, which outlast a reconnect as real ones do. They end with their user. */
+    const uploads = new Set<ReturnType<typeof setTimeout>>();
     let me: ChatUser = { id: 'mock-me', name: 'You' };
     let sequence = 0;
     let replyIndex = 0;
@@ -88,12 +91,12 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
 
     const emit = (event: ChatEvent) => listeners.forEach(listener => listener(event));
 
-    const later = (callback: () => void, delay: number) => {
+    const later = (callback: () => void, delay: number, group = timers) => {
         const timer = setTimeout(() => {
-            timers.delete(timer);
+            group.delete(timer);
             callback();
         }, delay);
-        timers.add(timer);
+        group.add(timer);
     };
 
     const respond = <T>(produce: () => T): Promise<T> => new Promise((resolve, reject) => {
@@ -275,6 +278,8 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
         async connect(user) {
             // Reconnecting must keep the conversation, like a real backend would.
             if (threads.size === 0 || me.id !== user.id) {
+                uploads.forEach(clearTimeout);
+                uploads.clear();
                 me = user;
                 seed();
             }
@@ -430,11 +435,11 @@ export function createMockChatTransport(options: MockChatTransportOptions = {}):
                     return;
                 }
 
-                later(tick, latencyMs);
+                later(tick, latencyMs, uploads);
             };
 
             signal?.addEventListener('abort', () => reject(new ChatCancelledError()), { once: true });
-            later(tick, latencyMs);
+            later(tick, latencyMs, uploads);
         }),
         discardAttachment: async () => undefined,
         simulateIncoming,

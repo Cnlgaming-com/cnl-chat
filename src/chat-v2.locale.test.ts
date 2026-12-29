@@ -97,6 +97,17 @@ class FakeBackend {
         this.handlers.set(operationName, handler);
     }
 
+    /** Doesn't understand the next `operationName`, so the transport asks what is supported. */
+    rejectNext(operationName: string) {
+        const answer = this.handlers.get(operationName)!;
+
+        this.on(operationName, () => {
+            this.on(operationName, answer);
+
+            return graphqlError('GRAPHQL_VALIDATION_FAILED');
+        });
+    }
+
     count(name: string) {
         return this.calls.filter(call => call.operationName === name).length;
     }
@@ -306,7 +317,9 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
     it('C7 disconnect during capabilities prevents saves, subscriptions and connected events', async () => {
         const probe = deferred();
         backend.on(CAPS, () => probe.promise);
-        const connecting = transport.connect(ME);
+        backend.rejectNext(READ);
+        const connecting = transport.connect(ME).catch(() => undefined);
+        await flush();
         expect(backend.count(CAPS)).toBe(1);
         transport.disconnect();
         probe.resolve(capabilities());
@@ -519,7 +532,7 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
         backend.on(CAPS, () => capabilities(false));
         inbox.sink.error(graphqlError('GRAPHQL_VALIDATION_FAILED').errors);
         await vi.advanceTimersByTimeAsync(5000);
-        expect.soft(backend.count(CAPS)).toBeGreaterThan(1);
+        expect.soft(backend.count(CAPS)).toBe(1);
         expect.soft(ws.subscriptions[1]?.query).not.toContain('customerId');
         ws.signal('chatV2Inbox', 'LISTENER_READY');
         await flush();
@@ -532,6 +545,7 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
     it.each(['gained', 'lost'])('C15 updates the live inbox document when fallback is %s during a drop', async (change) => {
         const gained = change === 'gained';
         backend.on(CAPS, () => capabilities(!gained));
+        backend.rejectNext(PAGE);
         await staff();
         expect(ws.active('chatV2Inbox').map(entry => entry.query.includes('customerId'))).toEqual([!gained]);
         backend.on(CAPS, () => capabilities(gained));
@@ -542,10 +556,12 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
 
     it('C16 without either capability there are no saves or welcome lines', async () => {
         backend.on(CAPS, () => capabilities(false, false));
+        backend.rejectNext(READ);
         await transport.connect(ME);
         await watchOrder();
         transport.setLocale('ja');
         await flush();
+        backend.rejectNext(PAGE);
         await staff();
         const order = await transport.openConversation(ORDER);
 
@@ -556,6 +572,7 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
 
     it('C16 welcomeLines alone enables only per-chat saves', async () => {
         backend.on(CAPS, () => capabilities(false));
+        backend.rejectNext(READ);
         await transport.connect(ME);
         await watchOrder();
         transport.setLocale('ja');
@@ -595,7 +612,10 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
     it('C18 a late first capability answer cannot disable the second session’s saves', async () => {
         const probe = deferred();
         backend.on(CAPS, () => backend.count(CAPS) === 1 ? probe.promise : capabilities());
-        const first = transport.connect(ME);
+        backend.rejectNext(READ);
+        const first = transport.connect(ME).catch(() => undefined);
+        await flush();
+        expect(backend.count(CAPS)).toBe(1);
         transport.disconnect();
         await transport.connect(ME);
         probe.resolve(capabilities(false, false));
@@ -736,6 +756,8 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
     it.each(['request', 'subscription'])('C23 UNAUTHENTICATED on a %s stops saves until reconnect', async (source) => {
         // Leave a failed customer save for online to retry if sign-out is ignored.
         backend.on(SAVE, () => graphqlError('INTERNAL_SERVER_ERROR'));
+        // It lacks something, so the same user connecting again looks first.
+        backend.rejectNext(READ);
         await transport.connect(ME);
         const order = await transport.openConversation(ORDER);
         await flush();
@@ -774,6 +796,7 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
 
     it('C24 one inbox recovery settles within three new subscriptions despite alternating capabilities', async () => {
         backend.on(CAPS, () => capabilities(backend.count(CAPS) % 2 === 1));
+        backend.rejectNext(PAGE);
         await staff();
         ws.signal('chatV2Inbox', 'LISTENER_READY');
         await flush();
@@ -846,6 +869,7 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
     });
 
     it('C26 losing fallback support clears stored lines and emits the order without them', async () => {
+        backend.rejectNext(PAGE);
         await staff();
         await watchSearchResult();
         events.length = 0;

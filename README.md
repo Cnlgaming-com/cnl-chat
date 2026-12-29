@@ -77,14 +77,14 @@ const transport = createChatV2Transport({
 </ChatProvider>
 ```
 
-On a backend that advertises `welcomeLines`, a customer's chat saves `locale` each time it comes on
+On a backend with `welcomeLines`, a customer's chat saves `locale` each time it comes on
 screen, after each `setLocale` while it is there, when the window gets focus, and once when it is
 created while on screen (its first message; on focus if the page is in the background). So the
 latest view wins, also between tabs, as with TalkJS. Staff conversations carry `welcomeLines`: the
 automated lines at the top of the chat in the language the customer last saw it in, shown instead of
 the staff app's own translation and updated live. Without them the chat keeps its translated text.
 
-On a backend that also advertises `welcomeLinesFallback`, the customer's language is saved even with
+On a backend that also has `welcomeLinesFallback`, the customer's language is saved even with
 no chat on screen: on connect, after each `setLocale` and when the window gets focus. Staff opening an
 Order with no chat yet (unpaid or expired Orders have none) get its lines in the customer's last known
 language, else English, which follow the customer's next switch live.
@@ -140,7 +140,7 @@ Staff-only transport methods:
 
 | Method | |
 | :-- | :-- |
-| `markDone(id)` | Marks the open chat's work done for the team. Fails with `staleState`, and loads the message, if one is saved that the chat hasn't shown yet |
+| `markDone(id)` | Marks the open chat's work done for the team. Fails with `staleState`, and loads the message, if one is saved that the chat hasn't shown yet. Also fails with `staleState`, sending nothing, if the session changed since the press |
 | `fetchConversationState(id)` | The conversation as the backend sees it now (`done`, `latestMessageSequence`, the agent's own read mark and unread count) |
 | `fetchMessagePage(id, { cursor })` | Saved messages as plain data, oldest first, with `nextCursor` for the page before |
 
@@ -186,10 +186,31 @@ const [order, setOrder] = useState<{ orderId: string; orderCode?: string } | nul
 ### What Chat v2 supports today
 
 Text, private images (JPEG, PNG, WebP), read marks, unread counts and live updates, plus quoted
-replies and emoji reactions on a backend with release 1C. On connect the transport asks
-`chatV2Capabilities`: it turns reply and reactions on and takes the emoji list from the server
-(currently 👍 ❤️ 😂 😮 😢 🙏). A backend without release 1C rejects that query, and the transport then
-reads messages without those fields and keeps both hidden, so the package works with either.
+replies and emoji reactions (👍 ❤️ 😂 😮 😢 🙏).
+
+**Every feature is on when a chat starts**, welcome lines included, and the transport doesn't ask first
+what the backend supports. It works with an older backend too:
+
+- When the backend rejects something it doesn't know, the transport asks `chatV2Capabilities` once. The
+  answer replaces what was on, the emoji list included, and the rejected request is sent once more in a
+  form the backend knows. So the first use of a missing feature costs one rejected request and one look,
+  shared by all requests rejected together. On an old backend a look is a few queries, from the newest down.
+- A feature the backend knows but answers `false` for is only turned off by a look. If nothing is
+  rejected, there is no look and the feature stays on. An emoji list other than the one above is also
+  only learned that way.
+- On a backend known to lack something, the transport looks again when a dropped connection is back or
+  the same user connects again. Another user starts with everything on.
+- When the look itself fails (no answer, a busy backend), what is known stays. Only a chat that can't
+  start without an answer goes on with text and images only. The transport looks again up to three times
+  over about a minute, and on every reconnect, and turns the rest on then.
+- During a deploy, servers of two versions can answer. Loading that is rejected again after a look is
+  tried up to three times, with one look for each try at most; a change (a message, Done) is not. A live
+  subscription that is still not understood goes on alone with fewer fields, and gets the rest after a
+  later look or when its connection is back.
+
+Each try of a chat request fails after 30 seconds without an answer, and loading is tried up to three
+times. A message that got no answer is sent once more with the same key (10 seconds at most), so one that
+was saved shows as sent.
 
 - **Reply** sends `replyToMessageId`. A removed original shows "Original message unavailable"; an
   image-only one shows "Photo" (or "Photo × n").
@@ -201,7 +222,7 @@ reads messages without those fields and keeps both hidden, so the package works 
   answers each chat under their own name. Once more than one other person has written, the header
   lists them; members come from the loaded messages, and nobody is added or removed by hand.
 - **`MESSAGE_UPDATED`** reloads only the message it names (`chatV2MessagesByIds`), without paging or
-  scrolling; a refetch after a lost hint also picks up changed reactions.
+  scrolling; a refetch after a lost hint also picks up changed reactions and quotes.
 - **Photos** wait in the composer and go out with the next message, with its text, up to the
   server's `maxAttachments` (3) per message. Each is shrunk first (longest side 2560 px, JPEG, or
   WebP when it has transparency, at 85%; GIF and animations are sent as they are) and uploads at
@@ -211,6 +232,11 @@ reads messages without those fields and keeps both hidden, so the package works 
   the server's `maxEdge` and `maxPixels`. Send stays off until every photo is uploaded. A busy server (503) is asked again after
   `Retry-After`, three tries in all with growing gaps; then the photo shows as failed with a retry
   button. Removing a photo aborts its upload and discards it on the server (`discardChatV2Image`).
+  The message stays in the composer, locked, until the server confirms it, and only then shows in the
+  chat. If it fails, the composer keeps it and says why; sending it again unchanged never duplicates it.
+- **Unsent messages** (text, quote and photos) stay in the composer when a chat is left, and uploads go
+  on. `ChatProvider` keeps them in memory: a page reload, a logout, another `me` or unmounting the
+  provider drops them, so keep it mounted while chats open and close.
 
 Edit, delete, search, typing, presence, voice, location and files stay hidden through
 `transport.capabilities` until the backend adds them. The mock transport turns everything on.
