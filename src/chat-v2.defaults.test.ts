@@ -18,6 +18,7 @@ const ME = { id: 'user-1', name: 'Linh' };
 const OTHER = { id: 'user-2', name: 'Bao' };
 const AUDIENCES: Audience[] = ['STAFF', 'CUSTOMER'];
 const EVERY_LEVEL: Level[] = [...LEVELS, 'production'];
+const NEWEST = 'staffAlerts';
 
 const CHAT = 'ORDER-o-7';
 const LINES = ['Bonjour'];
@@ -27,9 +28,10 @@ const GONE = { messageId: 'm0', available: false, sequence: null, authorName: nu
 const HEART = { emoji: '❤️', count: 1, mine: false, names: ['An'] };
 
 const INBOX = 'GetChatV2ConversationsWithReceipts';
+const ALERTS = 'GetChatV2StaffAlerts';
 const SEND = 'SendChatV2Message';
 const SAVE = 'SetChatV2CustomerLocale';
-const LOOK = { STAFF: 'GetChatV2CapabilitiesDoneAt', CUSTOMER: 'GetChatV2CapabilitiesWelcomeFallback' } as const;
+const LOOK = { STAFF: 'GetChatV2CapabilitiesStaffAlerts', CUSTOMER: 'GetChatV2CapabilitiesWelcomeFallback' } as const;
 
 const busy = () => graphqlError('RETRYABLE_DEPENDENCY', 'busy');
 const silent = () => new Promise<never>(() => undefined);
@@ -122,8 +124,25 @@ async function settle(ms = 0) {
 
 async function start(audience: Audience, level: Level) {
     create(audience, level);
-    await transport.connect(ME);
+    await connect(ME);
     await settle();
+    // With alerts only the inbox on screen loads the list. Without them `connect` has.
+    if (transport.capabilities.staffAlerts) {
+        await transport.listConversationPage();
+        await settle();
+    }
+}
+
+/** Signs `user` in and connects, with the clock running: staff wait for their first alert snapshot. */
+function connect(user: typeof ME): Promise<void> {
+    backend.viewerId = user.id;
+
+    const connected = transport.connect(user);
+
+    // A timer set while the clock moves runs a millisecond later.
+    void settle().then(() => settle(1));
+
+    return connected;
 }
 
 /** The chat is on screen with its messages. */
@@ -169,9 +188,9 @@ async function drop(field: string) {
 /** The names a look asks on a backend of `level`: the newest first, down to the first it knows. */
 function lookAt(level: typeof LEVELS[number], audience: Audience) {
     const newestFirst = [
-        ['doneAt', 'DoneAt'], ['welcomeLinesFallback', 'WelcomeFallback'], ['welcomeLines', 'WelcomeLines'], ['customerId', 'CustomerId'],
+        ['staffAlerts', 'StaffAlerts'], ['doneAt', 'DoneAt'], ['welcomeLinesFallback', 'WelcomeFallback'], ['welcomeLines', 'WelcomeLines'], ['customerId', 'CustomerId'],
         ['inboxOrderSearch', 'OrderSearch'], ['followerNames', 'Followers'], ['1D', 'Full'], ['1C', ''],
-    ].slice(audience === 'STAFF' ? 0 : 1);
+    ].slice(audience === 'STAFF' ? 0 : 2);
     const known = newestFirst.findIndex(([name]) => name === level);
 
     return newestFirst.slice(0, known < 0 ? undefined : known + 1).map(([, suffix]) => `GetChatV2Capabilities${suffix}`);
@@ -195,13 +214,13 @@ afterEach(() => {
 
 describe('C1 an up-to-date backend', () => {
     it('is what the exported capabilities describe', () => {
-        create('CUSTOMER', 'doneAt');
+        create('CUSTOMER', NEWEST);
 
         expect(CHAT_V2_CAPABILITIES).toMatchObject({ reply: true, reactions: true, reactionEmojis: REACTION_EMOJIS });
     });
 
     it.each(AUDIENCES)('%s: asks nothing about what is supported, and nothing is rejected', async (audience) => {
-        await start(audience, 'doneAt');
+        await start(audience, NEWEST);
         await show();
         await transport.sendMessage({ ...text('c1'), replyToId: 'm1' });
         await transport.toggleReaction(CHAT, 'm1', '👍');
@@ -216,7 +235,7 @@ describe('C1 an up-to-date backend', () => {
     });
 
     it('staff: gets every staff feature with the first list', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
 
         const [chat] = await transport.listConversations();
 
@@ -238,7 +257,7 @@ describe('C1 an up-to-date backend', () => {
     });
 
     it('customer: gets unread counts and language saves, and never asks for what is only for staff', async () => {
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await show();
 
         expect(events).toContainEqual({ type: 'unread', unread: { total: 0, isCapped: false, conversations: [] } });
@@ -258,17 +277,17 @@ describe('C1 an up-to-date backend', () => {
 });
 
 describe('C2 the backend in production today', () => {
-    it('staff: one rejected list, one look, then everything but the welcome lines', async () => {
+    it('staff: one rejected snapshot, one look, then everything but alerts and the welcome lines', async () => {
         await start('STAFF', 'production');
 
-        expect(rejected()).toEqual([INBOX]);
-        expect(backend.looks).toEqual([LOOK.STAFF]);
-        const [first, second] = backend.calls.filter(call => call.operationName === INBOX);
+        expect(rejected()).toEqual([ALERTS, LOOK.STAFF]);
+        expect(backend.looks).toEqual(lookAt('doneAt', 'STAFF'));
+        const [list, ...more] = backend.calls.filter(call => call.operationName === INBOX);
 
-        expect(first?.query).toContain('welcomeLines');
-        expect(second?.query).not.toContain('welcomeLines');
+        expect(more).toEqual([]);
+        expect(list?.query).not.toContain('welcomeLines');
         for (const field of ['doneAt', 'customerId', 'followerNames', 'peerLastReadSequence']) {
-            expect(second?.query).toContain(field);
+            expect(list?.query).toContain(field);
         }
 
         const [chat] = await transport.listConversations();
@@ -320,14 +339,14 @@ describe('C2 the backend in production today', () => {
     });
 
     it('staff: a subscription rejected without a code starts again without the unknown field', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         await hint('chatV2Inbox', 'LISTENER_READY');
         forget();
         backend.setLevel('production');
         await drop('chatV2Inbox');
         await settle(5000);
 
-        expect(backend.looks).toEqual([LOOK.STAFF]);
+        expect(backend.looks).toEqual(lookAt('doneAt', 'STAFF'));
         expect(live('chatV2Inbox')).toHaveLength(1);
         expect(live('chatV2Inbox')[0]?.payload.query).not.toContain('customerId');
         await hint('chatV2Inbox', 'LISTENER_READY');
@@ -337,7 +356,7 @@ describe('C2 the backend in production today', () => {
 
 describe('C3 several requests rejected at the same time', () => {
     beforeEach(async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         forget();
         backend.setLevel('1D');
     });
@@ -506,7 +525,7 @@ describe('R2 a rejection, and no look has succeeded yet', () => {
         create(audience, '1D');
         backend.failLook = failure;
 
-        const connected = transport.connect(ME);
+        const connected = connect(ME);
 
         await settle(duration);
         await connected;
@@ -539,7 +558,7 @@ describe('C6 a backend known to lack something', () => {
         await start(audience, '1D');
         await hint(field[audience], 'LISTENER_READY');
         forget();
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
         await drop(field[audience]);
         expect(backend.looks).toEqual([]);
         await hint(field[audience], 'LISTENER_READY');
@@ -562,8 +581,8 @@ describe('C6 a backend known to lack something', () => {
         await start(audience, '1D');
         transport.disconnect();
         forget();
-        backend.setLevel('doneAt');
-        await transport.connect(ME);
+        backend.setLevel(NEWEST);
+        await connect(ME);
         await settle();
 
         expect(backend.looks).toEqual([LOOK[audience]]);
@@ -582,7 +601,7 @@ describe('C6 a backend known to lack something', () => {
         expect(transport.capabilities).toEqual(known);
 
         transport.disconnect();
-        await transport.connect(ME);
+        await connect(ME);
         await settle();
         expect(transport.capabilities).toEqual(known);
         expect(transport.capabilities.reply).toBe(true);
@@ -593,7 +612,7 @@ describe('C7 everything is on', () => {
     const field = { STAFF: 'chatV2Inbox', CUSTOMER: 'chatV2CustomerInbox' } as const;
 
     it.each(AUDIENCES)('%s: R3 asks nothing when a dropped connection is back, nor when the same user connects again', async (audience) => {
-        await start(audience, 'doneAt');
+        await start(audience, NEWEST);
         await show();
         for (const name of [field[audience], 'chatV2Updates']) {
             await hint(name, 'LISTENER_READY');
@@ -601,7 +620,7 @@ describe('C7 everything is on', () => {
             await hint(name, 'LISTENER_READY');
         }
         transport.disconnect();
-        await transport.connect(ME);
+        await connect(ME);
         await settle();
 
         expect(backend.looks).toEqual([]);
@@ -609,14 +628,16 @@ describe('C7 everything is on', () => {
     });
 
     it('notices a rollback during the drop by the first rejected query', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         await hint('chatV2Inbox', 'LISTENER_READY');
         await drop('chatV2Inbox');
         forget();
         backend.setLevel('welcomeLinesFallback');
         await hint('chatV2Inbox', 'LISTENER_READY');
+        // The snapshot after a drop is spread over 3 seconds.
+        await settle(3000);
 
-        expect(names(backend.calls).slice(0, 2)).toEqual([INBOX, LOOK.STAFF]);
+        expect(names(backend.calls).slice(0, 2)).toEqual([ALERTS, LOOK.STAFF]);
         expect(backend.looks).toEqual(lookAt('welcomeLinesFallback', 'STAFF'));
         expect(names(backend.answered)).toContain(INBOX);
         expect(events).toContainEqual({ type: 'conversation', conversation: expect.objectContaining({ id: CHAT }) });
@@ -628,11 +649,11 @@ describe('C8 another user on the same transport', () => {
         await start(audience, 'before1C');
         await show();
         expect(transport.capabilities.reply).toBe(false);
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
         chats = [orderChat({ id: 'conv-8', orderId: 'o-8', orderCode: 'ORD-8' })];
         transport.disconnect();
         forget();
-        await transport.connect(OTHER);
+        await connect(OTHER);
         await settle();
 
         expect(backend.looks).toEqual([]);
@@ -645,13 +666,13 @@ describe('C8 another user on the same transport', () => {
     it('is not asked about because the previous user\'s look failed', async () => {
         create('STAFF', '1D');
         backend.failLook = busy;
-        await transport.connect(ME);
+        await connect(ME);
         await settle();
         backend.failLook = undefined;
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
         transport.disconnect();
         forget();
-        await transport.connect(OTHER);
+        await connect(OTHER);
         await settle(3_600_000);
 
         expect(backend.looks).toEqual([]);
@@ -666,7 +687,7 @@ describe('C9 a message read again', () => {
     /** The chat shows m1 as `before`; the backend then answers `after`. */
     async function readAgain(before: Read, after: Read, by: 'refetch' | 'hint for the message' = 'refetch') {
         messages = [remoteMessage('m1', 's1', before)];
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await show();
         forget();
         messages = [remoteMessage('m1', 's1', after)];
@@ -715,7 +736,7 @@ describe('C10 a change the backend does not understand', () => {
     ] as const;
 
     it.each(changes)('%s: fails once as temporary, and has run nothing', async (_name, operation, change) => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         await show();
         forget();
         backend.on(operation, notUnderstood);
@@ -727,7 +748,7 @@ describe('C10 a change the backend does not understand', () => {
     });
 
     it.each(changes)('%s: runs at most once, with one key, when only the first try is rejected', async (_name, operation, change) => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         await show();
         forget();
         const answer = backend.handlers.get(operation)!;
@@ -751,7 +772,7 @@ describe('C10 a change the backend does not understand', () => {
     });
 
     it('R1 a reaction stops when the look says reactions are off', async () => {
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await show();
         forget();
         backend.setLevel('before1C');
@@ -764,7 +785,7 @@ describe('C10 a change the backend does not understand', () => {
 
 describe('R1 a read picks its document again after a look', () => {
     it('an Order search becomes the plain conversation search', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         forget();
         backend.setLevel('followerNames');
 
@@ -781,7 +802,7 @@ describe('R1 a read picks its document again after a look', () => {
         ['a conversation', () => transport.openConversation({ conversationId: 'conv-7' }), 'GetChatV2ConversationWithReceipts', 'GetChatV2Conversation'],
         ['a search', () => transport.listConversations({ search: 'ORD-7' }), INBOX, 'GetChatV2Conversations'],
     ])('%s: read as on the oldest backend', async (_name, read, before, after) => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         forget();
         backend.setLevel('before1C');
 
@@ -792,7 +813,7 @@ describe('R1 a read picks its document again after a look', () => {
     });
 
     it('a chat on screen goes live again without the unknown field', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         await show();
         await hint('chatV2Updates', 'LISTENER_READY');
         backend.setLevel('before1C');
@@ -805,7 +826,7 @@ describe('R1 a read picks its document again after a look', () => {
 });
 
 it('R4 a look on an old backend turns off what it does not answer', async () => {
-    await start('STAFF', 'doneAt');
+    await start('STAFF', NEWEST);
     backend.setLevel('before1C');
     await reasonOf(transport.openConversation({ conversationId: 'conv-7' }));
 
@@ -817,7 +838,7 @@ it('R4 a look on an old backend turns off what it does not answer', async () => 
 
 describe('R6 the customer\'s unread listener stops when the backend has no unread counts', () => {
     beforeEach(async () => {
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await hint('chatV2CustomerInbox', 'LISTENER_READY');
         forget();
         backend.setLevel('1C');
@@ -887,7 +908,7 @@ describe('R9 a change that is not understood, and a look that fails', () => {
     });
 
     it('a reaction fails as temporary, and turns nothing off', async () => {
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await show();
         forget();
         backend.on('SetChatV2Reaction', notUnderstood);
@@ -902,7 +923,7 @@ describe('R9 a change that is not understood, and a look that fails', () => {
         transport.disconnect();
         backend.failLook = undefined;
         forget();
-        await transport.connect(ME);
+        await connect(ME);
         await settle();
 
         expect(names(backend.calls)[0]).toBe(LOOK.CUSTOMER);
@@ -916,7 +937,7 @@ describe('R11 the next page of an Order search that is off by then', () => {
 
     beforeEach(async () => {
         backend.on('InboxOrderSearch', () => ok('chatV2InboxOrderSearch', { items: [], nextCursor: 'c2' }));
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         cursor = (await transport.listConversationPage({ search: 'ORD-7', kind: 'order' })).nextCursor!;
         forget();
         backend.setLevel('followerNames');
@@ -926,7 +947,9 @@ describe('R11 the next page of an Order search that is off by then', () => {
 
     it('has no more pages, and no plain results, after the look its rejection caused', async () => {
         expect(await nextPage()).toEqual({ conversations: [] });
-        expect(names(backend.calls)).toEqual(['InboxOrderSearch', ...lookAt('followerNames', 'STAFF')]);
+        // Alerts are off by then too, so the inbox itself is read once.
+        expect(names(backend.calls)).toEqual(['InboxOrderSearch', ...lookAt('followerNames', 'STAFF'), INBOX, 'GetChatV2MessagesWithReactions']);
+        expect(backend.last(INBOX).variables.input).not.toHaveProperty('search');
     });
 
     it('asks nothing when an earlier look turned it off', async () => {
@@ -948,7 +971,7 @@ describe('R11 the next page of an Order search that is off by then', () => {
     it('fails as temporary when the look fails, so it can be asked again', async () => {
         // A look that succeeded before, and then everything is on again.
         await transport.openConversation({ conversationId: 'conv-7' });
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
         await drop('chatV2Inbox');
         await hint('chatV2Inbox', 'LISTENER_READY');
         backend.setLevel('followerNames');
@@ -960,16 +983,16 @@ describe('R11 the next page of an Order search that is off by then', () => {
 
 describe('a look and what happens meanwhile', () => {
     it('tells the next user nothing when it is answered after they connected', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         backend.setLevel('1C');
 
         const look = holdNext(backend, 'GetChatV2Capabilities');
         const reading = reasonOf(transport.openConversation({ conversationId: 'conv-7' }));
 
         await look.arrived;
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
         transport.disconnect();
-        await transport.connect(OTHER);
+        await connect(OTHER);
         await settle();
         forget();
         look.release();
@@ -977,11 +1000,13 @@ describe('a look and what happens meanwhile', () => {
         expect(await reading).not.toBe('fine');
         await settle(3_600_000);
         expect(transport.capabilities).toMatchObject({ reply: true, reactions: true, conversationSearch: true });
-        expect(backend.calls).toEqual([]);
+        // Only the timed alert check of the next user.
+        expect(new Set(names(backend.calls))).toEqual(new Set([ALERTS]));
+        expect(rejected()).toEqual([]);
     });
 
     it('is enough for a read sent before it and rejected after it', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         forget();
         const read = 'GetChatV2ConversationWithReceipts';
         const answer = backend.handlers.get(read)!;
@@ -1027,7 +1052,7 @@ describe('F1 what a user asked for never reaches the next one', () => {
         ['a search', () => transport.listConversations({ search: 'A-private' }), INBOX],
         ['a chat opened by its customer', () => transport.openConversation({ customerId: 'cust-1' }), 'GetChatV2StaffConversation'],
     ])('%s: a late answer is cancelled and files no chat', async (_name, ask, operation) => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         backend.setLevel('followerNames');
 
         const answer = holdNext(backend, operation);
@@ -1035,7 +1060,7 @@ describe('F1 what a user asked for never reaches the next one', () => {
 
         await answer.arrived;
         chats = [];
-        await transport.connect(OTHER);
+        await connect(OTHER);
         await settle();
         forget();
         answer.release();
@@ -1047,14 +1072,14 @@ describe('F1 what a user asked for never reaches the next one', () => {
     });
 
     it('an Order search sends no plain one for the next user when its look ends after the switch', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         backend.setLevel('followerNames');
 
         const look = holdNext(backend, 'GetChatV2CapabilitiesFollowers');
         const asking = transport.listConversationPage(search).catch((error: unknown) => error);
 
         await look.arrived;
-        await transport.connect(OTHER);
+        await connect(OTHER);
         await settle();
         forget();
         look.release();
@@ -1065,7 +1090,7 @@ describe('F1 what a user asked for never reaches the next one', () => {
     });
 
     it('a page of older messages leaves no cursor behind', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         await transport.openConversation({ orderId: 'o-7' });
         const read = 'GetChatV2MessagesWithReactions';
 
@@ -1077,7 +1102,8 @@ describe('F1 what a user asked for never reaches the next one', () => {
         await answer.arrived;
         // The next user's own reads are answered without a page before them.
         backend.on(read, () => ok('chatV2Messages', { items: [], nextCursor: null }));
-        await transport.connect(OTHER);
+        await connect(OTHER);
+        await transport.listConversationPage();
         await settle();
         answer.release();
         const result = await loading;
@@ -1087,13 +1113,13 @@ describe('F1 what a user asked for never reaches the next one', () => {
     });
 
     it('the rest of a list is dropped when the app switches the user inside an event about its first chat', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         chats = [orderChat(), orderChat({ id: 'conv-8', orderId: 'o-8' })];
         let next: Promise<void> | undefined;
 
         during(event => event.type === 'conversation', () => {
             chats = [];
-            next = transport.connect(OTHER);
+            next = connect(OTHER);
         });
         await reasonOf(transport.listConversationPage());
         await next;
@@ -1107,7 +1133,7 @@ describe('F2 a subscription the look can\'t settle', () => {
     const inbox = () => live('chatV2Inbox');
 
     it('goes on with its minimum while the look is busy, changes nothing for requests, and is whole after a later look', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         await hint('chatV2Inbox', 'LISTENER_READY');
         forget();
         backend.failLook = busy;
@@ -1128,7 +1154,8 @@ describe('F2 a subscription the look can\'t settle', () => {
 
         socketBackend.setLevel('production');
         ws = new FakeWs(socketBackend);
-        await start('STAFF', 'doneAt');
+        create('STAFF', NEWEST);
+        await connect(ME);
         await show();
         await settle(3_600_000);
 
@@ -1139,7 +1166,7 @@ describe('F2 a subscription the look can\'t settle', () => {
 
         // The deploy is done.
         await hint('chatV2Inbox', 'LISTENER_READY');
-        socketBackend.setLevel('doneAt');
+        socketBackend.setLevel(NEWEST);
         await hint('chatV2Inbox', 'LISTENER_READY');
         expect(inbox()).toHaveLength(1);
         expect(inbox()[0]?.payload.query).toContain('customerId');
@@ -1150,7 +1177,7 @@ describe('F2 a subscription the look can\'t settle', () => {
 
         socketBackend.setLevel('1C');
         ws = new FakeWs(socketBackend);
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await settle(3_600_000);
 
         expect(backend.looks).toEqual([LOOK.CUSTOMER]);
@@ -1159,7 +1186,7 @@ describe('F2 a subscription the look can\'t settle', () => {
 });
 
 it('F3 a read rejected while the look is busy turns nothing off once the chat has started', async () => {
-    await start('STAFF', 'doneAt');
+    await start('STAFF', NEWEST);
     await show();
     backend.setLevel('production');
     backend.failLook = busy;
@@ -1171,24 +1198,24 @@ it('F3 a read rejected while the look is busy turns nothing off once the chat ha
 
 describe('F4 a read rejected again after a look', () => {
     it('is tried again during a rolling deploy, so the chat starts', async () => {
-        const levels: Level[] = ['production', 'doneAt', 'production'];
+        const levels: Level[] = ['production', NEWEST, 'production'];
         const { fetch: answer } = backend;
 
         backend.fetch = (input, init) => {
-            backend.setLevel(levels.shift() ?? 'doneAt');
+            backend.setLevel(levels.shift() ?? NEWEST);
 
             return answer(input, init);
         };
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
 
-        expect(rejected()).toEqual([INBOX, INBOX]);
+        expect(rejected()).toEqual([ALERTS, ALERTS]);
         expect((await transport.listConversations()).map(chat => chat.id)).toEqual([CHAT]);
     });
 
     it('asks anew when the look it shared was older than the rollback', async () => {
         await start('STAFF', 'welcomeLinesFallback');
         await hint('chatV2Inbox', 'LISTENER_READY');
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
 
         const look = holdNext(backend, LOOK.STAFF);
 
@@ -1206,7 +1233,7 @@ describe('F4 a read rejected again after a look', () => {
     it('gives up after the three tries of any read', async () => {
         const read = 'GetChatV2ConversationWithReceipts';
 
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         forget();
         backend.on(read, notUnderstood);
 
@@ -1223,7 +1250,7 @@ describe('F5 a look brings everything in line', () => {
         await start('CUSTOMER', '1C');
         await show();
         await hint('chatV2Updates', 'LISTENER_READY');
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
         await hint('chatV2Updates', 'LISTENER_READY');
 
         expect(live('chatV2CustomerInbox')).toHaveLength(1);
@@ -1237,7 +1264,7 @@ describe('F5 a look brings everything in line', () => {
         await transport.openConversation({ orderId: 'o-new' });
         transport.watch('ORDER-o-new');
         await hint('chatV2Updates', 'LISTENER_READY');
-        backend.setLevel('doneAt');
+        backend.setLevel(NEWEST);
         await hint('chatV2Updates', 'LISTENER_READY');
 
         expect(live('chatV2Inbox')).toHaveLength(1);
@@ -1250,8 +1277,8 @@ describe('F5 a look brings everything in line', () => {
     it('staff: the inbox subscribes again when the same user connects without a disconnect', async () => {
         await start('STAFF', 'production');
         await hint('chatV2Inbox', 'LISTENER_READY');
-        backend.setLevel('doneAt');
-        await transport.connect(ME);
+        backend.setLevel(NEWEST);
+        await connect(ME);
         await settle();
 
         expect(live('chatV2Inbox')).toHaveLength(1);
@@ -1259,15 +1286,13 @@ describe('F5 a look brings everything in line', () => {
     });
 
     it('also when it is answered before connect is done', async () => {
-        create('STAFF', 'doneAt');
-        // Rejects the first list only, so the look is asked and fails.
-        const list = backend.handlers.get(INBOX)!;
-
-        backend.on(INBOX, call => (backend.count(INBOX) === 1 ? notUnderstood() : list(call)));
+        create('STAFF', NEWEST);
+        // Rejects the first snapshot only, so the look is asked and fails.
+        backend.on(ALERTS, () => (backend.count(ALERTS) === 1 ? notUnderstood() : backend.staffAlerts()));
         backend.failLook = busy;
 
         const media = holdNext(backend, 'GetChatV2MediaCapabilities');
-        const connecting = transport.connect(ME);
+        const connecting = connect(ME);
 
         await media.arrived;
         expect(transport.capabilities.reply).toBe(false);
@@ -1277,6 +1302,10 @@ describe('F5 a look brings everything in line', () => {
         media.release();
         await connecting;
         await settle();
+        // Alerts have only started now, so the inbox reads its rows again.
+        expect(transport.staffAlerts!.getSnapshot().status).toBe('ready');
+        expect(events).toContainEqual({ type: 'conversations:restart' });
+        await transport.listConversationPage();
 
         expect(live('chatV2Inbox')).toHaveLength(1);
         expect(live('chatV2Inbox')[0]?.payload.query).toContain('customerId');
@@ -1286,7 +1315,7 @@ describe('F5 a look brings everything in line', () => {
 
 describe('F6 the app ends the session inside an event', () => {
     it.each([
-        ['reconnecting', 'doneAt', (): void => refuse('chatV2Inbox')],
+        ['reconnecting', NEWEST, (): void => refuse('chatV2Inbox')],
         ['connected', 'production', (): void => void hint('chatV2Inbox', 'LISTENER_READY')],
     ] as const)('%s: nothing is asked or scheduled any more', async (status, level, cause) => {
         await start('STAFF', level);
@@ -1302,13 +1331,13 @@ describe('F6 the app ends the session inside an event', () => {
     });
 
     it('about lost welcome lines: the next session starts as if there had been no look', async () => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         const { id } = await transport.openConversation({ orderId: 'o-new' });
         let next: Promise<unknown> | undefined;
 
         during(event => event.type === 'conversation' && event.conversation.id === id && !event.conversation.welcomeLines, () => {
             backend.failLook = busy;
-            next = reasonOf(transport.connect(OTHER));
+            next = reasonOf(connect(OTHER));
         });
         backend.setLevel('production');
         await reasonOf(transport.listConversationPage());
@@ -1319,7 +1348,7 @@ describe('F6 the app ends the session inside an event', () => {
 
 describe('F7 the unread listener stops while', () => {
     beforeEach(async () => {
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await show();
         await hint('chatV2CustomerInbox', 'LISTENER_READY');
         await hint('chatV2Updates', 'LISTENER_READY');
@@ -1354,7 +1383,7 @@ describe('F7 the unread listener stops while', () => {
 });
 
 it('F8 a refused subscription starts again without a second look when a request\'s look changed its document', async () => {
-    await start('STAFF', 'doneAt');
+    await start('STAFF', NEWEST);
     await hint('chatV2Inbox', 'LISTENER_READY');
     forget();
     backend.setLevel('production');
@@ -1364,7 +1393,7 @@ it('F8 a refused subscription starts again without a second look when a request\
 
     expect(live('chatV2Inbox')[0]?.payload.query).not.toContain('customerId');
     await hint('chatV2Inbox', 'LISTENER_READY');
-    expect(backend.looks).toEqual([LOOK.STAFF]);
+    expect(backend.looks).toEqual(lookAt('doneAt', 'STAFF'));
 });
 
 describe('F1 a session ends between a read and its caller', () => {
@@ -1373,14 +1402,14 @@ describe('F1 a session ends between a read and its caller', () => {
         ['page', () => transport.listConversationPage()],
         ['inbox', () => hint('chatV2Inbox', 'INBOX')],
     ] as const)('%s: a simultaneous open switches accounts before the page is applied', async (_name, load) => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         chats = [orderChat({ customerName: 'Private A', customerId: 'A-only' })];
         backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', conversation({ id: 'conv-8' })));
         let next: Promise<void> | undefined;
 
         during(event => event.type === 'conversation' && event.conversation.id === 'GENERAL-conv-8', () => {
             chats = [];
-            next = transport.connect(OTHER);
+            next = connect(OTHER);
         });
         const page = reasonOf(load());
         const open = reasonOf(transport.openConversation({ conversationId: 'conv-8' }));
@@ -1398,13 +1427,13 @@ describe('F1 a session ends between a read and its caller', () => {
         ['a state read', 'GetChatV2Conversation', () => transport.fetchConversationState('conv-7')],
         ['a history page', 'GetChatV2Messages', () => transport.fetchMessagePage('conv-7')],
     ] as const)('%s is cancelled when another staff member connects', async (_name, operation, read) => {
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         const answer = holdNext(backend, operation);
         const pending = read().catch((error: unknown) => error);
 
         await answer.arrived;
         chats = [];
-        await transport.connect(OTHER);
+        await connect(OTHER);
         answer.release();
 
         expect(isChatCancelled(await pending)).toBe(true);
@@ -1412,14 +1441,14 @@ describe('F1 a session ends between a read and its caller', () => {
 
     it('a staff open still waiting for upload limits cannot return the previous customer’s details', async () => {
         chats = [];
-        await start('STAFF', 'doneAt');
+        await start('STAFF', NEWEST);
         chats = [orderChat({ channel: 'GENERAL', orderId: null })];
         const media = holdNext(backend, 'GetChatV2MediaCapabilities');
         const opening = transport.openConversation({ customerId: 'cust-1' }).catch((error: unknown) => error);
 
         await media.arrived;
         chats = [];
-        await transport.connect(OTHER);
+        await connect(OTHER);
         media.release();
 
         expect(isChatCancelled(await opening)).toBe(true);
@@ -1432,19 +1461,19 @@ describe('F1 a session ends between a read and its caller', () => {
         backend.fetch = (url, init) => String(url).endsWith('/photo')
             ? Promise.resolve({ ok: true, blob: () => body.promise } as Response)
             : fetch(url, init);
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
 
         const photo = transport.loadAttachment(`${API}/photo`).catch((error: unknown) => error);
 
         await settle();
-        await transport.connect(OTHER);
+        await connect(OTHER);
         body.resolve(new Blob(['Private A']));
 
         expect(isChatCancelled(await photo)).toBe(true);
     });
 
     it('a customer’s pending history cannot be attributed to the next customer', async () => {
-        await start('CUSTOMER', 'doneAt');
+        await start('CUSTOMER', NEWEST);
         await transport.openConversation({ orderId: 'o-7' });
         messages = [remoteMessage('m1', 's1', { kind: 'CUSTOMER', authorId: ME.id, body: 'Private A' })];
         const answer = holdNext(backend, 'GetChatV2MessagesWithReactions');
@@ -1452,7 +1481,7 @@ describe('F1 a session ends between a read and its caller', () => {
 
         await answer.arrived;
         chats = [];
-        await transport.connect(OTHER);
+        await connect(OTHER);
         answer.release();
 
         expect(isChatCancelled(await loading)).toBe(true);
@@ -1460,13 +1489,13 @@ describe('F1 a session ends between a read and its caller', () => {
 });
 
 it('F6 a listener registered by the next account never receives the previous account’s event', async () => {
-    await start('STAFF', 'doneAt');
+    await start('STAFF', NEWEST);
     const received: ChatEvent[] = [];
     let next: Promise<void> | undefined;
 
     during(event => event.type === 'conversation', () => {
         chats = [];
-        next = transport.connect(OTHER);
+        next = connect(OTHER);
         transport.subscribe(event => received.push(event));
     });
     await reasonOf(transport.listConversationPage());
@@ -1476,7 +1505,7 @@ it('F6 a listener registered by the next account never receives the previous acc
 });
 
 it('F4 a second rejection after disconnect does not start another read', async () => {
-    await start('STAFF', 'doneAt');
+    await start('STAFF', NEWEST);
     forget();
     backend.on('InboxOrderSearch', notUnderstood);
     const look = holdNext(backend, LOOK.STAFF);
@@ -1508,13 +1537,13 @@ it('F2 a minimum inbox becoming ready cannot restart the same failed check indef
     backend.fetch = (url, init) => {
         const { operationName } = JSON.parse(String(init?.body)) as { operationName: string };
 
-        backend.setLevel(operationName === INBOX && backend.count(INBOX) > 0 ? 'production' : 'doneAt');
+        backend.setLevel(operationName === INBOX && backend.count(INBOX) > 0 ? 'production' : NEWEST);
 
         return fetch(url, init);
     };
     // Keep the transport's normal read backoff, with deterministic jitter.
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
-    backend.setLevel('doneAt');
+    backend.setLevel(NEWEST);
     transport = new ChatV2Transport({
         audience: 'STAFF',
         graphqlUrl: `${API}/graphql`,
@@ -1523,7 +1552,7 @@ it('F2 a minimum inbox becoming ready cannot restart the same failed check indef
         fetch: backend.fetch,
         createWsClient: ws.create,
     });
-    await transport.connect(ME);
+    await connect(ME);
     const ready = new Set<object>();
 
     // Each accepted subscription gets exactly its first READY. No drop or user interaction.
@@ -1546,4 +1575,228 @@ it('F2 a minimum inbox becoming ready cannot restart the same failed check indef
 
     await runMinute();
     expect(counts()).toEqual(first);
+});
+
+/** Cases A1-A9 of the 0.7.24 plan. */
+describe('staff alerts are on from the start', () => {
+    const WAITING = { conversationId: 'conv-7', channel: 'ORDER', orderId: 'o-7', orderCode: 'ORD-7', customerName: 'Cara', waitingSince: DONE_AT, isNewSession: true, revision: 1 };
+    const alerts = () => transport.staffAlerts!.getSnapshot();
+    const inbox = () => live('chatV2Inbox').map(({ payload }) => payload.query);
+
+    beforeEach(() => {
+        backend.on(ALERTS, () => backend.staffAlerts({ waiting: [WAITING] }));
+    });
+
+    /** Works like on a backend without alerts: a hint reloads the list, and no snapshot is asked. */
+    async function expectPlainInbox() {
+        expect(alerts()).toMatchObject({ status: 'off', unread: { total: 0 } });
+        expect(alerts().waiting.size).toBe(0);
+        expect(transport.capabilities.staffAlerts).toBe(false);
+        expect(inbox()).toEqual([expect.not.stringContaining('withNotices')]);
+        expect((await transport.listConversations()).map(chat => chat.id)).toEqual([CHAT]);
+        forget();
+        await settle(3_600_000);
+        expect(names(backend.calls)).toEqual([]);
+        await hint('chatV2Inbox', 'INBOX');
+        expect(names(backend.calls)).toContain(INBOX);
+        expect(backend.count(ALERTS)).toBe(0);
+        expect(rejected()).toEqual([]);
+        expect(statuses()).toEqual([]);
+    }
+
+    it('A1 switched on: rings after one request, without asking what is supported', async () => {
+        create('STAFF', NEWEST);
+        await connect(ME);
+
+        expect(names(backend.calls)).toEqual([ALERTS]);
+        expect(backend.last(ALERTS).query).toContain('chatV2Capabilities');
+        expect(alerts().status).toBe('ready');
+        expect([...alerts().waiting.keys()]).toEqual(['conv-7']);
+        expect(transport.capabilities.staffAlerts).toBe(true);
+        expect(inbox()).toEqual([expect.stringContaining('withNotices')]);
+        expect(statuses()).toEqual(['connected']);
+    });
+
+    it('A2 switched off: the normal inbox, after one request, and nothing of its answer is used', async () => {
+        backend.hasAlertsOn = false;
+        create('STAFF', NEWEST);
+
+        const seen: string[] = [];
+
+        transport.staffAlerts!.subscribe(() => seen.push(`${alerts().status} ${alerts().waiting.size}`));
+        await connect(ME);
+        await settle();
+
+        expect(backend.count(ALERTS)).toBe(1);
+        expect(backend.looks).toEqual([]);
+        expect(rejected()).toEqual([]);
+        expect(seen.filter(state => !/^(loading|off) 0$/.test(state))).toEqual([]);
+        expect(backend.last(INBOX).variables.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50 });
+        expect(backend.count('GetChatV2MediaCapabilities')).toBe(1);
+        expect(statuses()).toEqual(['connected']);
+        await expectPlainInbox();
+    });
+
+    it('A3 a backend without alerts: one rejected request, one look, then the normal inbox', async () => {
+        create('STAFF', 'doneAt');
+        await connect(ME);
+        await settle();
+
+        expect(backend.count(ALERTS)).toBe(1);
+        expect(backend.looks).toEqual(lookAt('doneAt', 'STAFF'));
+        expect(statuses()).toEqual(['connected']);
+        await expectPlainInbox();
+    });
+
+    it.each([
+        ['switched on', () => { backend.hasAlertsOn = true; }],
+        ['deployed', () => backend.setLevel(NEWEST)],
+    ])('A4 %s while the chat is open: on after the next reconnect', async (change, turnOn) => {
+        if (change === 'switched on') {
+            backend.hasAlertsOn = false;
+        }
+        create('STAFF', change === 'switched on' ? NEWEST : 'doneAt');
+        await connect(ME);
+        await hint('chatV2Inbox', 'LISTENER_READY');
+        turnOn();
+        await settle(600_000);
+        expect(alerts().status).toBe('off');
+        forget();
+
+        await drop('chatV2Inbox');
+        await hint('chatV2Inbox', 'LISTENER_READY');
+        await settle(3000);
+
+        expect(backend.looks).toEqual([LOOK.STAFF]);
+        expect(alerts().status).toBe('ready');
+        expect(alerts().waiting.size).toBe(1);
+        expect(transport.capabilities.staffAlerts).toBe(true);
+        expect(inbox()).toEqual([expect.stringContaining('withNotices')]);
+        expect(events).toContainEqual({ type: 'conversations:restart' });
+        expect((await transport.listConversationPage()).conversations.map(chat => chat.id)).toEqual([CHAT]);
+    });
+
+    it.each([
+        ['switched off', () => { backend.hasAlertsOn = false; }],
+        ['rolled back', () => backend.setLevel('doneAt')],
+    ])('A5 %s while the chat is open: off at the next check, and the inbox still works', async (_name, turnOff) => {
+        await start('STAFF', NEWEST);
+        expect(alerts().waiting.size).toBe(1);
+        forget();
+        turnOff();
+        await settle(150_000);
+
+        expect(backend.count(ALERTS)).toBe(1);
+        expect(names(backend.answered)).toContain(INBOX);
+        expect(events).toContainEqual({ type: 'conversations:restart' });
+        await expectPlainInbox();
+    });
+
+    it('A7 a customer\'s requests never name them', async () => {
+        await start('CUSTOMER', NEWEST);
+        await show();
+        await transport.sendMessage(text('c1'));
+        // Also when it asks what is supported.
+        backend.on(SAVE, notUnderstood);
+        transport.setLocale('ja');
+        await settle();
+
+        expect(backend.looks).toEqual([LOOK.CUSTOMER]);
+        const asked = [...backend.calls.map(call => call.query), ...ws.subscriptions.map(({ payload }) => payload.query)];
+
+        expect(asked.filter(query => /staffAlerts|StaffAlerts|withNotices|agentUnread/.test(query ?? ''))).toEqual([]);
+        expect(transport.staffAlerts).toBeUndefined();
+    });
+
+    it.each([
+        ['chat is switched off', 'chatUnavailable', () => graphqlError('CHAT_V2_DISABLED', 'off')],
+        ['nobody is signed in', 'signedOut', () => graphqlError('UNAUTHENTICATED', 'Sign in.')],
+        ['there is no network', 'temporary', () => { throw new TypeError('Failed to fetch'); }],
+    ])('A8 connect fails when %s, and leaves nothing running', async (_name, reason, answer) => {
+        create('STAFF', NEWEST);
+        backend.on(ALERTS, answer);
+        backend.failLook = answer;
+        expect(await reasonOf(connect(ME))).toBe(reason);
+
+        expect(statuses()).not.toContain('connected');
+        expect(alerts().status).toBe(reason === 'signedOut' ? 'signedOut' : 'loading');
+        expect(ws.active).toEqual([]);
+        forget();
+        await settle(3_600_000);
+        expect(backend.calls).toEqual([]);
+
+        // The app connects again, as its Retry does.
+        backend.failLook = undefined;
+        backend.on(ALERTS, () => backend.staffAlerts({ waiting: [WAITING] }));
+        expect(await reasonOf(connect(ME))).toBe('fine');
+        expect(alerts().waiting.size).toBe(1);
+        expect(inbox()).toHaveLength(1);
+    });
+
+    it('A8 also when live updates are refused before the snapshot says that chat is switched off', async () => {
+        ws.isAlertsReady = false;
+        create('STAFF', NEWEST);
+        backend.on(ALERTS, () => graphqlError('CHAT_V2_DISABLED', 'off'));
+        backend.failLook = () => graphqlError('CHAT_V2_DISABLED', 'off');
+
+        const connected = reasonOf(transport.connect(ME));
+
+        await settle();
+        live('chatV2Inbox')[0]!.sink.next({ errors: [{ message: 'off', extensions: { code: 'CHAT_V2_DISABLED' } }] as never });
+        // At once: nothing waits three seconds for a subscription that has failed.
+        await settle();
+
+        expect(await connected).toBe('chatUnavailable');
+        expect(statuses()).not.toContain('connected');
+    });
+
+    it('A9 a snapshot that fails while the switch is off: one look, then the normal inbox', async () => {
+        backend.hasAlertsOn = false;
+        create('STAFF', NEWEST);
+        backend.on(ALERTS, busy);
+        await connect(ME);
+        await settle();
+
+        expect(backend.count(ALERTS)).toBe(1);
+        expect(backend.looks).toEqual([LOOK.STAFF]);
+        await expectPlainInbox();
+    });
+
+    it.each([['once', 'ready', 2], ['again', 'off', 2]] as const)('A9 a snapshot that fails %s while the switch is on: ends as %s, never waiting', async (times, status, requests) => {
+        create('STAFF', NEWEST);
+        backend.on(ALERTS, () => (times === 'again' || backend.count(ALERTS) === 1 ? busy() : backend.staffAlerts({ waiting: [WAITING] })));
+        await connect(ME);
+        await settle();
+
+        expect(alerts().status).toBe(status);
+        expect(backend.count(ALERTS)).toBe(requests);
+        expect(backend.looks).toEqual([LOOK.STAFF]);
+        if (status === 'off') {
+            await expectPlainInbox();
+            backend.on(ALERTS, () => backend.staffAlerts({ waiting: [WAITING] }));
+            await drop('chatV2Inbox');
+            await hint('chatV2Inbox', 'LISTENER_READY');
+            await settle(3000);
+            expect(alerts().status).toBe('ready');
+        }
+    });
+
+    it('a subscription on its minimum still rings: its hints bring a snapshot', async () => {
+        const socketBackend = new FakeBackend();
+
+        socketBackend.setLevel('production');
+        ws = new FakeWs(socketBackend);
+        create('STAFF', NEWEST);
+        backend.on(ALERTS, () => backend.staffAlerts());
+        await connect(ME);
+        await settle(5000);
+        // With a list on screen the hint reloads that list too.
+        await transport.listConversationPage();
+        expect(alerts()).toMatchObject({ status: 'ready' });
+        expect(inbox()).toEqual([expect.not.stringContaining('withNotices')]);
+        backend.on(ALERTS, () => backend.staffAlerts({ waiting: [WAITING] }));
+        await hint('chatV2Inbox', 'INBOX');
+
+        expect(alerts().waiting.size).toBe(1);
+    });
 });

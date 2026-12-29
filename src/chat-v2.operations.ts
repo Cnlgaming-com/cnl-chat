@@ -544,12 +544,16 @@ query GetChatV2CapabilitiesStaffAlerts($input: Input_ChatV2Capabilities!) {
   }
 }`);
 
-/** Staff only, on a backend with `capabilities.staffAlerts`: every waiting and unread chat, and what changed since `since`. */
+/**
+ * Staff only: every waiting and unread chat, and what changed since `since`. Asks for the server's switch in
+ * the same request: with it off the backend answers all the same, but nothing keeps the answer up to date.
+ */
 export const GET_STAFF_ALERTS = operation<
-    { chatV2StaffAlerts: ChatV2Response<ChatV2StaffAlertsPage> },
-    { input: { audience: ChatV2Audience; since?: string; cursor?: string } }
+    { chatV2Capabilities: ChatV2Response<Pick<ChatV2Capabilities, 'staffAlerts'>>; chatV2StaffAlerts: ChatV2Response<ChatV2StaffAlertsPage> },
+    { input: { audience: ChatV2Audience; since?: string; cursor?: string }; capabilities: { audience: ChatV2Audience } }
 >('GetChatV2StaffAlerts', `
-query GetChatV2StaffAlerts($input: Input_ChatV2StaffAlerts!) {
+query GetChatV2StaffAlerts($input: Input_ChatV2StaffAlerts!, $capabilities: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $capabilities) { success message result { staffAlerts } }
   chatV2StaffAlerts(input: $input) {
     success message
     result {

@@ -69,6 +69,8 @@ export class StaffAlertSync {
     /** Asked for during a request: how long after it to ask once more. */
     private again: number | undefined;
     private failures = 0;
+    /** Why the last request failed. Unset while none has, and again once one is answered. */
+    failure: unknown;
     /** The server said to wait until then. */
     private blockedUntil = 0;
     private completedAt: number | undefined;
@@ -93,11 +95,21 @@ export class StaffAlertSync {
         return !!this.session;
     }
 
-    /** Waits for `live`, but not forever: without a socket the timed check still finds every message. */
-    start(): void {
+    /**
+     * Waits for `live`, but not forever: without a socket the timed check still finds every message.
+     * Settles with the first answer or failure (see `failure`), or when stopped before.
+     */
+    start(): Promise<void> {
         this.stop();
         this.session = new AbortController();
+
+        const first = new Promise<void>((resolve) => {
+            this.waiters.push(resolve);
+        });
+
         this.plan(LIVE_START_WAIT_MS);
+
+        return first;
     }
 
     stop(): void {
@@ -108,6 +120,7 @@ export class StaffAlertSync {
         this.isAsking = false;
         this.again = undefined;
         this.failures = 0;
+        this.failure = undefined;
         this.blockedUntil = 0;
         this.completedAt = undefined;
         this.since = undefined;
@@ -255,6 +268,7 @@ export class StaffAlertSync {
                 return;
             }
             this.failures = 0;
+            this.failure = undefined;
             this.blockedUntil = 0;
             this.completedAt = Date.now();
             if (loss === this.loss && !this.isDown) {
@@ -275,6 +289,7 @@ export class StaffAlertSync {
             const retryAfter = retryAfterMs(error);
 
             this.failures += 1;
+            this.failure = error;
             wait = snapshotRetryWait(this.failures, retryAfter);
             if (retryAfter > 0) {
                 this.blockedUntil = Date.now() + wait;

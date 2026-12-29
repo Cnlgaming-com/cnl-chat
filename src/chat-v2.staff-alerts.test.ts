@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatV2Conversation, ChatV2Signal, ChatV2UnreadChat, ChatV2WaitingChat } from './chat-v2.operations.ts';
 import type { ChatConversation, ChatEvent, StaffAlertArrival } from './chat.type.ts';
 
+import { isChatCancelled } from './chat-transport.error.ts';
 import { GET_CAPABILITIES_STAFF_ALERTS, GET_CONVERSATION_1D, GET_CONVERSATIONS_1D, GET_STAFF_ALERTS, INBOX_UPDATES_STAFF_ALERTS, withStaffAlertConversationFields } from './chat-v2.operations.ts';
 import { ChatV2Transport } from './chat-v2.transport.ts';
 import { upsertConversation } from './chat.reducer.ts';
@@ -167,11 +168,14 @@ class FakeBackend {
         const changed = since && !cursor ? this.sorted().filter(chat => (this.changedAt.get(chat.id) ?? 0) >= Date.parse(String(since)) - 10_000) : [];
         const hasMore = Math.max(waiting.length, unread.length) > from + this.page;
 
-        return ok('chatV2StaffAlerts', {
+        const answer = ok('chatV2StaffAlerts', {
             waiting: waiting.slice(from, from + this.page), unread: unread.slice(from, from + this.page),
             changed: changed.length > 100 ? [] : changed.map(chat => this.view(chat)), tooManyChanged: changed.length > 100,
             nextCursor: hasMore ? String(from + this.page) : null, watermark: iso(Date.now()), serverTime: iso(Date.now()), viewerId: this.viewer({ since, cursor }),
         });
+
+        // With the switch off the backend answers all the same.
+        return { data: { ...answer.data, ...ok('chatV2Capabilities', { staffAlerts: this.staffAlerts }).data } };
     }
 
     private answer(call: Call): unknown {
@@ -325,9 +329,21 @@ describe('ChatV2Transport with staffAlerts', () => {
     const ids = () => rows.map(row => row.remoteId);
     const rowOf = (id: string) => rows.find(row => row.remoteId === id)!;
 
+    /** Live updates start while `connect` waits for the first snapshot. */
+    async function connect(user: typeof ME) {
+        const connected = transport.connect(user);
+
+        connected.catch(() => undefined);
+        await settle();
+        if (ws.inbox?.query.includes('withNotices')) {
+            ws.send({ kind: 'LISTENER_READY' });
+            await settle();
+        }
+        await connected;
+    }
+
     async function start() {
-        await transport.connect(ME);
-        ws.send({ kind: 'LISTENER_READY' });
+        await connect(ME);
         await settle();
     }
 
@@ -387,7 +403,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             fill(30);
             await start();
 
-            expect(backend.names).toEqual(['GetChatV2CapabilitiesStaffAlerts', ALERTS]);
+            expect(backend.names).toEqual([ALERTS]);
             expect(store().status).toBe('ready');
 
             backend.calls.length = 0;
@@ -400,7 +416,8 @@ describe('ChatV2Transport with staffAlerts', () => {
 
         it('holds the list until live updates have started, but not for long', async () => {
             fill(3);
-            await transport.connect(ME);
+            void transport.connect(ME);
+            await settle();
 
             const page = transport.listConversationPage({});
 
@@ -483,14 +500,15 @@ describe('ChatV2Transport with staffAlerts', () => {
         it.each([['an old backend', 'unknown'], ['the switch off', false]] as const)('works as before on %s', async (_name, staffAlerts) => {
             backend.staffAlerts = staffAlerts;
             fill(2);
-            await transport.connect(ME);
+            await connect(ME);
             ws.send({ kind: 'LISTENER_READY' });
             await settle();
 
+            expect(backend.count(ALERTS)).toBe(1);
             expect(store().status).toBe('off');
             expect(transport.capabilities.staffAlerts).toBe(false);
             expect(backend.calls.find(call => call.name === LIST)!.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50 });
-            expect(backend.calls.some(call => call.name !== 'GetChatV2CapabilitiesStaffAlerts' && /agentUnread|revision|withNotices|staffAlerts/.test(call.query))).toBe(false);
+            expect(backend.calls.some(call => !['GetChatV2CapabilitiesStaffAlerts', ALERTS].includes(call.name) && /agentUnread|revision|withNotices|staffAlerts/.test(call.query))).toBe(false);
             expect(ws.inbox.query).toContain('ChatV2InboxUpdatesWithCustomer');
 
             backend.calls.length = 0;
@@ -507,7 +525,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             backend.override.set('GetChatV2CustomerUnread', () => ok('chatV2CustomerUnread', { unreadCount: 0, unreadCountCapped: false, items: [] }));
             await customer.connect(ME);
             await settle();
-            expect(backend.names[0]).toBe('GetChatV2CapabilitiesWelcomeFallback');
+            expect(backend.names.filter(name => name.startsWith('GetChatV2Capabilities'))).toEqual([]);
             expect(backend.calls.some(call => /staffAlerts|agentUnread|withNotices/.test(call.query))).toBe(false);
             expect(customer.staffAlerts).toBeUndefined();
             expect(customer.capabilities).not.toHaveProperty('staffAlerts');
@@ -544,10 +562,19 @@ describe('ChatV2Transport with staffAlerts', () => {
 
         it('keeps alerts on when the backend can\'t say what it supports after a reconnect (34)', async () => {
             fill(1, { alert: { waitingSince: iso(START), isNewSession: true } });
+            // Rejected once, so the backend was asked, and lacks `doneAt`: it is asked again after a reconnect.
+            backend.override.set(ALERTS, () => {
+                backend.override.delete(ALERTS);
+
+                return failed('GRAPHQL_VALIDATION_FAILED');
+            });
             await start();
+            expect(store()).toMatchObject({ status: 'ready' });
             backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('RETRYABLE_DEPENDENCY'));
+            backend.calls.length = 0;
             ws.send({ kind: 'LISTENER_READY' });
             await settle();
+            expect(backend.names).toContain('GetChatV2CapabilitiesStaffAlerts');
 
             expect(store()).toMatchObject({ status: 'ready' });
             expect(store().waiting.size).toBe(1);
@@ -628,23 +655,25 @@ describe('ChatV2Transport with staffAlerts', () => {
         });
 
         it.each([
-            ['the first answer says so', true, ['GetChatV2CapabilitiesStaffAlerts']],
-            ['a backend that lacks the newest field says so', 'unknown', ['GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesDoneAt']],
+            ['the first answer says so', true, [ALERTS]],
+            ['a backend that lacks the newest field says so', 'unknown', [ALERTS, 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesDoneAt']],
         ] as const)('asks nothing more on connect when %s', async (_name, staffAlerts, asked) => {
             backend.staffAlerts = staffAlerts;
             backend.override.set(asked.at(-1)!, () => failed('UNAUTHENTICATED'));
 
-            await expect(transport.connect(ME)).rejects.toMatchObject({ reason: 'signedOut' });
+            await expect(connect(ME)).rejects.toMatchObject({ reason: 'signedOut' });
             await minutes(5);
             expect(backend.names).toEqual(asked);
             expect(store().status).toBe('signedOut');
         });
 
-        it('still falls back when the newest question fails for a passing reason', async () => {
+        it('goes on without alerts when they are rejected and the question after it fails for a passing reason', async () => {
+            backend.staffAlerts = 'unknown';
             backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('RETRYABLE_DEPENDENCY'));
-            await transport.connect(ME);
+            backend.override.set('GetChatV2Conversations', () => ok('chatV2Conversations', { items: [], nextCursor: null }));
+            await connect(ME);
 
-            expect(backend.names).toEqual([...Array.from({ length: 3 }, () => 'GetChatV2CapabilitiesStaffAlerts'), 'GetChatV2CapabilitiesDoneAt', LIST]);
+            expect(backend.names).toEqual([ALERTS, ...Array.from({ length: 3 }, () => 'GetChatV2CapabilitiesStaffAlerts'), 'GetChatV2Conversations']);
             expect(store().status).toBe('off');
         });
 
@@ -720,12 +749,13 @@ describe('ChatV2Transport with staffAlerts', () => {
             backend.override.set('GetChatV2CapabilitiesWelcomeFallback', () => failed('UNAUTHENTICATED'));
             backend.override.set('GetChatV2CapabilitiesWelcomeLines', () => failed('UNAUTHENTICATED'));
             backend.override.set(LIST, () => failed('UNAUTHENTICATED'));
+            backend.override.set(ALERTS, () => failed('UNAUTHENTICATED'));
             for (const name of ['CustomerId', 'OrderSearch', 'Followers', 'Full', '']) {
                 backend.override.set(`GetChatV2Capabilities${name}`, () => failed('UNAUTHENTICATED'));
             }
             backend.override.set('GetChatV2Conversations', () => failed('UNAUTHENTICATED'));
 
-            await expect(transport.connect(ME)).rejects.toMatchObject({ reason: 'signedOut' });
+            await expect(connect(ME)).rejects.toMatchObject({ reason: 'signedOut' });
             expect(store().status).toBe('signedOut');
         });
     });
@@ -764,7 +794,8 @@ describe('ChatV2Transport with staffAlerts', () => {
 
         const late = finish;
 
-        await transport.connect({ id: 'agent-2', name: 'Bao' });
+        void transport.connect({ id: 'agent-2', name: 'Bao' });
+        await settle();
         expect(store()).toMatchObject({ status: 'loading' });
         expect(store().waiting.size).toBe(0);
         late(ok('chatV2StaffAlerts', { waiting: [{ conversationId: '001', channel: 'ORDER', waitingSince: iso(START), isNewSession: true, revision: 1 }], unread: [], changed: [], tooManyChanged: false, nextCursor: null, watermark: iso(START), serverTime: iso(START) }));
@@ -810,7 +841,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             await settle();
             expect(backend.count(name)).toBeGreaterThan(0);
             backend.viewer = () => 'agent-2';
-            await transport.connect({ id: 'agent-2', name: 'Bao' });
+            await connect({ id: 'agent-2', name: 'Bao' });
             events.length = 0;
             backend.calls.length = 0;
             release();
@@ -827,7 +858,8 @@ describe('ChatV2Transport with staffAlerts', () => {
         it('stops an upload and an image download between their steps', async () => {
             let answer!: (response: Response) => void;
             const uploads = vi.fn(async () => {
-                await transport.connect({ id: 'agent-2', name: 'Bao' });
+                backend.viewer = () => 'agent-2';
+                await connect({ id: 'agent-2', name: 'Bao' });
 
                 return { status: 204 };
             });
@@ -846,7 +878,7 @@ describe('ChatV2Transport with staffAlerts', () => {
 
             const image = Promise.allSettled([transport.loadAttachment('http://api.test/rest/a.jpg')]);
 
-            await expect(transport.uploadAttachment('ORDER-o-001', new File(['x'], 'a.jpg', { type: 'image/jpeg' }), () => undefined)).rejects.toMatchObject({ reason: 'temporary' });
+            await expect(transport.uploadAttachment('ORDER-o-001', new File(['x'], 'a.jpg', { type: 'image/jpeg' }), () => undefined)).rejects.toSatisfy(isChatCancelled);
             expect(uploads).toHaveBeenCalledTimes(1);
             expect(backend.names.filter(name => /Complete|Discard/.test(name))).toEqual([]);
             answer(new Response('private'));
@@ -1022,7 +1054,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             ws.send({ kind: 'LISTENER_READY' });
             await vi.advanceTimersByTimeAsync(3000);
 
-            expect(backend.names).toEqual(['GetChatV2CapabilitiesStaffAlerts', ALERTS]);
+            expect(backend.names).toEqual([ALERTS]);
             expect(new Set(events.flatMap(event => (event.type === 'conversation' ? [event.conversation.remoteId] : [])))).toEqual(new Set(['100', '200', '250']));
             expect(rows).toHaveLength(300);
             expect(ids().slice(0, 3)).toEqual(['200', '100', '001']);

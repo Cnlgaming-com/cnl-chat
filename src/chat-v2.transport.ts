@@ -753,6 +753,8 @@ export class ChatV2Transport implements ChatTransport {
     private generation = 0;
     /** Bumped when another user connects: requests of the user before end where they are. */
     private account = 0;
+    /** The `generation` that `signOutStaff` ended, so its `connect` still says why. */
+    private signedOutGeneration: number | undefined;
     private removeWindowListeners: (() => void) | null = null;
 
     constructor(options: ChatV2TransportOptions) {
@@ -804,6 +806,9 @@ export class ChatV2Transport implements ChatTransport {
             await this.startSession(generation);
         }
         catch (error) {
+            if (generation === this.signedOutGeneration) {
+                throw new ChatTransportError('signedOut');
+            }
             // Disconnected (or connected again) meanwhile: nobody waits for this session any more.
             if (generation === this.generation) {
                 throw error;
@@ -821,19 +826,23 @@ export class ChatV2Transport implements ChatTransport {
 
         if (this.isStaff && this.isSignedOut) {
             this.signOutStaff();
-            throw new ChatTransportError('signedOut');
+            this.stopIfEnded(generation);
         }
 
         // Each is also the availability probe: CHAT_V2_DISABLED rejects here with `chatUnavailable`.
         if (this.hasStaffAlerts) {
-            // Listen, then take the snapshot. A list is loaded only when an inbox asks for it.
-            this.startAlerts();
-            this.listenToInbox();
+            await this.connectAlerts(generation);
+            this.stopIfEnded(generation);
         }
-        else if (this.isStaff) {
+        // Also when the first snapshot has just told that alerts are off.
+        if (this.isStaff && !this.hasStaffAlerts) {
             this.alertState.reset('off');
             await this.refreshInbox(generation);
             this.stopIfEnded(generation);
+            // Refused with alerts: starts again as it is now, without the wait before a retry.
+            if (!this.live.get(INBOX_KEY)?.run) {
+                this.stopLive(INBOX_KEY);
+            }
             this.listenToInbox();
 
             // Upload limits are asked per conversation; any one in the inbox gives the policy.
@@ -843,7 +852,7 @@ export class ChatV2Transport implements ChatTransport {
                 await this.loadMediaCapabilities(this.scopeInput(first));
             }
         }
-        else {
+        if (!this.isStaff) {
             const general = this.scopeFor({});
 
             await this.refreshConversation(general);
@@ -852,6 +861,12 @@ export class ChatV2Transport implements ChatTransport {
         }
         this.stopIfEnded(generation);
         this.isReady = true;
+        // A look turned them on while the inbox was loading without them.
+        if (this.hasStaffAlerts && !this.alertSync.isRunning) {
+            // Its READY has gone by. It listens again below, and the snapshot waits for that.
+            this.stopLive(INBOX_KEY);
+            this.changeAlertMode();
+        }
         this.saveLocales();
         this.followCustomerInbox();
         // The same user is back: chats still on screen don't call `watch` again.
@@ -862,6 +877,10 @@ export class ChatV2Transport implements ChatTransport {
         }
         this.listenToWindow();
         this.emit({ type: 'connection', status: 'connected' });
+        // Refused for good while connecting, which said nothing: now it says why.
+        if (this.isStaff) {
+            this.listenToInbox();
+        }
     }
 
     /** Customers: unread messages over all chats, live, where the backend counts them. */
@@ -1938,7 +1957,67 @@ export class ChatV2Transport implements ChatTransport {
         });
     }
 
-    private startAlerts(): void {
+    /**
+     * Listens, then takes the first snapshot. A list is loaded only when an inbox asks for it. When the
+     * backend can't be reached, nothing is left running, as if alerts had not been tried.
+     */
+    private async connectAlerts(generation: number): Promise<void> {
+        const { isFull } = this;
+        const started = this.startAlerts();
+
+        this.listenToInbox();
+        try {
+            await started;
+        }
+        catch (error) {
+            this.stopIfEnded(generation);
+            this.stopAlerts('loading');
+            this.stopLive(INBOX_KEY);
+            clearTimeout(this.capabilityTimer);
+            this.isFull = isFull;
+            throw error;
+        }
+    }
+
+    /**
+     * Ends with alerts ready or off, so nobody waits for alerts that don't come. The first snapshot also
+     * tells whether the server's switch is on. When it fails, one look tells whether the backend has
+     * alerts at all; if so, it is asked once more. Fails only when the backend can't be reached.
+     */
+    private async startAlerts(): Promise<void> {
+        const { generation } = this;
+        const isSettled = () => generation !== this.generation || !this.hasStaffAlerts || !this.alertSync.failure;
+
+        this.holdLists();
+        this.lists.clear();
+        this.alertState.reset('loading');
+        await this.alertSync.start();
+        if (isSettled()) {
+            return;
+        }
+
+        const { failure } = this.alertSync;
+
+        // A rejected request has had its look already, and its second try.
+        if (!(failure instanceof SchemaMismatch)) {
+            const isKnown = await this.recheckCapabilities();
+
+            if (isSettled()) {
+                return;
+            }
+            if (!isKnown) {
+                throw isChatCancelled(failure) ? new LostAnswer('Chat request took too long.') : failure;
+            }
+            await this.alertSync.refresh();
+            if (isSettled()) {
+                return;
+            }
+        }
+        this.turnOffAlerts();
+    }
+
+    /** The first page of a list waits for live updates, but not forever. */
+    private holdLists(): void {
         let open = () => undefined as void;
         const opened = new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, LIVE_START_WAIT_MS);
@@ -1950,9 +2029,6 @@ export class ChatV2Transport implements ChatTransport {
         });
 
         this.inboxStart = { opened, open };
-        this.lists.clear();
-        this.alertState.reset('loading');
-        this.alertSync.start();
     }
 
     private stopAlerts(status: 'loading' | 'off' | 'signedOut'): void {
@@ -1964,17 +2040,51 @@ export class ChatV2Transport implements ChatTransport {
         this.alertState.reset(status);
     }
 
-    /** The backend gained or lost `staffAlerts` while the chat is open (a deploy, a rollback or its switch). */
+    /** The server's switch is off, or alerts can't be read: goes on like a backend without them, and looks again after a reconnect. */
+    private turnOffAlerts(): void {
+        this.isFull = false;
+        this.hasStaffAlerts = false;
+        this.capabilities = { ...this.capabilities, staffAlerts: false };
+        this.changeAlertMode();
+        this.live.forEach((listener, key) => this.restartIfOutdated(key, listener));
+    }
+
+    /** The backend gained or lost `staffAlerts` (a deploy, a rollback or its switch). */
     private changeAlertMode(): void {
+        const { generation } = this;
+
+        if (!this.hasStaffAlerts) {
+            this.stopAlerts('off');
+        }
+        // Until then `connect` starts what the backend supports.
+        if (!this.isReady) {
+            return;
+        }
         if (this.hasStaffAlerts) {
-            this.startAlerts();
+            void this.startAlerts().catch(() => {
+                if (generation === this.generation && this.hasStaffAlerts) {
+                    this.turnOffAlerts();
+                }
+                // It only rejects when the app ended the session inside an event.
+            }).catch(() => undefined);
         }
         else {
-            this.stopAlerts('off');
-            void this.refresh(INBOX_KEY);
+            void this.loadPlainInbox(generation).catch(() => undefined);
         }
         // Rows loaded the other way have no versions, or no previews.
         this.restartLists();
+    }
+
+    /** What `connect` loads for staff without alerts, with the chat already open. */
+    private async loadPlainInbox(generation: number): Promise<void> {
+        await this.refresh(INBOX_KEY);
+        this.stopIfEnded(generation);
+
+        const first = [...this.scopes.values()].find(scope => scope.remoteId);
+
+        if (!this.mediaLoaded && first) {
+            await this.loadStaffMedia(first, generation);
+        }
     }
 
     private restartLists(): void {
@@ -1986,7 +2096,8 @@ export class ChatV2Transport implements ChatTransport {
      * The session is over: no request, timer or subscription is left, also in a hidden tab, until the
      * next `connect`. Only for a clear answer; a network error, 429 or 5xx never comes here.
      */
-    private signOutStaff(): void {
+    private signOutStaff(generation = this.generation): void {
+        this.signedOutGeneration = generation;
         this.disconnect();
         this.isSignedOut = true;
         this.alertState.reset('signedOut');
@@ -1996,12 +2107,13 @@ export class ChatV2Transport implements ChatTransport {
     /** Another agent is signed in now: unlike after an expired session, nothing of this one stays, on screen either. */
     private dropUser(): void {
         const conversationIds = [...this.scopes.keys()];
+        const { generation } = this;
 
         this.forget();
         // Told to the UI only, which keeps an open chat while it is on. The next `connect` turns it on again.
         this.capabilities = { ...this.capabilities, staffAlerts: false };
         this.emit({ type: 'conversation:removed', conversationIds });
-        this.signOutStaff();
+        this.signOutStaff(generation);
     }
 
     /** `StaffAlertSync` is the only one that repeats this request. */
@@ -2010,7 +2122,7 @@ export class ChatV2Transport implements ChatTransport {
             this.snapshotRead = this.startRead();
         }
 
-        const data = await untilAborted(this.request(() => this.hasStaffAlerts && GET_STAFF_ALERTS, { input: { audience: this.audience, ...input } }, {
+        const data = await untilAborted(this.request(() => this.hasStaffAlerts && GET_STAFF_ALERTS, { input: { audience: this.audience, ...input }, capabilities: { audience: this.audience } }, {
             once: true,
             signal,
             isCurrent: () => !signal.aborted,
@@ -2022,6 +2134,11 @@ export class ChatV2Transport implements ChatTransport {
         if (page.viewerId !== this.me?.id) {
             this.dropUser();
             throw new ChatTransportError('signedOut');
+        }
+        // Before anything of the page is used: with the switch off it can be out of date.
+        if (!this.unwrapNullable(data.chatV2Capabilities)?.staffAlerts) {
+            this.turnOffAlerts();
+            throw new ChatCancelledError('Staff alerts are switched off.');
         }
 
         return page;
@@ -2117,6 +2234,10 @@ export class ChatV2Transport implements ChatTransport {
         }
         // From an old worker, or of a kind that carries no values: reload the list.
         void this.refresh(INBOX_KEY);
+        // A subscription on its minimum brings no notices, so only a snapshot tells of the message.
+        if (this.live.get(INBOX_KEY)?.refused) {
+            this.alertSync.recheck(0);
+        }
     }
 
     /** Reloads the newest rows of every loaded list, without starting it again. */
@@ -2893,8 +3014,7 @@ export class ChatV2Transport implements ChatTransport {
                 this.emit({ type: 'connection', status: 'connected' });
             }
         }
-        // Before `isReady`, `connect` starts what the backend supports.
-        if (this.isReady && hadStaffAlerts !== this.hasStaffAlerts) {
+        if (hadStaffAlerts !== this.hasStaffAlerts) {
             this.changeAlertMode();
         }
     }
@@ -3238,7 +3358,10 @@ export class ChatV2Transport implements ChatTransport {
 
         listener.attempt = 0;
         listener.isChecked = false;
-        this.emit({ type: 'connection', status: 'connected' });
+        // Staff listen before `connect` knows whether chat is there at all: it says so itself.
+        if (key !== INBOX_KEY || this.isReady) {
+            this.emit({ type: 'connection', status: 'connected' });
+        }
         if (listener.stopped) {
             return;
         }
@@ -3293,6 +3416,10 @@ export class ChatV2Transport implements ChatTransport {
         }
         if (key === INBOX_KEY) {
             this.alertSync.lost();
+            if (!this.isReady) {
+                // `connect` waits for the first snapshot, which needn't wait for this subscription any more.
+                this.alertSync.recheck(0);
+            }
         }
         this.isSignedOut ||= reason === 'signedOut';
         listener.isChecked = false;
@@ -3313,6 +3440,9 @@ export class ChatV2Transport implements ChatTransport {
             // Before the event, so a session that the app ends inside it takes the timer along.
             listener.timer = setTimeout(() => void this.restartLive(key, listener, error instanceof SchemaMismatch), jitteredWait(listener.attempt));
             listener.attempt += 1;
+        }
+        if (key === INBOX_KEY && !this.isReady) {
+            return;
         }
         // Replace any "Reconnecting…" a stopped listener showed with a state that says what happened.
         this.announce({ type: 'connection', status: isFinal ? ({ chatUnavailable: 'unavailable', signedOut: 'failed', orderUnavailable: 'connected' } as const)[reason] : 'reconnecting' });

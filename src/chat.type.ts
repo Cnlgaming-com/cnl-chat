@@ -289,7 +289,7 @@ export interface StaffUnreadChat extends Omit<StaffWaitingChat, 'waitingSince' |
 }
 
 export interface StaffAlertSnapshot {
-    /** `off`: the backend lacks the capability. `signedOut`: the session is over, so nothing rings until the next `connect`. */
+    /** `off`: the backend lacks the capability or has it switched off. `signedOut`: the session is over, so nothing rings until the next `connect`. */
     status: 'off' | 'loading' | 'ready' | 'signedOut';
     /** By backend conversation id. */
     waiting: ReadonlyMap<string, StaffWaitingChat>;
@@ -336,7 +336,7 @@ export interface ChatTransport {
     readonly isStaff?: boolean;
     /** Display name for the support team identity (defaults to `'Cnlgaming Support'`). */
     readonly supportTeamName?: string;
-    /** Staff: who waits, unread numbers and arrivals. `off` when the backend lacks the capability. */
+    /** Staff: who waits, unread numbers and arrivals. `off` when the backend lacks the capability or has it switched off. */
     readonly staffAlerts?: StaffAlertStore;
     connect: (me: ChatUser) => Promise<void>;
     disconnect: () => void;
