@@ -3,7 +3,7 @@
 import type { ReactNode } from 'react';
 
 import { message as antdMessage } from 'antd';
-import { createContext, use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, use, useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { ChatAlertPreferences } from './chat-alert.util.ts';
 import type { ChatTranslate } from './chat-text.ts';
@@ -59,6 +59,9 @@ const DEFAULT_NOTIFY: ChatNotify = {
     success: text => void antdMessage.success(text),
 };
 
+const subscribeToNothing = () => () => undefined;
+const getNothing = () => null;
+
 const ChatContext = createContext<ChatContextValue | null>(null);
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -112,10 +115,32 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     const [onlineUsers, setOnlineUsers] = useState<ReadonlySet<string>>(() => new Set());
     const [alertPreferences, setPreferencesState] = useState<ChatAlertPreferences>(DEFAULT_ALERT_PREFERENCES);
     const [attempt, setAttempt] = useState(0);
+    /** Counts list restarts, after which the transport's `capabilities` may be others. */
+    const [restarts, countRestart] = useReducer((count: number) => count + 1, 0);
+    const { staffAlerts } = transport;
+    // Every chat's unread messages, also of chats no list has loaded.
+    const getStaffUnread = useCallback(() => {
+        const alertSnapshot = staffAlerts?.getSnapshot();
+
+        return alertSnapshot?.status === 'ready' ? alertSnapshot.unread.total : null;
+    }, [staffAlerts]);
+    const staffUnread = useSyncExternalStore(staffAlerts?.subscribe ?? subscribeToNothing, getStaffUnread, getNothing);
     const watched = useRef(new Map<string, number>());
     const preferencesRef = useRef(alertPreferences);
     const meId = me?.id;
     const meRef = useRef(me);
+    const isStaff = !!transport.isStaff;
+    const [shownFor, setShownFor] = useState(meId);
+    /** Whose data `conversations` holds, and from which transport. */
+    const loadedFor = useRef({ transport, meId });
+
+    // Another agent, or nobody: not even one frame of the former agent's chats.
+    if (isStaff && shownFor !== meId) {
+        setShownFor(meId);
+        setConversations([]);
+        setConnection('connecting');
+    }
+
     const chatText = useMemo(() => createChatText(translate, locale), [translate, locale]);
     const chatTextRef = useRef(chatText);
     const alertsRef = useRef(alerts);
@@ -154,7 +179,16 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
                     setConnection(event.status);
                     break;
                 case 'conversation':
-                    setConversations(current => upsertConversation(current, event.conversation));
+                    setConversations(current => upsertConversation(current, event.conversation, !!transport.capabilities.staffAlerts));
+                    break;
+                case 'conversation:removed': {
+                    const removed = new Set(event.conversationIds);
+
+                    setConversations(current => current.filter(conversation => !removed.has(conversation.id)));
+                    break;
+                }
+                case 'conversations:restart':
+                    countRestart();
                     break;
                 case 'unread':
                     setUnread(event.unread);
@@ -182,7 +216,11 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
                             playMessageSound();
                         }
                         if (desktop && document.hidden) {
-                            showDesktopNotification(event.message.senderName, getMessagePreview(event.message, chatTextRef.current));
+                            showDesktopNotification(
+                                event.message.senderName,
+                                getMessagePreview(event.message, chatTextRef.current),
+                                transport.capabilities.staffAlerts ? `cnl-chat:${event.message.conversationId}` : undefined,
+                            );
                         }
                     }
                     break;
@@ -194,7 +232,19 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     }, [transport]);
 
     useEffect(() => {
+        const { current: before } = loadedFor;
+
+        loadedFor.current = { transport, meId };
+        // Events of the former agent may have come in since that render.
+        if (isStaff && (before.transport !== transport || before.meId !== meId)) {
+            // eslint-disable-next-line react-hooks/set-state-in-effect
+            setConversations([]);
+        }
         if (!meId) {
+            if (isStaff) {
+                transport.forget?.();
+            }
+
             return;
         }
 
@@ -226,10 +276,13 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         return () => {
             cancelled = true;
             transport.disconnect();
-            setConversations([]);
+            // The same agent signs in again: the open chat stays. The next run clears it for anyone else.
+            if (!isStaff || !transport.capabilities.staffAlerts) {
+                setConversations([]);
+            }
             setUnread(null);
         };
-    }, [transport, meId, drafts, attempt]);
+    }, [transport, isStaff, meId, drafts, attempt]);
 
     const watchConversation = useCallback((conversationId: string) => {
         const map = watched.current;
@@ -243,7 +296,6 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         };
     }, [transport]);
 
-    const isStaff = !!transport.isStaff;
     const resolvedSupportTeamName = supportTeamName?.trim() || transport.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
 
     const value = useMemo<ChatContextValue>(() => ({
@@ -254,7 +306,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         connection: isAccountReady ? connection : 'connecting',
         conversations,
         // The summary also counts chats this page has never opened.
-        totalUnread: unread?.total ?? conversations.reduce((total, conversation) => total + conversation.unreadCount, 0),
+        totalUnread: unread?.total ?? staffUnread ?? conversations.reduce((total, conversation) => total + conversation.unreadCount, 0),
         unread,
         isUserOnline: userId => onlineUsers.has(userId),
         retryConnection: () => setAttempt(current => current + 1),
@@ -268,7 +320,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         isStaff,
         supportTeamName: resolvedSupportTeamName,
         onMessageSent,
-    }), [transport, me, isAccountReady, connection, conversations, unread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
+    }), [transport, restarts, me, isAccountReady, connection, conversations, unread, staffUnread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
 
     return (
         <ChatContext value={value}>

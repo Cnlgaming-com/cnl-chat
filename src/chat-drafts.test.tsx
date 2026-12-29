@@ -1278,6 +1278,47 @@ describe('the composer\'s draft', () => {
         });
     });
 
+    describe('the record of a photo message after what Chat v2 answers (L1-L4)', () => {
+        const lost = () => {
+            throw new TypeError('Failed to fetch');
+        };
+        const busy = () => graphqlError('RETRYABLE_DEPENDENCY', 'busy');
+        const notUnderstood = () => graphqlError('GRAPHQL_VALIDATION_FAILED', 'Unknown.');
+
+        it.each([
+            ['L1 is gone when the server says that it is busy', [busy], 0],
+            ['L1 is gone when the server does not understand the message', [notUnderstood], 0],
+            ['L2 stays when the answer is lost', [lost], 1],
+            ['L2 stays when a proxy answers for the server', [() => graphqlError('503', 'Service Unavailable')], 1],
+            ['L3 stays when the server is busy after an answer was lost', [lost, busy], 1],
+            ['L4 stays when the server can\'t tell whether it saved the message', [() => graphqlError('INDETERMINATE_COMMIT', 'The save outcome is unknown.')], 1],
+        ])('%s, once its photo is removed', async (_name, answers, records) => {
+            const backend = new FakeBackend();
+            const chatV2 = new ChatV2Transport({
+                graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://api.test/graphql', apiOrigin: API, fetch: backend.fetch, createWsClient: new FakeWs().create, sleep: async () => undefined,
+            });
+            const attempts = (store: ChatDraftStore) => (store as unknown as { attempts: Map<string, unknown[]> }).attempts.get('GENERAL-me')?.length ?? 0;
+
+            vi.spyOn(chatV2, 'uploadAttachment').mockResolvedValue(uploaded('att-1', 'a.jpg'));
+            await chatV2.connect(ME);
+            const drafts = new ChatDraftStore(chatV2);
+            const draft = () => drafts.get('GENERAL-me');
+
+            drafts.addImages('GENERAL-me', [photo('a.jpg')], chatV2.capabilities);
+            await waitFor(() => expect(draft().images[0]?.status).toBe('uploaded'));
+            for (const answer of answers) {
+                backend.on('SendChatV2Message', answer);
+                drafts.sendWithImages('GENERAL-me', 'look', null, vi.fn());
+                await waitFor(() => expect(draft()).toMatchObject({ isSending: false, sendFailure: 'temporary' }));
+            }
+            expect(attempts(drafts)).toBe(1);
+            drafts.cancelImage('GENERAL-me', draft().images[0]!.key);
+
+            expect(attempts(drafts)).toBe(records);
+            chatV2.disconnect();
+        });
+    });
+
     it('S20 changes nothing in a draft whose message is on its way', async () => {
         const drafts = new ChatDraftStore(transport);
 
@@ -1761,6 +1802,53 @@ describe('Done after a photo message was confirmed in a chat opened again (Chat 
         expect(screen.queryByText(new RegExp(CHAT_COPY.notSent))).toBeNull();
         expect(app.onMessageSent).toHaveBeenCalledTimes(1);
         expect(backend.count('SendChatV2Message')).toBe(2);
+    });
+
+    it.each([
+        ['both answers are lost', () => { throw new TypeError('Failed to fetch'); }],
+        ['the answer comes after it', undefined],
+    ])('C8 a photo message read with its send key settles once when %s', async (_name, lose) => {
+        backend.setLevel('sendKeyOnly');
+        for (const [name, older] of [['GetChatV2ConversationsWithReceipts', 'GetChatV2Conversations'], ['GetChatV2ConversationWithReceipts', 'GetChatV2Conversation'], ['GetChatV2MessagesWithReactions', 'GetChatV2Messages']] as const) {
+            backend.on(name, backend.handlers.get(older)!);
+        }
+        const app = mountApp(transport, AGENT);
+        const answer = backend.handlers.get('SendChatV2Message')!;
+        const gate = deferred();
+
+        await app.open();
+        await act(flush);
+        pick(photo('a.jpg'));
+        await waitFor(() => expect(trayStates()).toEqual(['uploaded']));
+        type('look');
+        backend.on('SendChatV2Message', async (call) => {
+            if (backend.count('SendChatV2Message') === 1) {
+                const saved = answer(call);
+
+                Object.assign(stored.at(-1)!, { sendKey: call.variables.input?.['sendKey'] });
+                await (lose ? undefined : gate.promise);
+
+                return lose?.() ?? saved;
+            }
+
+            return lose!();
+        });
+        pressSend();
+        await act(flush);
+        await act(async () => {
+            ws.active.find(({ payload }) => payload.variables?.['input'])!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: 'conv-1', sequence: 'seq-9' } } });
+            await flush();
+        });
+        gate.resolve();
+        await act(flush);
+        await act(flush);
+
+        expect(backend.last('GetChatV2MessagesWithReactions').query).toContain('sendKey');
+        expect(log().getAllByText('look')).toHaveLength(1);
+        expect(tray()).toEqual([]);
+        expect(composer().value).toBe('');
+        expect(alerts()).toEqual([]);
+        expect(app.onMessageSent).toHaveBeenCalledTimes(1);
     });
 
     describe('another agent signs in with the chat open', () => {

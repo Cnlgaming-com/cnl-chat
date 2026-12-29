@@ -34,11 +34,11 @@ export function useConversationPages(query: string, kind: ChatConversationKind |
     // Keeps its answer through "reconnecting", so a lost connection doesn't clear the results.
     const isReady = connection === 'connected' || connection === 'reconnecting';
 
-    const load = useCallback(async (cursor?: string) => {
+    const load = useCallback(async (cursor?: string, keepsIds = !!cursor) => {
         const request = { key, isLoading: true, nextCursor: cursor };
 
         currentRef.current = request;
-        setState(current => ({ key, ids: cursor && current.key === key ? current.ids : [], nextCursor: cursor, status: 'loading' }));
+        setState(current => ({ key, ids: keepsIds && current.key === key ? current.ids : [], nextCursor: cursor, status: 'loading' }));
         try {
             const page = await transport.listConversationPage!({
                 ...(search ? { search } : {}),
@@ -52,7 +52,7 @@ export function useConversationPages(query: string, kind: ChatConversationKind |
             currentRef.current = { key, isLoading: false, nextCursor: page.nextCursor };
             setState(current => ({
                 key,
-                ids: [...new Set([...current.ids, ...page.conversations.map(conversation => conversation.id)])],
+                ids: [...new Set([...(cursor ? current.ids : []), ...page.conversations.map(conversation => conversation.id)])],
                 nextCursor: page.nextCursor,
                 status: 'ready',
             }));
@@ -74,6 +74,19 @@ export function useConversationPages(query: string, kind: ChatConversationKind |
 
         return () => clearTimeout(timer);
     }, [canSearch, isReady, load, search]);
+
+    // The rows on screen stay until the first page is there again.
+    useEffect(() => {
+        if (!canSearch || !isReady) {
+            return;
+        }
+
+        return transport.subscribe((event) => {
+            if (event.type === 'conversations:restart') {
+                void load(undefined, true);
+            }
+        });
+    }, [transport, canSearch, isReady, load]);
 
     const loadMore = useCallback(() => {
         const { key: loadedKey, isLoading, nextCursor } = currentRef.current;

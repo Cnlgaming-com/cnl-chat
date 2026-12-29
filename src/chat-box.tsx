@@ -38,18 +38,22 @@ function DefaultLoginPrompt() {
 
 /** Same props as `ChatSupport`, so moving a surface to the new chat is a one-line swap. */
 export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, customerName, customerId, autoFocus, headerActions }: ChatBoxProps) {
-    const { transport, me, connection, retryConnection, loginPrompt, appearance } = useChat();
+    const { transport, me, connection, retryConnection, loginPrompt, appearance, capabilities } = useChat();
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
     // Every account has its own drafts, so they tell whose chat was opened.
     const account = useChatDraftStore();
-    const [opened, setOpened] = useState<{ account: object; conversation: ChatConversation } | null>(null);
+    const [opened, setOpened] = useState<{ account: object; openKey: string; conversation: ChatConversation } | null>(null);
     const [failed, setFailed] = useState<{ account: object; reason: ChatFailureReason | 'unknown' } | null>(null);
     const conversation = opened?.account === account ? opened.conversation : null;
     /** Why opening failed; `null` while it hasn't. */
     const openFailure = failed?.account === account ? failed.reason : null;
     const [openAttempt, setOpenAttempt] = useState(0);
+    /** What is asked for. `opened` keeps the one it answers. */
+    const openKey = `${orderId ?? ''}|${customerId ?? ''}`;
     const meId = me?.id;
+    /** A lost session must not take the open chat and its unsent draft away: the same agent may sign in again. */
+    const keepsOpen = !!capabilities.staffAlerts && !!conversation && opened?.openKey === openKey;
     const isFilled = className?.includes('h-full');
     const frameClass = isFilled ? 'h-full min-h-0' : 'h-[500px] min-h-[60vh] max-h-[80vh]';
 
@@ -71,7 +75,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
         })
             .then((next) => {
                 if (!cancelled) {
-                    setOpened({ account, conversation: next });
+                    setOpened({ account, openKey, conversation: next });
                 }
             })
             .catch((error: unknown) => {
@@ -83,7 +87,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
         return () => {
             cancelled = true;
         };
-    }, [transport, account, meId, connection, orderId, orderCode, customerName, customerId, skipUpdateOrder, openAttempt]);
+    }, [transport, account, meId, connection, orderId, orderCode, customerName, customerId, openKey, skipUpdateOrder, openAttempt]);
 
     // Keep the header current: a chat that starts on the first message gets the server's name and code.
     useEffect(() => transport.subscribe((event) => {
@@ -96,7 +100,7 @@ export function ChatBox({ className, orderId, skipUpdateOrder, orderCode, custom
         return <div style={themeStyle} className={`${frameClass} w-full ${className ?? ''}`}>{loginPrompt ?? <DefaultLoginPrompt />}</div>;
     }
 
-    if (connection === 'failed' || connection === 'unavailable' || connection === 'migrating' || openFailure) {
+    if ((connection === 'failed' && !keepsOpen) || connection === 'unavailable' || connection === 'migrating' || openFailure) {
         let message = text('loadFailed');
 
         if (connection === 'unavailable') {

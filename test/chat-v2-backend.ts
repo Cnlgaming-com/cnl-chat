@@ -70,13 +70,22 @@ export const LEVELS = [
     'welcomeLines',
     'welcomeLinesFallback',
     'doneAt',
+    'staffAlerts',
+    'messageSendKey',
 ] as const;
 type ReleasedLevel = typeof LEVELS[number];
-/** `production`: `chatV2Capabilities` has every field, but the welcome lines themselves aren't there. */
-export type Level = ReleasedLevel | 'production';
+/**
+ * `production`: `chatV2Capabilities` has every field up to `doneAt`, but the welcome lines themselves aren't
+ * there. `sendKeyOnly`: everything but staff alerts, which are released apart from the send key.
+ */
+export type Level = ReleasedLevel | 'production' | 'sendKeyOnly';
+
+/** The newest level that this one has everything of. */
+const baseOf = (level: Level): ReleasedLevel => (level === 'production' || level === 'sendKeyOnly' ? 'doneAt' : level);
+const hasSendKey = (level: Level) => level === 'messageSendKey' || level === 'sendKeyOnly';
 
 /** The capability query that came with each level, and the field a backend before it rejects. */
-const PROBES: Array<{ level: ReleasedLevel; name: string; field: string; type: string }> = [
+const PROBES: Array<{ level: Exclude<Level, 'production'>; name: string; field: string; type: string }> = [
     { level: '1C', name: 'GetChatV2Capabilities', field: 'chatV2Capabilities', type: 'Query' },
     ...([
         ['1D', 'Full', 'staffStart'],
@@ -86,14 +95,17 @@ const PROBES: Array<{ level: ReleasedLevel; name: string; field: string; type: s
         ['welcomeLines', 'WelcomeLines', 'welcomeLines'],
         ['welcomeLinesFallback', 'WelcomeFallback', 'welcomeLinesFallback'],
         ['doneAt', 'DoneAt', 'doneAt'],
+        ['sendKeyOnly', 'SendKey', 'messageSendKey'],
+        ['staffAlerts', 'StaffAlerts', 'staffAlerts'],
+        ['messageSendKey', 'StaffAlertsSendKey', 'staffAlerts'],
     ] as const).map(([level, suffix, field]) => ({ level, name: `GetChatV2Capabilities${suffix}`, field, type: 'T_ChatV2Capabilities' })),
 ];
 
 export const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
 /** The answer of a backend at `level` to its own capability query. */
-function capabilitiesOf(level: ReleasedLevel, isProduction: boolean) {
-    const added = (name: ReleasedLevel, fields: Record<string, unknown>) => (LEVELS.indexOf(name) <= LEVELS.indexOf(level) ? fields : {});
+function capabilitiesOf(level: Level, isProduction: boolean) {
+    const added = (name: ReleasedLevel, fields: Record<string, unknown>) => (LEVELS.indexOf(name) <= LEVELS.indexOf(baseOf(level)) ? fields : {});
 
     return {
         reply: true,
@@ -106,12 +118,14 @@ function capabilitiesOf(level: ReleasedLevel, isProduction: boolean) {
         ...added('welcomeLines', { welcomeLines: !isProduction }),
         ...added('welcomeLinesFallback', { welcomeLinesFallback: !isProduction }),
         ...added('doneAt', { doneAt: true }),
+        ...added('staffAlerts', { staffAlerts: true }),
+        ...(hasSendKey(level) ? { messageSendKey: true } : {}),
     };
 }
 
 /** The part of the backend's schema this package uses, as it was at `level`. */
 function schemaOf(level: Level): GraphQLSchema {
-    const rank = LEVELS.indexOf(level === 'production' ? 'doneAt' : level);
+    const rank = LEVELS.indexOf(baseOf(level));
     const flag = (name: ReleasedLevel, sdl: string) => (rank >= LEVELS.indexOf(name) ? sdl : '');
     /** The welcome lines: production has only their capability flags. */
     const welcome = (name: ReleasedLevel, sdl: string) => (level === 'production' ? '' : flag(name, sdl));
@@ -144,6 +158,7 @@ type T_ChatV2Conversation {
   ${flag('customerId', 'customerId: String')}
   ${welcome('welcomeLines', 'welcomeLines: [String!]')}
   ${flag('doneAt', 'doneAt: String')}
+  ${flag('staffAlerts', 'followVersion: Int! agentUnreadCount: Int agentUnreadVersion: Float revision: Int alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage')}
 }
 type T_ChatV2ConversationPage { items: [T_ChatV2Conversation!]! nextCursor: String }
 type T_ChatV2Attachment { ${attachment} }
@@ -151,6 +166,7 @@ type T_ChatV2Message {
   id: String! authorId: String! authorName: String kind: String! sequence: String! sentAt: String! contentFormat: String! body: String!
   attachments: [T_ChatV2Attachment!]!
   ${flag('1C', 'replyTo: T_ChatV2ReplyPreview reactions: [T_ChatV2Reaction!]!')}
+  ${hasSendKey(level) ? 'sendKey: String' : ''}
 }
 type T_ChatV2MessagePage { items: [T_ChatV2Message!]! nextCursor: String }
 type T_ChatV2Send { kind: String! conversationId: String! messageId: String! sequence: String! sentAt: String! }
@@ -162,6 +178,8 @@ type T_ChatV2Signal {
   kind: String! conversationId: String sequence: String
   ${flag('1C', 'messageId: String')}
   ${welcome('welcomeLinesFallback', 'customerId: String')}
+  ${flag('staffAlerts', `revision: Int channel: E_ChatV2Channel orderId: String orderCode: String customerName: String done: Boolean doneAt: String hasOpenWork: Boolean
+  alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage following: Boolean followVersion: Int unreadCount: Int unreadVersion: Float arrival: T_ChatV2Arrival`)}
 }
 ${response('R_Conversation', 'T_ChatV2Conversation')}
 ${response('R_Conversations', 'T_ChatV2ConversationPage')}
@@ -189,7 +207,7 @@ type Mutation {
 }
 type Subscription {
   chatV2Updates(input: Input_ChatV2Messages!): T_ChatV2Signal!
-  chatV2Inbox(audience: E_ChatV2Audience!): T_ChatV2Signal!
+  chatV2Inbox(audience: E_ChatV2Audience! ${flag('staffAlerts', 'withNotices: Boolean = false')}): T_ChatV2Signal!
 }
 ${flag('1C', `
 type T_ChatV2ReplyPreview { messageId: String! available: Boolean! sequence: String authorName: String kind: String body: String attachmentCount: Int! }
@@ -204,6 +222,8 @@ type T_ChatV2Capabilities {
   ${flag('welcomeLines', 'welcomeLines: Boolean!')}
   ${flag('welcomeLinesFallback', 'welcomeLinesFallback: Boolean!')}
   ${flag('doneAt', 'doneAt: Boolean!')}
+  ${flag('staffAlerts', 'staffAlerts: Boolean!')}
+  ${hasSendKey(level) ? 'messageSendKey: Boolean!' : ''}
 }
 input Input_ChatV2Capabilities { audience: E_ChatV2Audience! }
 input Input_ChatV2MessagesByIds { audience: E_ChatV2Audience! conversationId: String! ids: [String!]! }
@@ -245,6 +265,17 @@ input Input_ChatV2StaffWelcomeLines { audience: E_ChatV2Audience! orderId: Strin
 type T_ChatV2StaffWelcomeLines { customerId: String lines: [String!]! }
 ${response('R_StaffWelcomeLines', 'T_ChatV2StaffWelcomeLines')}
 extend type Query { chatV2StaffWelcomeLines(input: Input_ChatV2StaffWelcomeLines!): R_StaffWelcomeLines! }
+`)}
+${flag('staffAlerts', `
+input Input_ChatV2StaffAlerts { audience: E_ChatV2Audience! since: String cursor: String }
+type T_ChatV2Alert { waitingSince: String! isNewSession: Boolean! }
+type T_ChatV2LastMessage { id: String! kind: String! sequence: String! sentAt: String! preview: String hasAttachment: Boolean! }
+type T_ChatV2Arrival { sequence: String! audibleSequence: String preview: String }
+type T_ChatV2WaitingChat { conversationId: String! channel: E_ChatV2Channel! orderId: String orderCode: String customerName: String waitingSince: String! isNewSession: Boolean! revision: Int! }
+type T_ChatV2UnreadChat { conversationId: String! channel: E_ChatV2Channel! orderId: String orderCode: String customerName: String count: Int! version: Float! lastSequence: String! audibleSequence: String }
+type T_ChatV2StaffAlerts { waiting: [T_ChatV2WaitingChat!]! unread: [T_ChatV2UnreadChat!]! changed: [T_ChatV2Conversation!]! tooManyChanged: Boolean! nextCursor: String watermark: String! serverTime: String! viewerId: ID! }
+${response('R_StaffAlerts', 'T_ChatV2StaffAlerts')}
+extend type Query { chatV2StaffAlerts(input: Input_ChatV2StaffAlerts!): R_StaffAlerts! }
 `)}`);
 }
 
@@ -299,6 +330,10 @@ let newestBackend: FakeBackend | undefined;
 export class FakeBackend {
     private readonly rejectedProbes = new Set<string>();
     private isProduction = false;
+    /** CHAT_V2_STAFF_ALERTS. With it off the backend answers for alerts all the same, but pushes nothing. */
+    hasAlertsOn = true;
+    /** The staff member the session cookie belongs to. */
+    viewerId = 'user-1';
     /** Answers every request for what the backend supports instead, e.g. as busy. The level stays. */
     failLook: Handler | undefined;
     calls: Call[] = [];
@@ -318,6 +353,19 @@ export class FakeBackend {
             maxEdge: 3000,
             maxPixels: 9_000_000,
         }));
+        this.on('GetChatV2StaffAlerts', () => this.staffAlerts());
+    }
+
+    /** The alert snapshot, with the switch in the same answer. */
+    staffAlerts(snapshot: Record<string, unknown> = {}) {
+        const now = new Date().toISOString();
+
+        return {
+            data: {
+                ...ok('chatV2Capabilities', { staffAlerts: this.hasAlertsOn }).data,
+                ...ok('chatV2StaffAlerts', { waiting: [], unread: [], changed: [], tooManyChanged: false, nextCursor: null, watermark: now, serverTime: now, viewerId: this.viewerId, ...snapshot }).data,
+            },
+        };
     }
 
     on(operationName: string, handler: Handler) {
@@ -329,14 +377,12 @@ export class FakeBackend {
 
     /** Becomes a backend of `level`, also while a transport uses it (a deploy or a rollback). */
     setLevel(level: Level) {
-        const released = level === 'production' ? 'doneAt' : level;
-
         this.isProduction = level === 'production';
         PROBES.forEach((probe) => {
-            const isKnown = LEVELS.indexOf(probe.level) <= LEVELS.indexOf(released);
+            const isKnown = LEVELS.indexOf(baseOf(probe.level)) <= LEVELS.indexOf(baseOf(level)) && (!hasSendKey(probe.level) || hasSendKey(level));
 
             this.on(probe.name, () => (isKnown
-                ? ok('chatV2Capabilities', capabilitiesOf(probe.level, level === 'production'))
+                ? ok('chatV2Capabilities', { ...capabilitiesOf(probe.level, level === 'production'), ...(['staffAlerts', 'messageSendKey'].includes(probe.level) ? { staffAlerts: this.hasAlertsOn } : {}) })
                 : graphqlError('GRAPHQL_VALIDATION_FAILED', `Cannot query field "${probe.field}" on type "${probe.type}".`)));
         });
     }
@@ -411,6 +457,8 @@ export class FakeWs {
     options?: ClientOptions;
     subscriptions: Array<{ payload: { query: string; variables?: Record<string, unknown> | null }; sink: Sink; disposed: boolean }> = [];
     disposed = false;
+    /** Says at once that the staff inbox with alerts is listening. */
+    isAlertsReady = true;
 
     constructor(private readonly backend = newestBackend) {}
 
@@ -430,6 +478,14 @@ export class FakeWs {
                     void Promise.resolve().then(() => {
                         if (!entry.disposed) {
                             sink.error([{ message: rejection.message }]);
+                        }
+                    });
+                }
+                // The staff inbox with alerts: `connect` waits for it before it takes the snapshot.
+                else if (this.isAlertsReady && payload.query.includes('withNotices')) {
+                    void Promise.resolve().then(() => {
+                        if (!entry.disposed) {
+                            sink.next({ data: { chatV2Inbox: { kind: 'LISTENER_READY' } } });
                         }
                     });
                 }

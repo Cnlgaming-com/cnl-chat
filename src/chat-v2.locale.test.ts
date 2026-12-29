@@ -79,7 +79,11 @@ class FakeBackend {
 
     constructor() {
         this.on(CAPS, () => capabilities());
-        // Staff ask for this first; a backend without it rejects the field.
+        // This backend has no staff alerts and no send keys, so it rejects their fields.
+        this.on('GetChatV2StaffAlerts', () => graphqlError('GRAPHQL_VALIDATION_FAILED'));
+        for (const name of ['StaffAlertsSendKey', 'StaffAlerts', 'SendKey']) {
+            this.on(`GetChatV2Capabilities${name}`, () => graphqlError('GRAPHQL_VALIDATION_FAILED'));
+        }
         this.on('GetChatV2CapabilitiesDoneAt', () => graphqlError('GRAPHQL_VALIDATION_FAILED'));
         this.on(SAVE, () => saved);
         this.on(READ, ({ variables }) => ok('chatV2Conversation', variables.input?.['channel'] === 'GENERAL' ? null : conversation()));
@@ -137,6 +141,9 @@ class FakeWs {
             const entry = { query, sink, disposed: false };
 
             this.subscriptions.push(entry);
+            if (query.includes('withNotices')) {
+                void Promise.resolve().then(() => !entry.disposed && sink.error([{ message: 'Unknown argument "withNotices".' }]));
+            }
 
             return () => { entry.disposed = true; };
         },
@@ -224,7 +231,11 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
 
     async function staff() {
         transport = client('fr', 'STAFF');
-        await transport.connect(ME);
+
+        const connected = transport.connect(ME);
+
+        await flush();
+        await connected;
     }
 
     function lines() {
@@ -528,11 +539,12 @@ describe('chat v2 locale', { timeout: 1500 }, () => {
         await staff();
         const inbox = ws.active('chatV2Inbox')[0]!;
         expect(inbox.query).toContain('customerId');
+        const asked = backend.count(CAPS);
         backend.on(CAPS, () => capabilities(false));
         inbox.sink.error(graphqlError('GRAPHQL_VALIDATION_FAILED').errors);
         await vi.advanceTimersByTimeAsync(5000);
-        expect.soft(backend.count(CAPS)).toBe(1);
-        expect.soft(ws.subscriptions[1]?.query).not.toContain('customerId');
+        expect.soft(backend.count(CAPS)).toBe(asked + 1);
+        expect.soft(ws.subscriptions.at(-1)?.query).not.toContain('customerId');
         ws.signal('chatV2Inbox', 'LISTENER_READY');
         await flush();
         const before = backend.count(PAGE);

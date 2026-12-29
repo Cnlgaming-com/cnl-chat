@@ -53,13 +53,14 @@ export function playMessageSound(): void {
     }
 }
 
-export function showDesktopNotification(title: string, body: string): void {
+/** Notifications with the same `tag` replace each other, so several tabs show one. */
+export function showDesktopNotification(title: string, body: string, tag?: string): void {
     if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
         return;
     }
 
     try {
-        const notification = new Notification(title, { body, icon: '/favicon.ico' });
+        const notification = new Notification(title, { body, icon: '/favicon.ico', ...(tag ? { tag } : {}) });
 
         notification.onclick = () => {
             window.focus();

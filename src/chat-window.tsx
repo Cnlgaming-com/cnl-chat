@@ -127,7 +127,7 @@ export function ChatWindow(props: ChatWindowProps) {
 }
 
 function OpenChatWindow({ conversation, autoFocus, onBack, headerActions, className = '' }: ChatWindowProps) {
-    const { me, connection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance, isStaff, supportTeamName } = useChat();
+    const { me, connection, retryConnection, isUserOnline, watchConversation, capabilities, notify, alertsEnabled, appearance, isStaff, supportTeamName } = useChat();
     const chatText = useChatText();
     const { text, locale } = chatText;
     const thread = useChatThread(conversation);
@@ -468,9 +468,16 @@ function OpenChatWindow({ conversation, autoFocus, onBack, headerActions, classN
                 <ChatSearch conversationId={conversation.id} onQueryChange={setQuery} onJump={handleJump} onClose={closeSearch} />
             )}
 
-            {connection === 'reconnecting' && (
+            {(connection === 'reconnecting' || (capabilities.staffAlerts && connection === 'connecting')) && (
                 <div role="status" className="shrink-0 bg-yellow/15 px-3 py-1 text-center text-xs text-yellow">
                     {text('connectionReconnecting')}
+                </div>
+            )}
+
+            {capabilities.staffAlerts && connection === 'failed' && (
+                <div role="status" className="shrink-0 bg-yellow/15 px-3 py-1 text-center text-xs text-yellow">
+                    {text('loadFailed')}
+                    <Button type="link" size="small" onClick={retryConnection}>{text('retry')}</Button>
                 </div>
             )}
 

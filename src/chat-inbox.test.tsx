@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MockChatTransport } from './chat-mock.transport.ts';
-import type { ChatConversation } from './chat.type.ts';
+import type { ChatConversation, ChatEvent, ChatTransport } from './chat.type.ts';
 
 import { ChatInbox } from './chat-inbox.tsx';
 import { createMockChatTransport } from './chat-mock.transport.ts';
@@ -385,4 +385,130 @@ describe('ChatInbox', () => {
             expect(screen.queryByLabelText('Customer email')).toBeNull();
         }, 15_000);
     });
+});
+
+describe('ChatInbox with staffAlerts', () => {
+    const chat = (index: number, extra: Partial<ChatConversation> = {}): ChatConversation => ({
+        id: `ORDER-${index}`, remoteId: `r${index}`, kind: 'order', title: `ORD-${index}`, participants: [ME], unreadCount: 0,
+        updatedAt: new Date(Date.UTC(2026, 11, 1) - index * 60_000).toISOString(), ...extra,
+    });
+
+    let emit: (event: ChatEvent) => void;
+    let page: ReturnType<typeof vi.fn<NonNullable<ChatTransport['listConversationPage']>>>;
+
+    afterEach(() => {
+        cleanup();
+        vi.restoreAllMocks();
+    });
+
+    async function open(isOn = true) {
+        const transport: MockChatTransport = createMockChatTransport({ latencyMs: 0, typingMs: 0, autoReply: false });
+        const listeners = new Set<(event: ChatEvent) => void>();
+        const first = [1, 2, 3, 4].map(index => chat(index));
+
+        emit = event => listeners.forEach(listener => listener(event));
+        page = vi.fn(async () => {
+            first.forEach(conversation => emit({ type: 'conversation', conversation }));
+
+            return { conversations: first };
+        });
+        render(
+            <ChatProvider
+                transport={{
+                    ...transport,
+                    capabilities: { ...transport.capabilities, conversationSearch: true, staffAlerts: isOn },
+                    connect: async () => undefined,
+                    listConversations: async () => [],
+                    listConversationPage: page,
+                    listMessages: async () => ({ messages: [], hasMore: false }),
+                    subscribe: (listener) => {
+                        listeners.add(listener);
+
+                        return () => {
+                            listeners.delete(listener);
+                        };
+                    },
+                }}
+                me={ME}
+                appearance="classic"
+            >
+                <ChatInbox openGeneral={false} kind="order" />
+            </ChatProvider>,
+        );
+        await screen.findByText('ORD-4');
+
+        return document.querySelector<HTMLElement>('[data-row-id="ORDER-1"]')!.parentElement!;
+    }
+
+    const titles = () => [...document.querySelectorAll('[data-row-id]')].map(row => row.getAttribute('data-row-id'));
+
+    /** jsdom has no layout: every row is 50 px, in document order. */
+    function layOut() {
+        vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(50);
+        vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
+            return Math.max(0, titles().indexOf(this.dataset['rowId'] ?? '')) * 50;
+        });
+    }
+
+    it('keeps the agent\'s place, the open chat and its draft while its row moves to the top (45, 46, 47)', async () => {
+        layOut();
+
+        const list = await open();
+
+        fireEvent.click(screen.getByText('ORD-3'));
+
+        const draft = await screen.findByRole('textbox', { name: /message/i });
+
+        fireEvent.change(draft, { target: { value: 'Half a sentence' } });
+        list.scrollTop = 60;
+        act(() => emit({ type: 'conversation', conversation: chat(3, { updatedAt: new Date(Date.UTC(2026, 11, 2)).toISOString() }) }));
+
+        expect(titles()).toEqual(['ORDER-3', 'ORDER-1', 'ORDER-2', 'ORDER-4']);
+        // ORD-2 was the first row in view. It moved down one row, and the list with it.
+        expect(list.scrollTop).toBe(110);
+        expect(document.querySelector('[data-row-id="ORDER-3"]')!.getAttribute('aria-current')).toBe('true');
+        expect((screen.getByRole('textbox', { name: /message/i }) as HTMLTextAreaElement).value).toBe('Half a sentence');
+        expect(list.getAttribute('style')).toContain('overflow-anchor: none');
+    }, 15_000);
+
+    it('leaves scrolling to the browser without the capability (26)', async () => {
+        layOut();
+
+        const list = await open(false);
+
+        list.scrollTop = 60;
+        act(() => emit({ type: 'conversation', conversation: chat(3, { updatedAt: new Date(Date.UTC(2026, 11, 2)).toISOString() }) }));
+
+        expect(titles()[0]).toBe('ORDER-3');
+        expect(list.scrollTop).toBe(60);
+        expect(list.getAttribute('style')).toBeNull();
+    }, 15_000);
+
+    it('loads the first page again when told to, drops rows, and keeps the open chat and its draft (43)', async () => {
+        await open();
+        fireEvent.click(screen.getByText('ORD-3'));
+        fireEvent.change(await screen.findByRole('textbox', { name: /message/i }), { target: { value: 'Half a sentence' } });
+
+        const before = page.mock.calls.length;
+        let answer!: (value: Awaited<ReturnType<typeof page>>) => void;
+
+        page.mockImplementationOnce(() => new Promise((resolve) => {
+            answer = resolve;
+        }));
+        act(() => emit({ type: 'conversations:restart' }));
+
+        expect(page).toHaveBeenCalledTimes(before + 1);
+        expect(page).toHaveBeenLastCalledWith({ kind: 'order' });
+        // Nothing flashes away while the first page loads.
+        expect(titles()).toHaveLength(4);
+
+        await act(async () => {
+            emit({ type: 'conversation:removed', conversationIds: ['ORDER-4'] });
+            answer({ conversations: [chat(1), chat(2)] });
+        });
+
+        // The open chat is below the first page now, and stays.
+        expect(titles()).toEqual(['ORDER-1', 'ORDER-2', 'ORDER-3']);
+        expect((screen.getByRole('textbox', { name: /message/i }) as HTMLTextAreaElement).value).toBe('Half a sentence');
+    }, 15_000);
 });

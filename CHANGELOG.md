@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.7.24 - 2026-12-29
+
+Works with an older backend too. A backend can have staff alerts, send keys, both or neither.
+
+### For everyone
+
+- **A message that was saved no longer stays "Not sent".** When the answer to a send gets lost, twice, the
+  message could show as not sent and, once the chat read it again, a second time as sent. On a backend with
+  `chatV2Capabilities.messageSendKey` my own messages now come with the key they were sent with, so the saved
+  message takes the place of its waiting or "Not sent" copy: by a live update, by loading the chat again or
+  with an older page. It then shows as sent, can't be sent again, and `onMessageSent` is called once. Two
+  messages that read the same are told apart, and nobody gets the key of someone else's message. On an older
+  backend nothing changes, except for one rejected request and one look per chat start.
+- **A photo message that the server refused because it was busy is forgotten when its photos are removed.**
+  Before, the chat went on treating it as one that may have been saved. When the answer got lost, or the
+  server can't tell, it still does.
+- **A message on screen before the backend got send keys also takes its "Not sent" copy's place**, once the chat
+  is read again. Before, both stayed in a chat that was open during the update.
+- `ChatTransportError` has `isRefused`: with the reason `temporary`, the server said that it did nothing. A
+  custom transport may set it too.
+
+### For staff
+
+- **An open Order with no messages asks for its welcome text once** after a reconnect that turned features
+  on, not two or three times.
+
+- **An Order chat opened by its id, from the bell or a link, is the same chat as on its Order page.** It could
+  be in the list twice, with an unsent text in only one of them. Opened by id, it now has the id
+  `ORDER-<orderId>` from the start, also when the list has not loaded.
+
+Everything below needs a backend with `staffAlerts` that has its switch on.
+
+- **Staff alerts are on from the start, without a question first.** The first snapshot also asks for the
+  server's switch. If the switch is off, or the backend has no alerts, the inbox works as in 0.7.23, and the
+  chat looks for alerts again after each reconnect. `connect` waits for that first snapshot. It fails as
+  before when chat is switched off, nobody is signed in or there is no network. If only the snapshot fails,
+  the chat asks once what is supported and tries it once more, then goes on without alerts. So
+  `status` never stays `loading` once `connect` is done.
+- **A busy backend at page load no longer leaves alerts off until the next reconnect.** The chat asks for them
+  again by itself, after some seconds and then less and less often, and never before the server allows it.
+  The inbox works meanwhile. When alerts turn on, older messages don't ring.
+- **A message that the open chat reads at once is announced once**, also when a snapshot comes in between. One
+  that a reply or Done had already handled by then is not announced by that snapshot.
+- **An open chat asks at most three times for a message that its row tells of and the server doesn't list.**
+- **Staff alerts are pushed, not polled.** `transport.staffAlerts` (`StaffAlertStore`) says which chats
+  wait for an answer and since when, this agent's unread messages per kind, the server clock, and when
+  new messages arrive (`onArrival`: a list with one item per chat, with `unreadCount`, `toast` and `chime`, so the app
+  can leave out the chats the agent is active in). It covers every chat, loaded or not.
+  `status` is `off` without the capability or with the switch off, and `signedOut` once the session is over; then the transport
+  stops all its requests and timers until the next `connect`.
+- **A message, reply, read, follow or Done makes no request for the list, badge or alerts.** Signals
+  carry the new values and rows change in place; the higher version wins, whatever order they come in.
+  Rows show `lastMessage` and `agentUnreadCount`, so previews are no longer loaded chat by chat.
+- **Nothing stays lost.** One snapshot (`chatV2StaffAlerts`) at the start, after a dropped connection, on
+  focus when older than 2 minutes and every 105 to 135 seconds brings every waiting and unread chat and
+  the rows that changed since the last one. Failures back off from 2 seconds to 2 minutes and honour
+  `Retry-After`.
+- **An open chat never swallows news.** After a dropped connection a read waits for the snapshot (at most
+  8 seconds), so what came meanwhile is announced first. `isRead` on an arrival says this agent's own page
+  read it before its notice came. A message whose own signal got lost is fetched 2 seconds after the row
+  tells of it.
+- **The inbox loads 20 rows, once**, and more on scroll. The list keeps its place when rows move, the
+  open chat and its draft stay, and only after more than 100 missed changes does the list start again.
+- `useChat().totalUnread` is the store's total for staff, and desktop notifications carry a `tag` per
+  chat, so several tabs show one.
+- `StaffAlertSnapshot.unreadChats` lists the chats behind the unread numbers with their Order code or
+  customer name, newest message first, for a list of alerts in the app.
+- New transport events `conversation:removed` and `conversations:restart`.
+- **One agent's chats never show for another.** A snapshot made for someone else (`viewerId`) counts as
+  signed out and nothing of it is used. When staff `me` changes or becomes `null`, chats, messages, drafts
+  and answers still on their way are dropped (new transport method `forget()`). An expired session keeps
+  the open chat and its draft for the same agent. For customers only late answers of another user are
+  dropped.
+- A signed-out answer to the first staff request ends the connect at once, and nothing more is asked.
+- The staff signal carries `doneAt`, so when a colleague marks a chat done every open list shows the saved
+  time at once. `capabilities.staffAlerts` includes `capabilities.doneAt`.
+
 ## 0.7.23 - 2026-12-29
 
 - **Leaving a chat keeps the unsent message.** The text, the quote and the photos are still in the

@@ -7,7 +7,7 @@ import type { ChatAttachmentError } from './chat.util.ts';
 import type { ChatImageDraft } from './use-image-drafts.ts';
 
 import { isAllowedImageType, readImageType, shrinkImage } from './chat-image.ts';
-import { getFailureReason, isChatCancelled } from './chat-transport.error.ts';
+import { getFailureReason, isChatCancelled, mayBeSavedAfter } from './chat-transport.error.ts';
 import { attachmentsOf, createClientId, validateAttachment, withLocalPreviews } from './chat.util.ts';
 
 /** What waits in one chat's composer. A new object on every change. */
@@ -57,7 +57,7 @@ interface Attempt {
     photos: Map<string, string>;
     /** The tray's keys of all its photos, also those the server gave no id. */
     keys: string[];
-    /** A try ended without the server refusing it. A later refusal doesn't take that back. */
+    /** A try ended and nothing says that the server refused it. A later refusal doesn't take that back. */
     mayBeSaved: boolean;
     onSaved: (message: ChatMessage) => void;
 }
@@ -340,7 +340,7 @@ export class ChatDraftStore {
         catch (error) {
             const reason = getFailureReason(error) ?? 'temporary';
 
-            attempt.mayBeSaved ||= reason === 'temporary';
+            attempt.mayBeSaved ||= mayBeSavedAfter(error);
             if (this.isCurrent(conversationId, draft)) {
                 this.failSend(conversationId, draft, reason);
             }

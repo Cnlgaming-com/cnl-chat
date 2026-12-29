@@ -96,6 +96,34 @@ export interface ChatV2Conversation {
     customerId?: string | null;
     /** Staff only: the welcome lines in the customer's language. Not asked for on a backend known to lack them. */
     welcomeLines?: string[] | null;
+    /** `followVersion` and the fields below: staff only, asked for only when `capabilities.staffAlerts` is true. Orders `following`. */
+    followVersion?: number | null;
+    /** This agent's unread customer messages. `null` when they were never notified. */
+    agentUnreadCount?: number | null;
+    /** Orders `agentUnreadCount`. */
+    agentUnreadVersion?: number | null;
+    /** Goes up with every message, Done and follow. Orders everything else on the conversation. */
+    revision?: number | null;
+    /** `null` when no customer message waits for an answer. */
+    alert?: ChatV2Alert | null;
+    lastMessage?: ChatV2LastMessage | null;
+}
+
+/** An unanswered customer message that the team is reminded of. */
+export interface ChatV2Alert {
+    /** When the first unanswered message was sent. */
+    waitingSince: string;
+    isNewSession: boolean;
+}
+
+export interface ChatV2LastMessage {
+    id: string;
+    kind: ChatV2AuthorKind;
+    sequence: string;
+    sentAt: string;
+    /** `null`: this agent may not read it, or it has no text. */
+    preview?: string | null;
+    hasAttachment: boolean;
 }
 
 export interface ChatV2Attachment {
@@ -126,6 +154,8 @@ export interface ChatV2Message {
     replyTo?: ChatV2ReplyPreview | null;
     /** Release 1C. Missing when read with the pre-1C fields. */
     reactions?: ChatV2Reaction[];
+    /** The key it was sent with. Null unless I wrote it. Missing on older backends. */
+    sendKey?: string | null;
 }
 
 /** The quoted message, resolved when read. Only `messageId` is set once the original is gone. */
@@ -172,6 +202,51 @@ export interface ChatV2Capabilities {
     welcomeLinesFallback?: boolean;
     /** Staff conversations carry `doneAt`. Missing on older backends. */
     doneAt?: boolean;
+    /** Staff: signals carry the new values, and `chatV2StaffAlerts` answers what waits and is unread. Missing on older backends. */
+    staffAlerts?: boolean;
+    /** Messages carry `sendKey`. Missing on older backends. */
+    messageSendKey?: boolean;
+}
+
+/** Staff: a chat with an unanswered customer message. */
+export interface ChatV2WaitingChat {
+    conversationId: string;
+    channel: ChatV2Channel;
+    orderId?: string | null;
+    orderCode?: string | null;
+    customerName?: string | null;
+    waitingSince: string;
+    isNewSession: boolean;
+    revision: number;
+}
+
+/** Staff: a chat with messages this agent was notified of and has not read. */
+export interface ChatV2UnreadChat {
+    conversationId: string;
+    channel: ChatV2Channel;
+    orderId?: string | null;
+    orderCode?: string | null;
+    customerName?: string | null;
+    count: number;
+    version: number;
+    lastSequence: string;
+    /** The newest message that may chime. `null` when none may. */
+    audibleSequence?: string | null;
+}
+
+/** One page of `chatV2StaffAlerts`. `changed`, `tooManyChanged` and `watermark` count on the first page only. */
+export interface ChatV2StaffAlertsPage {
+    waiting: ChatV2WaitingChat[];
+    unread: ChatV2UnreadChat[];
+    /** Conversations changed since `since`. Empty without it. */
+    changed: ChatV2Conversation[];
+    tooManyChanged: boolean;
+    nextCursor?: string | null;
+    /** Sent back as the next `since`. */
+    watermark: string;
+    serverTime: string;
+    /** The agent this answer was made for. */
+    viewerId: string;
 }
 
 /** Staff: Order search over every Order, with or without a chat. */
@@ -216,11 +291,40 @@ export interface ChatV2CustomerUnread {
 export interface ChatV2Signal {
     kind: ChatV2SignalKind;
     conversationId?: string | null;
+    /** A notice's `READ_STATE`: what this agent read through, or `null` when a reply or Done cleared it. */
     sequence?: string | null;
     /** `MESSAGE` and `MESSAGE_UPDATED`: the message concerned. */
     messageId?: string | null;
     /** `CUSTOMER_LOCALE` on the staff inbox: the customer whose language changed. */
     customerId?: string | null;
+    /** The fields below are asked for only when `capabilities.staffAlerts` is true. `INBOX`: without it the signal only means "reload". */
+    revision?: number | null;
+    channel?: ChatV2Channel | null;
+    orderId?: string | null;
+    orderCode?: string | null;
+    customerName?: string | null;
+    done?: boolean | null;
+    /** Messages since the last Done, an agent's too: Mark done has something to close. */
+    hasOpenWork?: boolean | null;
+    /** `INBOX`: when the most recent Done was saved. Kept after the chat opens again. */
+    doneAt?: string | null;
+    alert?: ChatV2Alert | null;
+    lastMessage?: ChatV2LastMessage | null;
+    /** `FOLLOW`. */
+    following?: boolean | null;
+    followVersion?: number | null;
+    /** `NEW_NOTICE` and the notice's `READ_STATE`. */
+    unreadCount?: number | null;
+    unreadVersion?: number | null;
+    arrival?: ChatV2Arrival | null;
+}
+
+/** The customer messages one `NEW_NOTICE` stands for. */
+export interface ChatV2Arrival {
+    sequence: string;
+    /** The newest of them that may chime. `null` when all are quiet. */
+    audibleSequence?: string | null;
+    preview?: string | null;
 }
 
 const CONVERSATION_FIELDS = 'id channel orderId latestMessageSequence lastMessageAt lastReadSequence unreadCount unreadCountCapped done doneRevision doneThroughSequence markDoneAvailable';
@@ -252,12 +356,36 @@ export function withDoneAtConversationField<TResult, TVariables>(op: ChatV2Opera
         : op;
 }
 
+const ALERT_FIELDS = 'waitingSince isNewSession';
+const LAST_MESSAGE_FIELDS = 'id kind sequence sentAt preview hasAttachment';
+const STAFF_ALERT_CONVERSATION_FIELDS = `agentUnreadCount agentUnreadVersion followVersion revision alert { ${ALERT_FIELDS} } lastMessage { ${LAST_MESSAGE_FIELDS} }`;
+
+/**
+ * Used for conversation queries only when the backend advertises `capabilities.staffAlerts`: the
+ * versioned fields, in place of `unreadCount`, which the backend counts message by message.
+ */
+export function withStaffAlertConversationFields<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.query.includes('doneThroughSequence')
+        ? {
+                name: op.name,
+                query: op.query
+                    .replaceAll('unreadCount unreadCountCapped ', '')
+                    .replaceAll('doneThroughSequence', `doneThroughSequence ${STAFF_ALERT_CONVERSATION_FIELDS}`),
+            }
+        : op;
+}
+
 const CONVERSATION_FIELDS_1D = `${CONVERSATION_FIELDS} peerLastReadSequence customerName orderCode`;
 const ATTACHMENT_FIELDS = 'id kind fileName available byteSize format width height mime originalUrl';
 const MESSAGE_FIELDS = `id authorId authorName kind sequence sentAt contentFormat body attachments { ${ATTACHMENT_FIELDS} }`;
 const REACTION_FIELDS = 'emoji count mine names';
 /** Release 1C (reply and reactions). A backend without it rejects these fields. */
 const MESSAGE_FIELDS_1C = `${MESSAGE_FIELDS} replyTo { messageId available sequence authorName kind body attachmentCount } reactions { ${REACTION_FIELDS} }`;
+
+/** Added to message queries unless the backend is known to lack it (`capabilities.messageSendKey`). */
+export function withSendKeyMessageField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return { name: op.name, query: op.query.replaceAll('sentAt contentFormat', 'sentAt sendKey contentFormat') };
+}
 
 type GetMessagesResult = { chatV2Messages: ChatV2Response<{ items: ChatV2Message[]; nextCursor?: string | null }> };
 type GetMessagesVariables = { input: { audience: ChatV2Audience; conversationId: string; limit?: number; cursor?: string } };
@@ -410,6 +538,63 @@ query GetChatV2CapabilitiesDoneAt($input: Input_ChatV2Capabilities!) {
   chatV2Capabilities(input: $input) {
     success message
     result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt }
+  }
+}`);
+
+/** The same with `messageSendKey`. A backend can have it without `staffAlerts`, or the other way round. */
+export const GET_CAPABILITIES_SEND_KEY = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesSendKey', `
+query GetChatV2CapabilitiesSendKey($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt messageSendKey }
+  }
+}`);
+
+/** Staff only: the same with both `staffAlerts` and `messageSendKey`. A backend with only one of them rejects it. */
+export const GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesStaffAlertsSendKey', `
+query GetChatV2CapabilitiesStaffAlertsSendKey($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt staffAlerts messageSendKey }
+  }
+}`);
+
+/** Staff only: the same with `staffAlerts`. An older backend rejects it, so ask with `GET_CAPABILITIES_DONE_AT` next. */
+export const GET_CAPABILITIES_STAFF_ALERTS = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesStaffAlerts', `
+query GetChatV2CapabilitiesStaffAlerts($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt staffAlerts }
+  }
+}`);
+
+/**
+ * Staff only: every waiting and unread chat, and what changed since `since`. Asks for the server's switch in
+ * the same request: with it off the backend answers all the same, but nothing keeps the answer up to date.
+ */
+export const GET_STAFF_ALERTS = operation<
+    { chatV2Capabilities: ChatV2Response<Pick<ChatV2Capabilities, 'staffAlerts'>>; chatV2StaffAlerts: ChatV2Response<ChatV2StaffAlertsPage> },
+    { input: { audience: ChatV2Audience; since?: string; cursor?: string }; capabilities: { audience: ChatV2Audience } }
+>('GetChatV2StaffAlerts', `
+query GetChatV2StaffAlerts($input: Input_ChatV2StaffAlerts!, $capabilities: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $capabilities) { success message result { staffAlerts } }
+  chatV2StaffAlerts(input: $input) {
+    success message
+    result {
+      waiting { conversationId channel orderId orderCode customerName waitingSince isNewSession revision }
+      unread { conversationId channel orderId orderCode customerName count version lastSequence audibleSequence }
+      changed { ${CONVERSATION_FIELDS_1D} }
+      tooManyChanged nextCursor watermark serverTime viewerId
+    }
   }
 }`);
 
@@ -591,6 +776,23 @@ subscription ChatV2InboxUpdatesWithCustomer($audience: E_ChatV2Audience!) {
   chatV2Inbox(audience: $audience) { kind conversationId sequence customerId }
 }`);
 
+/**
+ * On a backend with `capabilities.staffAlerts`: signals carry the row's new values, and this agent's
+ * notices come over the same subscription.
+ */
+export const INBOX_UPDATES_STAFF_ALERTS = operation<
+    { chatV2Inbox: ChatV2Signal },
+    { audience: ChatV2Audience }
+>('ChatV2InboxUpdatesStaffAlerts', `
+subscription ChatV2InboxUpdatesStaffAlerts($audience: E_ChatV2Audience!) {
+  chatV2Inbox(audience: $audience, withNotices: true) {
+    kind conversationId sequence customerId
+    revision channel orderId orderCode customerName done doneAt hasOpenWork alert { ${ALERT_FIELDS} } lastMessage { ${LAST_MESSAGE_FIELDS} }
+    following followVersion
+    unreadCount unreadVersion arrival { sequence audibleSequence preview }
+  }
+}`);
+
 /** Customers only: refetch hints over all their chats, for the unread badge (release 1D). */
 export const CUSTOMER_INBOX_UPDATES = operation<
     { chatV2CustomerInbox: ChatV2Signal },
@@ -611,14 +813,19 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY,
+    GET_CAPABILITIES_STAFF_ALERTS,
+    GET_CAPABILITIES_SEND_KEY,
     GET_CAPABILITIES_DONE_AT,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CAPABILITIES_CUSTOMER_ID,
+    GET_STAFF_ALERTS,
     INBOX_ORDER_SEARCH,
     CUSTOMER_INBOX_UPDATES,
     GET_MESSAGES,
     GET_MESSAGES_1C,
+    withSendKeyMessageField(GET_MESSAGES_1C),
     GET_MESSAGES_BY_IDS,
     GET_CAPABILITIES,
     SET_REACTION,
@@ -635,4 +842,5 @@ export const CHAT_V2_OPERATIONS = [
     CONVERSATION_UPDATES_1C,
     INBOX_UPDATES,
     INBOX_UPDATES_WITH_CUSTOMER,
+    INBOX_UPDATES_STAFF_ALERTS,
 ] as const;

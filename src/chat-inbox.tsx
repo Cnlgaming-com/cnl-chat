@@ -1,10 +1,12 @@
 'use client';
 
 import { Avatar, Button, Empty, Input, Segmented, Spin, Switch } from 'antd';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import type { ListRowBox } from './chat-list-scroll.ts';
 import type { ChatConversation, ChatConversationKind, ChatFailureReason } from './chat.type.ts';
 
+import { keepListPlace } from './chat-list-scroll.ts';
 import { useChat } from './chat-provider.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
 import { chatThemeStyle, initials, personColor } from './chat-theme.ts';
@@ -43,6 +45,7 @@ function DesktopAlertSwitch() {
 }
 
 function ConversationRow({ conversation, isSelected, onSelect }: { conversation: ChatConversation; isSelected: boolean; onSelect: () => void }) {
+    const rowData = { 'data-row-id': conversation.id, 'data-row-key': conversation.updatedAt };
     const chatText = useChatText();
     const { locale } = chatText;
     const { me, appearance, isStaff, supportTeamName } = useChat();
@@ -65,6 +68,7 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
         return (
             <button
                 type="button"
+                {...rowData}
                 aria-current={isSelected ? 'true' : undefined}
                 onClick={onSelect}
                 className={`flex w-full cursor-pointer items-center gap-3 border-0 border-b border-solid border-(--cnl-chat-border) px-4 py-3.5 text-left ${isSelected ? 'bg-(--cnl-chat-row-selected-bg) text-(--cnl-chat-row-selected-text)' : 'bg-(--cnl-chat-surface) text-(--cnl-chat-text) hover:bg-(--cnl-chat-row-hover)'}`}
@@ -90,6 +94,7 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
     return (
         <button
             type="button"
+            {...rowData}
             aria-current={isSelected ? 'true' : undefined}
             onClick={onSelect}
             className={`flex w-full cursor-pointer items-center gap-2.5 border-0 border-b border-solid border-(--cnl-chat-border) px-3 py-2.5 text-left text-(--cnl-chat-text) hover:bg-(--cnl-chat-row-hover) ${isSelected ? 'bg-(--cnl-chat-row-selected-bg)' : 'bg-transparent'}`}
@@ -114,6 +119,41 @@ function ConversationRow({ conversation, isSelected, onSelect }: { conversation:
             </span>
         </button>
     );
+}
+
+/**
+ * Keeps the agent's place in the list while rows move, on a backend that changes them in place.
+ * `listKey` names what is listed: another list starts where the browser puts it.
+ */
+function useListPlace(isOn: boolean, listKey: string, rows: ChatConversation[]) {
+    const listRef = useRef<HTMLDivElement>(null);
+    const shownRef = useRef<{ listKey: string; boxes: ListRowBox[] }>({ listKey: '', boxes: [] });
+
+    useLayoutEffect(() => {
+        const list = listRef.current;
+
+        if (!isOn || !list) {
+            return;
+        }
+
+        const boxes = [...list.querySelectorAll<HTMLElement>('[data-row-id]')].map(row => ({
+            id: row.dataset['rowId'] ?? '',
+            key: row.dataset['rowKey'] ?? '',
+            top: row.offsetTop,
+            height: row.offsetHeight,
+        }));
+
+        if (shownRef.current.listKey === listKey) {
+            const place = keepListPlace(list.scrollTop, shownRef.current.boxes, boxes);
+
+            if (place !== list.scrollTop) {
+                list.scrollTop = place;
+            }
+        }
+        shownRef.current = { listKey, boxes };
+    }, [isOn, listKey, rows]);
+
+    return listRef;
 }
 
 export interface ChatInboxProps {
@@ -144,7 +184,7 @@ export function ChatInbox({
     onConversationSelected,
     onSelectConversation,
 }: ChatInboxProps) {
-    const { transport, me, connection, conversations, retryConnection, appearance } = useChat();
+    const { transport, me, connection, conversations, retryConnection, appearance, capabilities, isStaff } = useChat();
     const isClassic = appearance === 'classic';
     const themeStyle = chatThemeStyle(appearance);
     const { text } = useChatText();
@@ -155,6 +195,19 @@ export function ChatInbox({
     const [searchResults, setSearchResults] = useState<ChatConversation[] | null>(null);
     const [searchFailure, setSearchFailure] = useState<ChatFailureReason | 'unknown' | null>(null);
     const searchSeqRef = useRef(0);
+    const meId = me?.id;
+    const [shownFor, setShownFor] = useState(meId);
+
+    // Nothing the former agent opened, typed or searched for stays.
+    if (isStaff && shownFor !== meId) {
+        setShownFor(meId);
+        setSelectedId(null);
+        setPicked(null);
+        setQuery('');
+        setSearchResults(null);
+        setSearchFailure(null);
+    }
+
     const activeKind = kind ?? filter;
     // Release 1D: search and page every conversation. Otherwise staff search by Order code or email.
     const pages = useConversationPages(query, activeKind);
@@ -169,7 +222,10 @@ export function ChatInbox({
     const selected = conversations.find(conversation => conversation.id === selectedId)
         ?? searchResults?.find(conversation => conversation.id === selectedId)
         ?? (picked?.id === selectedId ? picked : undefined);
-    const meId = me?.id;
+    const keepsPlace = !!capabilities.staffAlerts;
+    const listRef = useListPlace(keepsPlace, `${activeKind}|${pages.foundIds ? query.trim() : ''}`, visible);
+    /** A lost session must not take the open chat and its unsent draft away: the same agent may sign in again. */
+    const keepsOpen = !!capabilities.staffAlerts && !!selected;
     const firstVisibleId = visible[0]?.id;
     const shownRef = useRef<{ key: string | null; callback: ChatInboxProps['onConversationSelected'] }>({ key: null, callback: onConversationSelected });
 
@@ -283,7 +339,7 @@ export function ChatInbox({
         };
     }, [transport, meId, connection, openGeneral]);
 
-    if (connection === 'failed' || connection === 'unavailable' || connection === 'migrating') {
+    if ((connection === 'failed' && !keepsOpen) || connection === 'unavailable' || connection === 'migrating') {
         const messageKey = connection === 'unavailable' ? 'chatUnavailable' : connection === 'migrating' ? 'chatMigrating' : 'loadFailed';
 
         return (
@@ -296,7 +352,7 @@ export function ChatInbox({
         );
     }
 
-    if (connection === 'connecting') {
+    if (connection === 'connecting' && !keepsOpen) {
         return <div style={themeStyle} className={`flex h-full items-center justify-center bg-(--cnl-chat-surface) ${className}`}><Spin /></div>;
     }
 
@@ -373,6 +429,9 @@ export function ChatInbox({
                     </div>
                 )}
                 <div
+                    ref={listRef}
+                    // The browser's own anchoring would follow a row that jumps to the top.
+                    {...(keepsPlace ? { style: { position: 'relative', overflowAnchor: 'none' } as const } : {})}
                     className="min-h-0 flex-1 overflow-y-auto"
                     onScroll={({ currentTarget }) => {
                         if (currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 120) {
