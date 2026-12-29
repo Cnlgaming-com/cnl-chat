@@ -58,7 +58,9 @@ import {
     GET_CAPABILITIES_CUSTOMER_ID,
     GET_CAPABILITIES_DONE_AT,
     GET_CAPABILITIES_FOLLOWERS,
+    GET_CAPABILITIES_SEND_KEY,
     GET_CAPABILITIES_STAFF_ALERTS,
+    GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CONVERSATION,
@@ -86,6 +88,7 @@ import {
     SET_REACTION,
     withCustomerIdConversationField,
     withDoneAtConversationField,
+    withSendKeyMessageField,
     withWelcomeLinesConversationField,
     withFollowerConversationFields,
     withStaffAlertConversationFields,
@@ -215,6 +218,7 @@ function featuresFor(isStaff: boolean, isOn: boolean) {
             hasWelcomeLines: isOn,
             hasWelcomeLinesFallback: isOn,
             hasStaffAlerts: isOn && isStaff,
+            hasMessageSendKey: isOn,
             staffStart: isOn && isStaff,
             customerUnread: isOn && !isStaff,
             orderSearch: isOn && isStaff,
@@ -229,17 +233,22 @@ function featuresFor(isStaff: boolean, isOn: boolean) {
     };
 }
 
-/** The questions about what is supported, newest first. Each asks for a field that a backend before it rejects. */
+/**
+ * The questions about what is supported, newest first. Each asks for a field that a backend before it
+ * rejects. A backend can have `staffAlerts`, `messageSendKey`, both or neither, so each mix has its own.
+ */
 const CAPABILITY_QUERIES = [
-    GET_CAPABILITIES_STAFF_ALERTS,
-    GET_CAPABILITIES_DONE_AT,
-    GET_CAPABILITIES_WELCOME_FALLBACK,
-    GET_CAPABILITIES_WELCOME_LINES,
-    GET_CAPABILITIES_CUSTOMER_ID,
-    GET_CAPABILITIES_ORDER_SEARCH,
-    GET_CAPABILITIES_FOLLOWERS,
-    GET_CAPABILITIES_1D,
-    GET_CAPABILITIES,
+    { query: GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY, isStaffOnly: true },
+    { query: GET_CAPABILITIES_STAFF_ALERTS, isStaffOnly: true },
+    { query: GET_CAPABILITIES_SEND_KEY },
+    { query: GET_CAPABILITIES_DONE_AT, isStaffOnly: true },
+    { query: GET_CAPABILITIES_WELCOME_FALLBACK },
+    { query: GET_CAPABILITIES_WELCOME_LINES },
+    { query: GET_CAPABILITIES_CUSTOMER_ID },
+    { query: GET_CAPABILITIES_ORDER_SEARCH },
+    { query: GET_CAPABILITIES_FOLLOWERS },
+    { query: GET_CAPABILITIES_1D },
+    { query: GET_CAPABILITIES },
 ];
 
 interface Scope {
@@ -723,6 +732,10 @@ export class ChatV2Transport implements ChatTransport {
     private hasWelcomeLinesFallback = false;
     /** Staff: the backend pushes alerts, unread numbers and row changes. */
     private hasStaffAlerts = false;
+    /** My own messages are read with the key they were sent with. */
+    private hasMessageSendKey = false;
+    /** The client id behind each send key used by this user. A key can differ from its client id. */
+    private readonly sentClientIds = new Map<string, string>();
     private readonly alertState: StaffAlertState;
     private readonly alertSync: StaffAlertSync;
     /** `startRead()` of the running snapshot. */
@@ -1142,10 +1155,16 @@ export class ChatV2Transport implements ChatTransport {
         // A reply needs an existing conversation; the UI only offers it on a message in one.
         const replyToId = this.has1C && scope.remoteId ? draft.replyToId : undefined;
         const images = draft.attachments ?? (draft.attachment ? [draft.attachment] : []);
+        const sendKey = toSendKey(draft.clientId);
+
+        if (account === this.account) {
+            this.sentClientIds.set(sendKey, draft.clientId);
+        }
+
         const data = await this.request(SEND_MESSAGE, {
             input: {
                 ...this.scopeInput(scope),
-                sendKey: toSendKey(draft.clientId),
+                sendKey,
                 text: draft.text,
                 attachmentIds: images.flatMap(image => (image.id ? [image.id] : [])),
                 ...(replyToId ? { replyToMessageId: replyToId } : {}),
@@ -2346,6 +2365,7 @@ export class ChatV2Transport implements ChatTransport {
         this.views.clear();
         this.mediaLoaded = false;
         this.messages.clear();
+        this.sentClientIds.clear();
         this.capabilities = { ...CHAT_V2_CAPABILITIES };
         this.setFeatures(featuresFor(this.isStaff, true));
         this.isFull = true;
@@ -2824,8 +2844,12 @@ export class ChatV2Transport implements ChatTransport {
         }
     }
 
+    private withMessageFields<TResult, TVariables>(operation: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+        return this.hasMessageSendKey ? withSendKeyMessageField(operation) : operation;
+    }
+
     private async fetchPage(scope: Scope, limit: number, cursor?: string, isCurrent?: () => boolean): Promise<FetchedPage> {
-        const data = await this.request(() => (this.has1C ? GET_MESSAGES_1C : GET_MESSAGES), {
+        const data = await this.request(() => (this.has1C ? this.withMessageFields(GET_MESSAGES_1C) : GET_MESSAGES), {
             input: { audience: this.audience, conversationId: scope.remoteId!, limit, ...(cursor ? { cursor } : {}) },
         }, isCurrent ? { isCurrent } : {});
         const page = this.unwrap(data.chatV2Messages);
@@ -2887,9 +2911,12 @@ export class ChatV2Transport implements ChatTransport {
         const kind: ChatMessage['kind'] = hasImages ? 'image' : hasFiles ? 'file' : 'text';
         // A quote never goes away, so one missing here only wasn't read.
         const replyTo = item.replyTo ? this.toReplyPreview(item.replyTo) : this.messages.get(item.id)?.replyTo;
+        // Sent from here: it takes the place of its local copy, whatever became of the send's own answer.
+        const clientId = isMine && item.sendKey ? this.sentClientIds.get(item.sendKey) : undefined;
 
         return {
             id: item.id,
+            ...(clientId ? { clientId } : {}),
             conversationId: scope.key,
             // Staff accounts split from a customer account share its id, so an id alone doesn't say who
             // wrote it. Anything I didn't write from this side must not carry my id: the UI would take it as mine.
@@ -2964,7 +2991,7 @@ export class ChatV2Transport implements ChatTransport {
             return [];
         }
 
-        const data = await this.request(() => this.has1C && GET_MESSAGES_BY_IDS, {
+        const data = await this.request(() => this.has1C && this.withMessageFields(GET_MESSAGES_BY_IDS), {
             input: { audience: this.audience, conversationId: scope.remoteId, ids: ids.slice(0, BY_IDS_MAX) },
         });
 
@@ -3025,16 +3052,24 @@ export class ChatV2Transport implements ChatTransport {
      *
      * When the backend can't tell, nothing known changes. Only a chat that can't start without an answer
      * (a read, before `connect` is done and before any look has succeeded in this session) goes on with
-     * what every backend has; a later look turns the rest on.
+     * what every backend has; a later look turns the rest on. After that, messages are still read, without
+     * their send key: a chat must load whether or not the newest field is there.
      */
-    private async learnFromRejection(isRead: boolean): Promise<boolean> {
+    private async learnFromRejection(isRead: boolean, query: string): Promise<boolean> {
         const { generation } = this;
 
         if (await this.recheckCapabilities()) {
             return true;
         }
-        if (!isRead || this.isReady || this.hasLooked || generation !== this.generation) {
+        if (!isRead || generation !== this.generation) {
             return false;
+        }
+        if (this.isReady || this.hasLooked) {
+            const asksSendKey = query.includes(' sendKey ');
+
+            this.hasMessageSendKey &&= !asksSendKey;
+
+            return asksSendKey;
         }
         this.setFeatures(featuresFor(this.isStaff, false));
 
@@ -3089,8 +3124,7 @@ export class ChatV2Transport implements ChatTransport {
         const isCurrent = () => generation === this.generation;
         const found = featuresFor(isStaff, false);
 
-        // Only staff have alerts, and `doneAt` on conversations.
-        for (const query of CAPABILITY_QUERIES.slice(isStaff ? 0 : 2)) {
+        for (const { query } of CAPABILITY_QUERIES.filter(({ isStaffOnly }) => isStaff || !isStaffOnly)) {
             try {
                 const data = await this.request(query, { input: { audience: this.audience } }, { isCurrent });
                 const result = this.unwrapNullable(data.chatV2Capabilities);
@@ -3106,6 +3140,7 @@ export class ChatV2Transport implements ChatTransport {
                     hasWelcomeLines: !!result?.welcomeLines,
                     hasWelcomeLinesFallback: !!result?.welcomeLinesFallback,
                     hasStaffAlerts: isStaff && !!result?.staffAlerts,
+                    hasMessageSendKey: !!result?.messageSendKey,
                     staffStart: isStaff && !!result?.staffStart,
                     customerUnread: !isStaff && !!result?.customerUnread,
                     orderSearch: isStaff && !!result?.inboxOrderSearch,
@@ -3752,7 +3787,7 @@ export class ChatV2Transport implements ChatTransport {
                     const isKnown = !next || next.query !== current.query;
 
                     // Its session is over: looking is up to the next one.
-                    if (generation !== this.generation || !(isKnown || await this.learnFromRejection(!isWrite))) {
+                    if (generation !== this.generation || !(isKnown || await this.learnFromRejection(!isWrite, current.query))) {
                         throw error;
                     }
                     attempt -= 1;

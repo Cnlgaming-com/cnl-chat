@@ -1763,6 +1763,53 @@ describe('Done after a photo message was confirmed in a chat opened again (Chat 
         expect(backend.count('SendChatV2Message')).toBe(2);
     });
 
+    it.each([
+        ['both answers are lost', () => { throw new TypeError('Failed to fetch'); }],
+        ['the answer comes after it', undefined],
+    ])('C8 a photo message read with its send key settles once when %s', async (_name, lose) => {
+        backend.setLevel('sendKeyOnly');
+        for (const [name, older] of [['GetChatV2ConversationsWithReceipts', 'GetChatV2Conversations'], ['GetChatV2ConversationWithReceipts', 'GetChatV2Conversation'], ['GetChatV2MessagesWithReactions', 'GetChatV2Messages']] as const) {
+            backend.on(name, backend.handlers.get(older)!);
+        }
+        const app = mountApp(transport, AGENT);
+        const answer = backend.handlers.get('SendChatV2Message')!;
+        const gate = deferred();
+
+        await app.open();
+        await act(flush);
+        pick(photo('a.jpg'));
+        await waitFor(() => expect(trayStates()).toEqual(['uploaded']));
+        type('look');
+        backend.on('SendChatV2Message', async (call) => {
+            if (backend.count('SendChatV2Message') === 1) {
+                const saved = answer(call);
+
+                Object.assign(stored.at(-1)!, { sendKey: call.variables.input?.['sendKey'] });
+                await (lose ? undefined : gate.promise);
+
+                return lose?.() ?? saved;
+            }
+
+            return lose!();
+        });
+        pressSend();
+        await act(flush);
+        await act(async () => {
+            ws.active.find(({ payload }) => payload.variables?.['input'])!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: 'conv-1', sequence: 'seq-9' } } });
+            await flush();
+        });
+        gate.resolve();
+        await act(flush);
+        await act(flush);
+
+        expect(backend.last('GetChatV2MessagesWithReactions').query).toContain('sendKey');
+        expect(log().getAllByText('look')).toHaveLength(1);
+        expect(tray()).toEqual([]);
+        expect(composer().value).toBe('');
+        expect(alerts()).toEqual([]);
+        expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+    });
+
     describe('another agent signs in with the chat open', () => {
         const OTHER_AGENT = { id: 'agent-9', name: 'Bao' };
 

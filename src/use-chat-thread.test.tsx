@@ -773,3 +773,340 @@ describe('jumping to an older message', () => {
         }, 15_000);
     });
 });
+
+/** Cases C1-C10 of the 0.7.24 plan. */
+describe('a message read with its send key (Chat v2)', () => {
+    const CUSTOMER = { id: 'cust-1', name: 'Linh' };
+    const SEND = 'SendChatV2Message';
+    const lost = () => {
+        throw new TypeError('Failed to fetch');
+    };
+    let backend: FakeBackend;
+    let ws: FakeWs;
+    let transport: ChatV2Transport;
+    let conversation: ChatConversation;
+    /** What the server has, oldest first. */
+    let saved: Array<Record<string, unknown>>;
+    /** Whether the server saves the send, and what it answers (or not). */
+    let save: () => boolean;
+    let answer: (result: unknown) => unknown;
+    const onMessageSent = vi.fn();
+
+    /** As the API: the key only to the author, and only when asked for. */
+    const page = (query: string | undefined, items = saved) => items.map(({ sendKey, ...message }) => ({
+        ...message, ...(query?.includes('sendKey') ? { sendKey: message['authorId'] === CUSTOMER.id ? sendKey : null } : {}),
+    }));
+
+    beforeEach(async () => {
+        let nextUrl = 0;
+
+        URL.createObjectURL = vi.fn(() => `blob:local-${(nextUrl += 1)}`);
+        URL.revokeObjectURL = vi.fn();
+        onMessageSent.mockClear();
+        saved = [remoteMessage('m-1', 's-01')];
+        save = () => true;
+        answer = result => ok('sendChatV2Message', result);
+        backend = new FakeBackend();
+        backend.setLevel('messageSendKey');
+        ws = new FakeWs();
+        const chat = () => remoteConversation({ channel: 'ORDER', orderId: 'o-1', latestMessageSequence: saved.at(-1)!['sequence'] });
+
+        for (const name of ['GetChatV2Conversation', 'GetChatV2ConversationWithReceipts']) {
+            backend.on(name, () => ok('chatV2Conversation', chat()));
+        }
+        for (const name of ['GetChatV2Messages', 'GetChatV2MessagesWithReactions']) {
+            backend.on(name, ({ query }) => ok('chatV2Messages', { items: page(query), nextCursor: null }));
+        }
+        backend.on('GetChatV2CustomerUnread', () => ok('chatV2CustomerUnread', { unreadCount: 0, unreadCountCapped: false, items: [] }));
+        backend.on(SEND, ({ variables: { input } }) => {
+            const { sendKey } = input!;
+            let message = saved.find(item => item['sendKey'] === sendKey);
+
+            if (!message && save()) {
+                const number = saved.length + 1;
+
+                message = remoteMessage(`m-${number}`, `s-0${number}`, { authorId: CUSTOMER.id, authorName: null, kind: 'CUSTOMER', body: input!['text'], sendKey, sentAt: new Date().toISOString() });
+                saved.push(message);
+            }
+
+            return answer({ kind: 'CREATED', conversationId: remoteConversation().id, messageId: message?.['id'], sequence: message?.['sequence'], sentAt: message?.['sentAt'] });
+        });
+        transport = new ChatV2Transport({
+            graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://api.test/graphql', apiOrigin: API, fetch: backend.fetch, createWsClient: ws.create, sleep: async () => undefined,
+        });
+        await transport.connect(CUSTOMER);
+        conversation = await transport.openConversation({ orderId: 'o-1' });
+    });
+
+    afterEach(() => {
+        cleanup();
+        transport.disconnect();
+        vi.restoreAllMocks();
+    });
+
+    /** As in the app, the chat opens once it is connected. */
+    function Connected({ children }: { children?: ReactNode }) {
+        return useChat().connection === 'connected' ? children : null;
+    }
+
+    async function openThread() {
+        const { result } = renderHook(() => useChatThread(conversation), {
+            wrapper: ({ children }: { children?: ReactNode }) => (
+                <ChatProvider transport={transport} me={CUSTOMER} onMessageSent={onMessageSent}><Connected>{children}</Connected></ChatProvider>
+            ),
+        });
+
+        await waitFor(() => expect(result.current?.status).toBe('ready'));
+        await act(flush);
+        transport.watch(conversation.id);
+        await act(flush);
+
+        return {
+            result,
+            /** What each of my bubbles shows. */
+            mine: () => result.current.messages.filter(message => message.senderId === CUSTOMER.id).map(({ text, delivery }) => `${text}: ${delivery}`),
+        };
+    }
+
+    /** The live update that makes the open chat read its newest messages again. */
+    const hint = () => ws.active.find(({ payload }) => payload.query.includes('chatV2Updates('))!.sink.next({ data: { chatV2Updates: { kind: 'MESSAGE', conversationId: remoteConversation().id } } });
+
+    async function refetch() {
+        hint();
+        await act(flush);
+    }
+
+    const keysSent = () => backend.calls.filter(call => call.operationName === SEND).map(call => call.variables.input?.['sendKey']);
+
+    it('C1 a "Not sent" message that was saved becomes that one message, sent, and can\'t be sent again', async () => {
+        const { result, mine } = await openThread();
+
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        const { clientId } = result.current.messages.at(-1)!;
+        const sends = keysSent().length;
+
+        await refetch();
+        expect(mine()).toEqual(['hi: sent']);
+        expect(result.current.messages.at(-1)).toMatchObject({ id: 'm-2', clientId, sequence: 's-02' });
+        expect(result.current.messages.at(-1)).not.toHaveProperty('failureReason');
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+        expect(onMessageSent).toHaveBeenCalledWith(expect.objectContaining({ id: conversation.id }), expect.objectContaining({ id: 'm-2', text: 'hi' }));
+
+        act(() => {
+            result.current.retrySend(clientId!);
+            result.current.discardFailed(clientId!);
+        });
+        await refetch();
+        expect(keysSent()).toHaveLength(sends);
+        expect(mine()).toEqual(['hi: sent']);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ['is confirmed', (result: unknown) => ok('sendChatV2Message', result)],
+        ['is lost', lost],
+        ['refuses', () => graphqlError('RATE_LIMITED', 'Slow down.')],
+    ])('C2 a message that shows while its send still waits stays one sent message when the answer %s', async (_name, finish) => {
+        const { result, mine } = await openThread();
+        const gate = deferred();
+
+        answer = async (response) => {
+            await gate.promise;
+
+            return finish(response);
+        };
+        act(() => result.current.sendText('hi'));
+        expect(mine()).toEqual(['hi: sending']);
+        await act(flush);
+        await refetch();
+        expect(mine()).toEqual(['hi: sent']);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+
+        gate.resolve();
+        await act(flush);
+        await act(flush);
+        expect(mine()).toEqual(['hi: sent']);
+        expect(result.current.messages).toHaveLength(2);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('C3 someone else\'s message with the same text takes nothing\'s place', async () => {
+        const { result, mine } = await openThread();
+
+        save = () => false;
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        saved.push(remoteMessage('m-9', 's-09', { body: 'hi', sendKey: result.current.messages.at(-1)!.clientId }));
+        await refetch();
+
+        expect(mine()).toEqual(['hi: failed']);
+        expect(result.current.messages.map(({ id }) => id)).toContain('m-9');
+        expect(onMessageSent).not.toHaveBeenCalled();
+    });
+
+    it('C4 of two messages that read the same, only the saved one counts as sent', async () => {
+        const { result, mine } = await openThread();
+
+        save = () => false;
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        const first = result.current.messages.at(-1)!.clientId!;
+
+        save = () => true;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed', 'hi: failed']));
+        await refetch();
+
+        expect(result.current.messages.find(message => message.clientId === first)?.delivery).toBe('failed');
+        expect([...mine()].sort()).toEqual(['hi: failed', 'hi: sent']);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+
+        // The other one still can be sent.
+        answer = result => ok('sendChatV2Message', result);
+        act(() => result.current.retrySend(first));
+        await waitFor(() => expect(mine()).toEqual(['hi: sent', 'hi: sent']));
+    });
+
+    it('C5 Retry pressed before the saved message arrives: one message, saved once', async () => {
+        const { result, mine } = await openThread();
+
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        const { clientId } = result.current.messages.at(-1)!;
+        const gate = deferred();
+
+        answer = async () => {
+            await gate.promise;
+
+            return lost();
+        };
+        act(() => result.current.retrySend(clientId!));
+        expect(mine()).toEqual(['hi: sending']);
+        await refetch();
+        expect(mine()).toEqual(['hi: sent']);
+
+        const sends = keysSent().length;
+
+        act(() => result.current.retrySend(clientId!));
+        gate.resolve();
+        await act(flush);
+        await act(flush);
+        expect(mine()).toEqual(['hi: sent']);
+        // The repeat of the lost Retry itself, with the same key.
+        expect(keysSent().length).toBeLessThanOrEqual(sends + 1);
+        expect(new Set(keysSent())).toEqual(new Set([clientId]));
+        expect(saved).toHaveLength(2);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('C5 Retry pressed right as it arrives, before it is on screen, sends nothing', async () => {
+        const { result, mine } = await openThread();
+
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        const { clientId } = result.current.messages.at(-1)!;
+        const sends = keysSent().length;
+        const retry = result.current.retrySend;
+        const leave = transport.subscribe((event) => {
+            if (event.type === 'message:new') {
+                retry(clientId!);
+            }
+        });
+
+        await refetch();
+        leave();
+        expect(mine()).toEqual(['hi: sent']);
+        expect(keysSent()).toHaveLength(sends);
+    });
+
+    it('C7 a backend without send keys: one rejected read, one look, then as before', async () => {
+        backend.setLevel('doneAt');
+        backend.calls.length = 0;
+        const { result, mine } = await openThread();
+
+        expect(backend.calls.filter(call => call.isRejected).map(call => call.operationName)).toEqual(['GetChatV2MessagesWithReactions', 'GetChatV2CapabilitiesSendKey']);
+        expect(backend.looks).toEqual(['GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesWelcomeFallback']);
+
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        await refetch();
+        expect(mine()).toEqual(expect.arrayContaining(['hi: failed', 'hi: sent']));
+        expect(backend.looks).toHaveLength(2);
+
+        // Retry is answered with the saved message, which makes them one.
+        answer = response => ok('sendChatV2Message', response);
+        act(() => result.current.retrySend(result.current.messages.find(message => message.delivery === 'failed')!.clientId!));
+        await waitFor(() => expect(mine()).toEqual(['hi: sent']));
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('C8 a single photo that shows while its send still waits: its preview is freed once, and the answer brings it back no more', async () => {
+        const { result, mine } = await openThread();
+        const gate = deferred();
+        const attachment = { id: 'a-1', kind: 'IMAGE', fileName: null, available: true, byteSize: 10, format: 'JPEG', width: 1, height: 1, mime: 'image/jpeg', originalUrl: '/rest/a-1' };
+
+        vi.spyOn(transport, 'uploadAttachment').mockResolvedValue({ id: 'a-1', url: '', name: 'a.jpg', size: 10, mimeType: 'image/jpeg' });
+        answer = async (response) => {
+            await gate.promise;
+
+            return ok('sendChatV2Message', response);
+        };
+        act(() => {
+            result.current.sendFile(new File(['x'], 'a.jpg', { type: 'image/jpeg' }));
+        });
+        await act(flush);
+        Object.assign(saved.at(-1)!, { attachments: [attachment] });
+        await refetch();
+        expect(mine()).toEqual([': sent']);
+        expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+
+        gate.resolve();
+        await act(flush);
+        expect(mine()).toEqual([': sent']);
+        expect(result.current.messages.at(-1)?.attachments).toEqual([expect.objectContaining({ id: 'a-1', url: `${API}/rest/a-1` })]);
+        expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('C9 loading the chat again finds it: the saved copy takes the place of the "Not sent" one', async () => {
+        const { result, mine } = await openThread();
+
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        const { clientId } = result.current.messages.at(-1)!;
+
+        act(() => result.current.retryLoad());
+        await waitFor(() => expect(mine()).toEqual(['hi: sent']));
+        expect(result.current.messages.at(-1)).toMatchObject({ id: 'm-2', clientId });
+        act(() => result.current.retrySend(clientId!));
+        await act(flush);
+        expect(mine()).toEqual(['hi: sent']);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('C10 an older page finds it too', async () => {
+        const read = ({ query, variables: { input } }: { query?: string; variables: { input?: Record<string, unknown> } }) => (input?.['cursor']
+            ? ok('chatV2Messages', { items: page(query, saved.slice(1)), nextCursor: null })
+            : ok('chatV2Messages', { items: page(query, [remoteMessage('m-8', 's-08')]), nextCursor: 'older' }));
+
+        backend.on('GetChatV2MessagesWithReactions', read);
+        const { result, mine } = await openThread();
+
+        answer = lost;
+        act(() => result.current.sendText('hi'));
+        await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+        await act(() => result.current.loadOlder());
+
+        expect(mine()).toEqual(['hi: sent']);
+        expect(result.current.messages).toHaveLength(2);
+        expect(onMessageSent).toHaveBeenCalledTimes(1);
+    });
+});

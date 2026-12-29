@@ -154,6 +154,8 @@ export interface ChatV2Message {
     replyTo?: ChatV2ReplyPreview | null;
     /** Release 1C. Missing when read with the pre-1C fields. */
     reactions?: ChatV2Reaction[];
+    /** The key it was sent with. Null unless I wrote it. Missing on older backends. */
+    sendKey?: string | null;
 }
 
 /** The quoted message, resolved when read. Only `messageId` is set once the original is gone. */
@@ -202,6 +204,8 @@ export interface ChatV2Capabilities {
     doneAt?: boolean;
     /** Staff: signals carry the new values, and `chatV2StaffAlerts` answers what waits and is unread. Missing on older backends. */
     staffAlerts?: boolean;
+    /** Messages carry `sendKey`. Missing on older backends. */
+    messageSendKey?: boolean;
 }
 
 /** Staff: a chat with an unanswered customer message. */
@@ -378,6 +382,11 @@ const REACTION_FIELDS = 'emoji count mine names';
 /** Release 1C (reply and reactions). A backend without it rejects these fields. */
 const MESSAGE_FIELDS_1C = `${MESSAGE_FIELDS} replyTo { messageId available sequence authorName kind body attachmentCount } reactions { ${REACTION_FIELDS} }`;
 
+/** Added to message queries unless the backend is known to lack it (`capabilities.messageSendKey`). */
+export function withSendKeyMessageField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return { name: op.name, query: op.query.replaceAll('sentAt contentFormat', 'sentAt sendKey contentFormat') };
+}
+
 type GetMessagesResult = { chatV2Messages: ChatV2Response<{ items: ChatV2Message[]; nextCursor?: string | null }> };
 type GetMessagesVariables = { input: { audience: ChatV2Audience; conversationId: string; limit?: number; cursor?: string } };
 
@@ -529,6 +538,30 @@ query GetChatV2CapabilitiesDoneAt($input: Input_ChatV2Capabilities!) {
   chatV2Capabilities(input: $input) {
     success message
     result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt }
+  }
+}`);
+
+/** The same with `messageSendKey`. A backend can have it without `staffAlerts`, or the other way round. */
+export const GET_CAPABILITIES_SEND_KEY = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesSendKey', `
+query GetChatV2CapabilitiesSendKey($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt messageSendKey }
+  }
+}`);
+
+/** Staff only: the same with both `staffAlerts` and `messageSendKey`. A backend with only one of them rejects it. */
+export const GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesStaffAlertsSendKey', `
+query GetChatV2CapabilitiesStaffAlertsSendKey($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt staffAlerts messageSendKey }
   }
 }`);
 
@@ -780,7 +813,9 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY,
     GET_CAPABILITIES_STAFF_ALERTS,
+    GET_CAPABILITIES_SEND_KEY,
     GET_CAPABILITIES_DONE_AT,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
@@ -790,6 +825,7 @@ export const CHAT_V2_OPERATIONS = [
     CUSTOMER_INBOX_UPDATES,
     GET_MESSAGES,
     GET_MESSAGES_1C,
+    withSendKeyMessageField(GET_MESSAGES_1C),
     GET_MESSAGES_BY_IDS,
     GET_CAPABILITIES,
     SET_REACTION,

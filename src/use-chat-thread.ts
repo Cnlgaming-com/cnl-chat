@@ -21,6 +21,17 @@ function oldestServerMessage(messages: ChatMessage[]): ChatMessage | undefined {
     return messages.find(message => message.delivery === 'sent');
 }
 
+/** A send of this window that hasn't been confirmed. */
+interface SendJob {
+    /** Sends it, and again on Retry. */
+    run: () => Promise<void>;
+    /** Shown until it is saved. */
+    local: ChatMessage;
+    signal: AbortSignal | undefined;
+    /** The saved message was read from the server, so the send's own answer can't make it fail or count twice. */
+    isSaved: boolean;
+}
+
 function toReplyPreview(message: ChatMessage): ChatReplyPreview {
     return { messageId: message.id, senderName: message.senderName, kind: message.kind, text: message.text };
 }
@@ -38,8 +49,8 @@ export function useChatThread(conversation: ChatConversation) {
     const [state, dispatch] = useReducer(threadReducer, conversation, createThreadState);
     const stateRef = useRef(state);
     const myLastReadRef = useRef({ at: conversation.myLastReadAt, sequence: conversation.myLastReadSequence });
-    /** Re-runnable sends, keyed by client id, so a failed message can be retried. */
-    const jobs = useRef(new Map<string, () => Promise<void>>());
+    /** Unconfirmed sends, keyed by client id, so a failed message can be retried. */
+    const jobs = useRef(new Map<string, SendJob>());
     const blobUrls = useRef(new Set<string>());
     const typingTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
     const lastMarkedRead = useRef<string | undefined>(undefined);
@@ -68,6 +79,56 @@ export function useChatThread(conversation: ChatConversation) {
         };
     }, [transport, conversationId, meId]);
 
+    /** `saved` as it is shown in place of its local copy, whose previews it keeps where it has no URL itself. */
+    const withLocalCopy = useCallback((saved: ChatMessage, local: ChatMessage): ChatMessage => ({
+        ...withLocalPreviews(saved, attachmentsOf(local).map(attachment => attachment.url)),
+        clientId: local.clientId!,
+    }), []);
+
+    /** The send is confirmed by `shown`: it can't run again, and the previews no longer shown are given up. */
+    const finishJob = useCallback((local: ChatMessage, shown: ChatMessage) => {
+        const kept = new Set(attachmentsOf(shown).map(attachment => attachment.url));
+
+        jobs.current.delete(local.clientId!);
+        attachmentsOf(local).forEach(({ url }) => {
+            if (!kept.has(url) && blobUrls.current.delete(url)) {
+                URL.revokeObjectURL(url);
+            }
+        });
+    }, []);
+
+    /**
+     * Shows messages read from the server. One that was sent from here takes the place of its local copy,
+     * also when the answer to its send is late or lost. Then it counts as sent now, once.
+     */
+    const showSaved = useCallback((messages: ChatMessage[], show: (messages: ChatMessage[]) => void) => {
+        const found: Array<{ local: ChatMessage; saved: ChatMessage; shown: ChatMessage }> = [];
+
+        show(messages.map((saved) => {
+            const job = saved.delivery === 'sent' && saved.clientId ? jobs.current.get(saved.clientId) : undefined;
+
+            if (!job || job.signal?.aborted) {
+                return saved;
+            }
+
+            const shown = withLocalCopy(saved, job.local);
+
+            job.isSaved = true;
+            found.push({ local: job.local, saved, shown });
+
+            return shown;
+        }));
+        for (const { local, saved, shown } of found) {
+            finishJob(local, shown);
+            try {
+                sentRef.current.onMessageSent?.(sentRef.current.conversation, saved);
+            }
+            catch {
+                // The host app's own error: the message is saved.
+            }
+        }
+    }, [finishJob, withLocalCopy]);
+
     useEffect(() => {
         let cancelled = false;
 
@@ -80,7 +141,7 @@ export function useChatThread(conversation: ChatConversation) {
 
                 const unreadAnchorId = findFirstUnreadId(messages, meId, myLastReadRef.current.at, myLastReadRef.current.sequence);
 
-                dispatch({ type: 'load-success', messages, hasMore, ...(unreadAnchorId ? { unreadAnchorId } : {}) });
+                showSaved(messages, shown => dispatch({ type: 'load-success', messages: shown, hasMore, ...(unreadAnchorId ? { unreadAnchorId } : {}) }));
             })
             .catch((error: unknown) => {
                 if (!cancelled) {
@@ -93,7 +154,7 @@ export function useChatThread(conversation: ChatConversation) {
         return () => {
             cancelled = true;
         };
-    }, [transport, conversationId, meId, loadAttempt]);
+    }, [transport, conversationId, meId, loadAttempt, showSaved]);
 
     useEffect(() => {
         const timers = typingTimers.current;
@@ -102,7 +163,7 @@ export function useChatThread(conversation: ChatConversation) {
                 case 'message:new':
                 case 'message:updated':
                     if (event.message.conversationId === conversationId) {
-                        dispatch({ type: 'upsert', message: event.message });
+                        showSaved([event.message], shown => shown.forEach(message => dispatch({ type: 'upsert', message })));
                     }
                     break;
                 case 'typing':
@@ -140,7 +201,7 @@ export function useChatThread(conversation: ChatConversation) {
             timers.forEach(clearTimeout);
             timers.clear();
         };
-    }, [transport, conversationId, meId]);
+    }, [transport, conversationId, meId, showSaved]);
 
     useEffect(() => {
         const urls = blobUrls.current;
@@ -169,7 +230,7 @@ export function useChatThread(conversation: ChatConversation) {
             return;
         }
 
-        const job = async () => {
+        const send = async () => {
             dispatch({ type: 'resend', clientId });
             try {
                 const saved = await run(signal);
@@ -177,22 +238,20 @@ export function useChatThread(conversation: ChatConversation) {
                 if (signal?.aborted) {
                     return;
                 }
+                if (job.isSaved) {
+                    dispatch({ type: 'complete', message: saved });
 
-                const local = attachmentsOf(optimistic).map(attachment => attachment.url);
-                const message: ChatMessage = { ...withLocalPreviews(saved, local), clientId };
-                const kept = new Set(attachmentsOf(message).map(attachment => attachment.url));
+                    return;
+                }
+
+                const message = withLocalCopy(saved, optimistic);
 
                 dispatch({ type: 'upsert', message });
-                jobs.current.delete(clientId);
-                local.forEach((url) => {
-                    if (!kept.has(url) && blobUrls.current.delete(url)) {
-                        URL.revokeObjectURL(url);
-                    }
-                });
+                finishJob(optimistic, message);
                 sentRef.current.onMessageSent?.(sentRef.current.conversation, saved);
             }
             catch (error) {
-                if (signal?.aborted) {
+                if (signal?.aborted || job.isSaved) {
                     return;
                 }
 
@@ -202,10 +261,12 @@ export function useChatThread(conversation: ChatConversation) {
             }
         };
 
+        const job: SendJob = { run: send, local: optimistic, signal, isSaved: false };
+
         dispatch({ type: 'upsert', message: optimistic });
         jobs.current.set(clientId, job);
-        void job();
-    }, []);
+        void send();
+    }, [finishJob, withLocalCopy]);
 
     const buildOptimistic = useCallback((draft: Pick<ChatMessage, 'kind' | 'text'> & Partial<ChatMessage>, clientId: string): ChatMessage => ({
         id: clientId,
@@ -344,13 +405,16 @@ export function useChatThread(conversation: ChatConversation) {
     }, [sendAttachment]);
 
     const retrySend = useCallback((clientId: string) => {
-        void jobs.current.get(clientId)?.();
+        void jobs.current.get(clientId)?.run();
     }, []);
 
     const discardFailed = useCallback((clientId: string) => {
         const message = stateRef.current.messages.find(item => item.clientId === clientId);
 
-        jobs.current.delete(clientId);
+        // Saved after all, though not on screen yet.
+        if (!jobs.current.delete(clientId)) {
+            return;
+        }
         dispatch({ type: 'remove', clientId });
         for (const attachment of message ? attachmentsOf(message) : []) {
             if (blobUrls.current.delete(attachment.url)) {
@@ -376,7 +440,7 @@ export function useChatThread(conversation: ChatConversation) {
 
             // Another chat may be open by now: the page isn't one of its own.
             if (opening.current === started) {
-                dispatch({ type: 'older-success', messages: page.messages, hasMore: page.hasMore });
+                showSaved(page.messages, shown => dispatch({ type: 'older-success', messages: shown, hasMore: page.hasMore }));
             }
         }
         catch {
@@ -384,7 +448,7 @@ export function useChatThread(conversation: ChatConversation) {
                 dispatch({ type: 'older-error' });
             }
         }
-    }, [transport, conversationId]);
+    }, [transport, conversationId, showSaved]);
 
     /** Pages back until the message is loaded, so a search hit or quote can scroll to it. Stops when the chat is left. */
     const ensureLoaded = useCallback(async (messageId: string): Promise<boolean> => {
@@ -408,13 +472,13 @@ export function useChatThread(conversation: ChatConversation) {
             if (!started || opening.current !== started) {
                 return false;
             }
-            dispatch({ type: 'older-success', messages: result.messages, hasMore: result.hasMore });
+            showSaved(result.messages, shown => dispatch({ type: 'older-success', messages: shown, hasMore: result.hasMore }));
             messages = result.messages;
             hasMore = result.hasMore;
         }
 
         return false;
-    }, [transport, conversationId]);
+    }, [transport, conversationId, showSaved]);
 
     const editMessage = useCallback(async (messageId: string, text: string) => {
         dispatch({ type: 'upsert', message: await transport.editMessage(conversationId, messageId, text) });

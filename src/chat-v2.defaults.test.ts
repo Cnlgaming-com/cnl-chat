@@ -17,8 +17,8 @@ type RemoteMessage = ReturnType<typeof remoteMessage>;
 const ME = { id: 'user-1', name: 'Linh' };
 const OTHER = { id: 'user-2', name: 'Bao' };
 const AUDIENCES: Audience[] = ['STAFF', 'CUSTOMER'];
-const EVERY_LEVEL: Level[] = [...LEVELS, 'production'];
-const NEWEST = 'staffAlerts';
+const EVERY_LEVEL: Level[] = [...LEVELS, 'sendKeyOnly', 'production'];
+const NEWEST = 'messageSendKey';
 
 const CHAT = 'ORDER-o-7';
 const LINES = ['Bonjour'];
@@ -31,7 +31,7 @@ const INBOX = 'GetChatV2ConversationsWithReceipts';
 const ALERTS = 'GetChatV2StaffAlerts';
 const SEND = 'SendChatV2Message';
 const SAVE = 'SetChatV2CustomerLocale';
-const LOOK = { STAFF: 'GetChatV2CapabilitiesStaffAlerts', CUSTOMER: 'GetChatV2CapabilitiesWelcomeFallback' } as const;
+const LOOK = { STAFF: 'GetChatV2CapabilitiesStaffAlertsSendKey', CUSTOMER: 'GetChatV2CapabilitiesSendKey' } as const;
 
 const busy = () => graphqlError('RETRYABLE_DEPENDENCY', 'busy');
 const silent = () => new Promise<never>(() => undefined);
@@ -140,7 +140,7 @@ function connect(user: typeof ME): Promise<void> {
     const connected = transport.connect(user);
 
     // A timer set while the clock moves runs a millisecond later.
-    void settle().then(() => settle(1));
+    void settle().then(() => settle(1)).catch(() => undefined);
 
     return connected;
 }
@@ -186,11 +186,14 @@ async function drop(field: string) {
 }
 
 /** The names a look asks on a backend of `level`: the newest first, down to the first it knows. */
-function lookAt(level: typeof LEVELS[number], audience: Audience) {
+function lookAt(level: Level, audience: Audience) {
     const newestFirst = [
-        ['staffAlerts', 'StaffAlerts'], ['doneAt', 'DoneAt'], ['welcomeLinesFallback', 'WelcomeFallback'], ['welcomeLines', 'WelcomeLines'], ['customerId', 'CustomerId'],
+        ...(audience === 'STAFF'
+            ? [['messageSendKey', 'StaffAlertsSendKey'], ['staffAlerts', 'StaffAlerts'], ['sendKeyOnly', 'SendKey'], ['doneAt', 'DoneAt']]
+            : [['messageSendKey', 'SendKey']]),
+        ['welcomeLinesFallback', 'WelcomeFallback'], ['welcomeLines', 'WelcomeLines'], ['customerId', 'CustomerId'],
         ['inboxOrderSearch', 'OrderSearch'], ['followerNames', 'Followers'], ['1D', 'Full'], ['1C', ''],
-    ].slice(audience === 'STAFF' ? 0 : 2);
+    ];
     const known = newestFirst.findIndex(([name]) => name === level);
 
     return newestFirst.slice(0, known < 0 ? undefined : known + 1).map(([, suffix]) => `GetChatV2Capabilities${suffix}`);
@@ -280,7 +283,7 @@ describe('C2 the backend in production today', () => {
     it('staff: one rejected snapshot, one look, then everything but alerts and the welcome lines', async () => {
         await start('STAFF', 'production');
 
-        expect(rejected()).toEqual([ALERTS, LOOK.STAFF]);
+        expect(rejected()).toEqual([ALERTS, ...lookAt('doneAt', 'STAFF').slice(0, -1)]);
         expect(backend.looks).toEqual(lookAt('doneAt', 'STAFF'));
         const [list, ...more] = backend.calls.filter(call => call.operationName === INBOX);
 
@@ -315,8 +318,8 @@ describe('C2 the backend in production today', () => {
     it('customer: one rejected language save, one look, then no save ever again', async () => {
         await start('CUSTOMER', 'production');
 
-        expect(rejected()).toEqual([SAVE]);
-        expect(backend.looks).toEqual([LOOK.CUSTOMER]);
+        expect(rejected()).toEqual([SAVE, LOOK.CUSTOMER]);
+        expect(backend.looks).toEqual(lookAt('welcomeLinesFallback', 'CUSTOMER'));
         forget();
 
         const leave = await show();
@@ -392,7 +395,7 @@ describe('C3 several requests rejected at the same time', () => {
 describe.each(EVERY_LEVEL)('C4 a backend of level %s ends up as after a look at the start', (level) => {
     const has = (name: typeof LEVELS[number]) => (level === 'production'
         ? !name.startsWith('welcomeLines')
-        : LEVELS.indexOf(name) <= LEVELS.indexOf(level));
+        : LEVELS.indexOf(name) <= LEVELS.indexOf(level === 'sendKeyOnly' ? 'doneAt' : level));
     /** What only the levels from `name` on tell. */
     const from = <T>(name: typeof LEVELS[number], value: T) => (has(name) ? value : undefined);
 
@@ -461,9 +464,11 @@ describe.each(EVERY_LEVEL)('C4 a backend of level %s ends up as after a look at 
         expect(live('chatV2Inbox')).toHaveLength(1);
         expect(live('chatV2Inbox')[0]?.payload.query.includes('customerId')).toBe(has('welcomeLinesFallback'));
         expectCommon();
-        // All of it was learned while connecting.
-        expect(rejected()).toEqual([]);
-        expect(backend.looks).toEqual([]);
+        // All of it was learned while connecting, but for the send key, which only the messages have.
+        const looks = level === 'staffAlerts' ? lookAt(level, 'STAFF') : [];
+
+        expect(rejected()).toEqual(level === 'staffAlerts' ? ['GetChatV2MessagesWithReactions', ...looks.slice(0, -1)] : []);
+        expect(backend.looks).toEqual(looks);
     });
 
     it('customer', async () => {
@@ -485,9 +490,13 @@ describe.each(EVERY_LEVEL)('C4 a backend of level %s ends up as after a look at 
 
         expect(savedLocales()).toEqual(has('welcomeLines') ? [{ conversationId: 'conv-7', locale: 'fr' }] : []);
         expectCommon();
-        expect(backend.looks).toEqual([]);
+        // Learned while connecting where something was rejected then. Otherwise by the first messages.
+        const looks = level === 'welcomeLines' || level === 'welcomeLinesFallback' ? lookAt(level, 'CUSTOMER')
+            : level === 'doneAt' || level === 'staffAlerts' ? lookAt('welcomeLinesFallback', 'CUSTOMER') : [];
+
+        expect(backend.looks).toEqual(looks);
         // R8: at `welcomeLines` a save without a chat is refused for its variables, which tells nothing.
-        expect(rejected().filter(name => level !== 'welcomeLines' || name !== SAVE)).toEqual([]);
+        expect(rejected().filter(name => level !== 'welcomeLines' || name !== SAVE)).toEqual(looks.length > 0 ? ['GetChatV2MessagesWithReactions', ...looks.slice(0, -1)] : []);
     });
 });
 
@@ -898,7 +907,7 @@ describe('R9 a change that is not understood, and a look that fails', () => {
         backend.failLook = undefined;
         transport.setLocale('ja');
         await settle();
-        expect(backend.looks).toEqual([LOOK.CUSTOMER]);
+        expect(backend.looks).toEqual(lookAt('welcomeLinesFallback', 'CUSTOMER'));
         forget();
         transport.setLocale('ko');
         await settle(3_600_000);
@@ -927,7 +936,7 @@ describe('R9 a change that is not understood, and a look that fails', () => {
         await settle();
 
         expect(names(backend.calls)[0]).toBe(LOOK.CUSTOMER);
-        expect(rejected()).toEqual([]);
+        expect(rejected()).toEqual([LOOK.CUSTOMER]);
         expectEverythingOn();
     });
 });
@@ -1798,5 +1807,97 @@ describe('staff alerts are on from the start', () => {
         await hint('chatV2Inbox', 'INBOX');
 
         expect(alerts().waiting.size).toBe(1);
+    });
+});
+
+/** Cases A6, C6 and C7 of the 0.7.24 plan. */
+describe('messages are read with their send key', () => {
+    const history = () => backend.answered.filter(call => call.operationName === 'GetChatV2MessagesWithReactions').at(-1);
+    const mine = (sendKey: string, extra: Record<string, unknown> = {}) => remoteMessage('m2', 's2', { kind: 'CUSTOMER', authorId: ME.id, sendKey, ...extra });
+
+    it.each([
+        ['doneAt', false, false],
+        ['staffAlerts', true, false],
+        ['sendKeyOnly', false, true],
+        ['messageSendKey', true, true],
+    ] as const)('A6 staff on %s: alerts %s and send key %s are told apart by one look', async (level, hasAlerts, hasKey) => {
+        create('STAFF', level);
+        // Something is rejected on each of them, so each is asked what it has.
+        backend.on(ALERTS, () => (backend.count(ALERTS) === 1 ? notUnderstood() : backend.staffAlerts()));
+        await connect(ME);
+        await settle();
+        await show();
+
+        expect(backend.looks).toEqual(lookAt(level, 'STAFF'));
+        expect(transport.staffAlerts!.getSnapshot().status).toBe(hasAlerts ? 'ready' : 'off');
+        expect(history()?.query?.includes('sendKey')).toBe(hasKey);
+        expect(live('chatV2Inbox')[0]?.payload.query.includes('withNotices')).toBe(hasAlerts);
+        expect(transport.capabilities).toMatchObject({ reply: true, reactions: true, conversationSearch: true });
+    });
+
+    it.each([['sendKeyOnly'], ['messageSendKey']] as const)('A6 a customer on %s asks nothing', async (level) => {
+        await start('CUSTOMER', level);
+        await show();
+
+        expect(history()?.query).toContain('sendKey');
+        expect(backend.looks).toEqual([]);
+        expect(rejected()).toEqual([]);
+    });
+
+    it('gives my message back its client id, also when the key had to differ from it', async () => {
+        await start('CUSTOMER', NEWEST);
+        await show();
+        await transport.sendMessage(text('my id/1'));
+        const { sendKey } = backend.last(SEND).variables.input!;
+
+        expect(sendKey).toBe('my_id_1');
+        messages = [mine(String(sendKey)), remoteMessage('m3', 's3', { sendKey: null })];
+
+        expect((await transport.listMessages(CHAT)).messages.map(({ id, clientId }) => [id, clientId])).toEqual([['m2', 'my id/1'], ['m3', undefined]]);
+    });
+
+    it('C6 matches nothing the previous user sent, and still what the same user sent before a reconnect', async () => {
+        const read = async () => (await transport.listMessages(CHAT)).messages[0];
+
+        await start('CUSTOMER', NEWEST);
+        await show();
+        backend.on(SEND, busy);
+        await reasonOf(transport.sendMessage(text('c1')));
+        messages = [mine('c1')];
+        transport.disconnect();
+        await connect(ME);
+        await transport.openConversation({ orderId: 'o-7' });
+        expect((await read())?.clientId).toBe('c1');
+
+        await connect(OTHER);
+        messages = [mine('c1', { authorId: OTHER.id })];
+        await transport.openConversation({ orderId: 'o-7' });
+        const other = await read();
+
+        expect(other).toMatchObject({ id: 'm2', senderId: OTHER.id });
+        expect(other).not.toHaveProperty('clientId');
+    });
+
+    it('C7 turns on with a later look on a backend that has it by then', async () => {
+        await start('CUSTOMER', 'doneAt');
+        await show();
+        await hint('chatV2Updates', 'LISTENER_READY');
+        expect(history()?.query).not.toContain('sendKey');
+        backend.setLevel(NEWEST);
+        await drop('chatV2Updates');
+        await hint('chatV2Updates', 'LISTENER_READY');
+
+        expect(history()?.query).toContain('sendKey');
+    });
+
+    it('C7 a chat still loads when the look after the rejected key is busy', async () => {
+        await start('CUSTOMER', NEWEST);
+        backend.setLevel('doneAt');
+        backend.failLook = busy;
+        await transport.openConversation({ orderId: 'o-7' });
+        const reads = await Promise.all([transport.listMessages(CHAT), transport.listMessages(CHAT)]);
+
+        expect(reads.map(({ messages: [message] }) => message?.id)).toEqual(['m1', 'm1']);
+        expect(transport.capabilities).toMatchObject({ reply: true, reactions: true });
     });
 });

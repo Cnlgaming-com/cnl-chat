@@ -17,6 +17,8 @@ const ME = { id: 'agent-1', name: 'Linh' };
 const START = Date.parse('2026-12-27T03:00:00.000Z');
 const LIST = 'GetChatV2ConversationsWithReceipts';
 const ALERTS = 'GetChatV2StaffAlerts';
+/** The first question about what the backend supports. */
+const LOOK = 'GetChatV2CapabilitiesStaffAlertsSendKey';
 const FLAGS = {
     reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: true,
     followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true, welcomeLinesFallback: true,
@@ -186,8 +188,11 @@ class FakeBackend {
 
     private defaultAnswer({ name, input }: Call): unknown {
         switch (name) {
-            case 'GetChatV2CapabilitiesStaffAlerts':
+            case LOOK:
                 return this.staffAlerts === 'unknown' ? failed('GRAPHQL_VALIDATION_FAILED') : ok('chatV2Capabilities', { ...FLAGS, staffAlerts: this.staffAlerts });
+            case 'GetChatV2CapabilitiesStaffAlerts':
+            case 'GetChatV2CapabilitiesSendKey':
+                return failed('GRAPHQL_VALIDATION_FAILED');
             case 'GetChatV2CapabilitiesDoneAt':
                 return this.staffAlerts === 'unknown' ? failed('GRAPHQL_VALIDATION_FAILED') : ok('chatV2Capabilities', FLAGS);
             case 'GetChatV2CapabilitiesWelcomeFallback':
@@ -508,7 +513,7 @@ describe('ChatV2Transport with staffAlerts', () => {
             expect(store().status).toBe('off');
             expect(transport.capabilities.staffAlerts).toBe(false);
             expect(backend.calls.find(call => call.name === LIST)!.input).toEqual({ audience: 'STAFF', filter: 'ALL', limit: 50 });
-            expect(backend.calls.some(call => !['GetChatV2CapabilitiesStaffAlerts', ALERTS].includes(call.name) && /agentUnread|revision|withNotices|staffAlerts/.test(call.query))).toBe(false);
+            expect(backend.calls.some(call => call.name !== ALERTS && !call.name.startsWith('GetChatV2Capabilities') && /agentUnread|revision|withNotices|staffAlerts/.test(call.query))).toBe(false);
             expect(ws.inbox.query).toContain('ChatV2InboxUpdatesWithCustomer');
 
             backend.calls.length = 0;
@@ -570,11 +575,11 @@ describe('ChatV2Transport with staffAlerts', () => {
             });
             await start();
             expect(store()).toMatchObject({ status: 'ready' });
-            backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('RETRYABLE_DEPENDENCY'));
+            backend.override.set(LOOK, () => failed('RETRYABLE_DEPENDENCY'));
             backend.calls.length = 0;
             ws.send({ kind: 'LISTENER_READY' });
             await settle();
-            expect(backend.names).toContain('GetChatV2CapabilitiesStaffAlerts');
+            expect(backend.names).toContain(LOOK);
 
             expect(store()).toMatchObject({ status: 'ready' });
             expect(store().waiting.size).toBe(1);
@@ -656,7 +661,7 @@ describe('ChatV2Transport with staffAlerts', () => {
 
         it.each([
             ['the first answer says so', true, [ALERTS]],
-            ['a backend that lacks the newest field says so', 'unknown', [ALERTS, 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesDoneAt']],
+            ['a backend that lacks the newest field says so', 'unknown', [ALERTS, LOOK, 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt']],
         ] as const)('asks nothing more on connect when %s', async (_name, staffAlerts, asked) => {
             backend.staffAlerts = staffAlerts;
             backend.override.set(asked.at(-1)!, () => failed('UNAUTHENTICATED'));
@@ -669,11 +674,11 @@ describe('ChatV2Transport with staffAlerts', () => {
 
         it('goes on without alerts when they are rejected and the question after it fails for a passing reason', async () => {
             backend.staffAlerts = 'unknown';
-            backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('RETRYABLE_DEPENDENCY'));
+            backend.override.set(LOOK, () => failed('RETRYABLE_DEPENDENCY'));
             backend.override.set('GetChatV2Conversations', () => ok('chatV2Conversations', { items: [], nextCursor: null }));
             await connect(ME);
 
-            expect(backend.names).toEqual([ALERTS, ...Array.from({ length: 3 }, () => 'GetChatV2CapabilitiesStaffAlerts'), 'GetChatV2Conversations']);
+            expect(backend.names).toEqual([ALERTS, ...Array.from({ length: 3 }, () => LOOK), 'GetChatV2Conversations']);
             expect(store().status).toBe('off');
         });
 
@@ -745,7 +750,7 @@ describe('ChatV2Transport with staffAlerts', () => {
         });
 
         it('says so when the session is over before the page opens', async () => {
-            backend.override.set('GetChatV2CapabilitiesStaffAlerts', () => failed('UNAUTHENTICATED'));
+            backend.override.set(LOOK, () => failed('UNAUTHENTICATED'));
             backend.override.set('GetChatV2CapabilitiesWelcomeFallback', () => failed('UNAUTHENTICATED'));
             backend.override.set('GetChatV2CapabilitiesWelcomeLines', () => failed('UNAUTHENTICATED'));
             backend.override.set(LIST, () => failed('UNAUTHENTICATED'));

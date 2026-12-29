@@ -71,13 +71,21 @@ export const LEVELS = [
     'welcomeLinesFallback',
     'doneAt',
     'staffAlerts',
+    'messageSendKey',
 ] as const;
 type ReleasedLevel = typeof LEVELS[number];
-/** `production`: `chatV2Capabilities` has every field, but the welcome lines themselves aren't there. */
-export type Level = ReleasedLevel | 'production';
+/**
+ * `production`: `chatV2Capabilities` has every field up to `doneAt`, but the welcome lines themselves aren't
+ * there. `sendKeyOnly`: everything but staff alerts, which are released apart from the send key.
+ */
+export type Level = ReleasedLevel | 'production' | 'sendKeyOnly';
+
+/** The newest level that this one has everything of. */
+const baseOf = (level: Level): ReleasedLevel => (level === 'production' || level === 'sendKeyOnly' ? 'doneAt' : level);
+const hasSendKey = (level: Level) => level === 'messageSendKey' || level === 'sendKeyOnly';
 
 /** The capability query that came with each level, and the field a backend before it rejects. */
-const PROBES: Array<{ level: ReleasedLevel; name: string; field: string; type: string }> = [
+const PROBES: Array<{ level: Exclude<Level, 'production'>; name: string; field: string; type: string }> = [
     { level: '1C', name: 'GetChatV2Capabilities', field: 'chatV2Capabilities', type: 'Query' },
     ...([
         ['1D', 'Full', 'staffStart'],
@@ -87,15 +95,17 @@ const PROBES: Array<{ level: ReleasedLevel; name: string; field: string; type: s
         ['welcomeLines', 'WelcomeLines', 'welcomeLines'],
         ['welcomeLinesFallback', 'WelcomeFallback', 'welcomeLinesFallback'],
         ['doneAt', 'DoneAt', 'doneAt'],
+        ['sendKeyOnly', 'SendKey', 'messageSendKey'],
         ['staffAlerts', 'StaffAlerts', 'staffAlerts'],
+        ['messageSendKey', 'StaffAlertsSendKey', 'staffAlerts'],
     ] as const).map(([level, suffix, field]) => ({ level, name: `GetChatV2Capabilities${suffix}`, field, type: 'T_ChatV2Capabilities' })),
 ];
 
 export const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
 /** The answer of a backend at `level` to its own capability query. */
-function capabilitiesOf(level: ReleasedLevel, isProduction: boolean) {
-    const added = (name: ReleasedLevel, fields: Record<string, unknown>) => (LEVELS.indexOf(name) <= LEVELS.indexOf(level) ? fields : {});
+function capabilitiesOf(level: Level, isProduction: boolean) {
+    const added = (name: ReleasedLevel, fields: Record<string, unknown>) => (LEVELS.indexOf(name) <= LEVELS.indexOf(baseOf(level)) ? fields : {});
 
     return {
         reply: true,
@@ -109,12 +119,13 @@ function capabilitiesOf(level: ReleasedLevel, isProduction: boolean) {
         ...added('welcomeLinesFallback', { welcomeLinesFallback: !isProduction }),
         ...added('doneAt', { doneAt: true }),
         ...added('staffAlerts', { staffAlerts: true }),
+        ...(hasSendKey(level) ? { messageSendKey: true } : {}),
     };
 }
 
 /** The part of the backend's schema this package uses, as it was at `level`. */
 function schemaOf(level: Level): GraphQLSchema {
-    const rank = LEVELS.indexOf(level === 'production' ? 'doneAt' : level);
+    const rank = LEVELS.indexOf(baseOf(level));
     const flag = (name: ReleasedLevel, sdl: string) => (rank >= LEVELS.indexOf(name) ? sdl : '');
     /** The welcome lines: production has only their capability flags. */
     const welcome = (name: ReleasedLevel, sdl: string) => (level === 'production' ? '' : flag(name, sdl));
@@ -155,6 +166,7 @@ type T_ChatV2Message {
   id: String! authorId: String! authorName: String kind: String! sequence: String! sentAt: String! contentFormat: String! body: String!
   attachments: [T_ChatV2Attachment!]!
   ${flag('1C', 'replyTo: T_ChatV2ReplyPreview reactions: [T_ChatV2Reaction!]!')}
+  ${hasSendKey(level) ? 'sendKey: String' : ''}
 }
 type T_ChatV2MessagePage { items: [T_ChatV2Message!]! nextCursor: String }
 type T_ChatV2Send { kind: String! conversationId: String! messageId: String! sequence: String! sentAt: String! }
@@ -211,6 +223,7 @@ type T_ChatV2Capabilities {
   ${flag('welcomeLinesFallback', 'welcomeLinesFallback: Boolean!')}
   ${flag('doneAt', 'doneAt: Boolean!')}
   ${flag('staffAlerts', 'staffAlerts: Boolean!')}
+  ${hasSendKey(level) ? 'messageSendKey: Boolean!' : ''}
 }
 input Input_ChatV2Capabilities { audience: E_ChatV2Audience! }
 input Input_ChatV2MessagesByIds { audience: E_ChatV2Audience! conversationId: String! ids: [String!]! }
@@ -364,14 +377,12 @@ export class FakeBackend {
 
     /** Becomes a backend of `level`, also while a transport uses it (a deploy or a rollback). */
     setLevel(level: Level) {
-        const released = level === 'production' ? 'doneAt' : level;
-
         this.isProduction = level === 'production';
         PROBES.forEach((probe) => {
-            const isKnown = LEVELS.indexOf(probe.level) <= LEVELS.indexOf(released);
+            const isKnown = LEVELS.indexOf(baseOf(probe.level)) <= LEVELS.indexOf(baseOf(level)) && (!hasSendKey(probe.level) || hasSendKey(level));
 
             this.on(probe.name, () => (isKnown
-                ? ok('chatV2Capabilities', { ...capabilitiesOf(probe.level, level === 'production'), ...(probe.level === 'staffAlerts' ? { staffAlerts: this.hasAlertsOn } : {}) })
+                ? ok('chatV2Capabilities', { ...capabilitiesOf(probe.level, level === 'production'), ...(['staffAlerts', 'messageSendKey'].includes(probe.level) ? { staffAlerts: this.hasAlertsOn } : {}) })
                 : graphqlError('GRAPHQL_VALIDATION_FAILED', `Cannot query field "${probe.field}" on type "${probe.type}".`)));
         });
     }
