@@ -6,7 +6,7 @@ export class ChatTransportError extends Error {
     /** Seconds the server asked to wait (`Retry-After`). */
     retryAfter?: number;
     /** For `temporary`: the server said that it did nothing, so a message was not saved. Unset when that isn't known. */
-    readonly isRefused?: boolean;
+    isRefused?: boolean;
 
     constructor(reason: ChatFailureReason, message?: string) {
         super(message ?? reason);

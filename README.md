@@ -111,9 +111,12 @@ and unread badges, or opening an old chat looks like a new message.
 
 ### Staff alerts
 
-On a backend that advertises `staffAlerts`, use `transport.staffAlerts` for the ring, toast and badge
-instead of watching conversations. The inbox then loads 20 rows, its signals change rows in place
-without a request, and one snapshot about every two minutes finds what a lost signal missed.
+On a backend with `staffAlerts` switched on, use `transport.staffAlerts` for the ring, toast and badge
+instead of watching conversations. Alerts are on from the start: the first snapshot also asks for the
+server's switch, and `connect` waits for it. With the switch off, or on a backend without alerts, `status` is
+`off` and the inbox works without them; the transport looks again after each reconnect. With alerts the
+inbox loads 20 rows, its signals change rows in place without a request, and one snapshot about every two
+minutes finds what a lost signal missed.
 
 | `StaffAlertStore` | |
 | :-- | :-- |
@@ -122,8 +125,9 @@ without a request, and one snapshot about every two minutes finds what a lost si
 | `onArrival(listener)` | New customer messages, as one list per signal or snapshot (never empty) with one item per chat: `kind`, `conversationId`, `customerName`, `preview`, `unreadCount`, `toast`, `chime` |
 | `refresh()` | Takes a snapshot now, unless the server asked to wait |
 
-`status` is `off` when the backend lacks the capability (keep the old alerts then), `loading` until the
-first snapshot, and `signedOut` when the session is over: chat requests stop until the next `connect`.
+`status` is `off` when the backend lacks the capability, has it switched off or can't answer for it (keep the
+old alerts then), `loading` until the first snapshot, and `signedOut` when the session is over: chat
+requests stop until the next `connect`.
 It is also `signedOut` when the backend answers for another agent (`viewerId`), because someone else
 signed in with the same browser: check who is signed in then. `waitingSince` is server time; compare it
 with `Date.now() + clockOffsetMs`. Arrivals also come for the chat the agent is looking at: leave those
@@ -196,13 +200,15 @@ what the backend supports. It works with an older backend too:
   form the backend knows. So the first use of a missing feature costs one rejected request and one look,
   shared by all requests rejected together. On an old backend a look is a few queries, from the newest down.
 - A feature the backend knows but answers `false` for is only turned off by a look. If nothing is
-  rejected, there is no look and the feature stays on. An emoji list other than the one above is also
+  rejected, there is no look and the feature stays on. Only the switch for [staff alerts](#staff-alerts) is
+  read each time, with the snapshot itself. An emoji list other than the one above is also
   only learned that way.
 - On a backend known to lack something, the transport looks again when a dropped connection is back or
   the same user connects again. Another user starts with everything on.
-- When the look itself fails (no answer, a busy backend), what is known stays. Only a chat that can't
-  start without an answer goes on with text and images only. The transport looks again up to three times
-  over about a minute, and on every reconnect, and turns the rest on then.
+- When the look itself fails (no answer, a busy backend), what is known stays, except that messages are
+  read without their send key when that was rejected. Only a chat that can't start without an answer goes
+  on with text and images only. The transport looks again up to three times over about a minute, and on
+  every reconnect, and turns the rest on then.
 - During a deploy, servers of two versions can answer. Loading that is rejected again after a look is
   tried up to three times, with one look for each try at most; a change (a message, Done) is not. A live
   subscription that is still not understood goes on alone with fewer fields, and gets the rest after a
@@ -210,7 +216,13 @@ what the backend supports. It works with an older backend too:
 
 Each try of a chat request fails after 30 seconds without an answer, and loading is tried up to three
 times. A message that got no answer is sent once more with the same key (10 seconds at most), so one that
-was saved shows as sent.
+was saved shows as sent. If that answer gets lost too, it shows as not sent, with Retry. On a backend with
+`messageSendKey` my own messages come with their key, so the saved message takes the place of the "Not sent"
+one as soon as the chat reads it. Until then Retry is safe too: it never saves the message twice.
+
+A custom transport gets the same by setting `clientId` on a message it reads that was sent from here. When a
+send fails as `temporary` but the server did nothing, set `isRefused` on the `ChatTransportError`: photos
+removed from the composer are then forgotten. Without it the message is taken as one that may be saved.
 
 - **Reply** sends `replyToMessageId`. A removed original shows "Original message unavailable"; an
   image-only one shows "Photo" (or "Photo × n").
