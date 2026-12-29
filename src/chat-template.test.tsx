@@ -106,6 +106,29 @@ describe('message templates', () => {
         expect(box.value).toBe('Contact our Discord: cnl.pathofexile.');
     });
 
+    it('opens for a shortcut that a Vietnamese keyboard gave an accent', async () => {
+        const { box, send } = await open();
+
+        type(box, 'Hi /thánk');
+        expect(shortcuts()).toEqual(['/thanks']);
+        fireEvent.keyDown(box, { key: 'Enter' });
+        await waitFor(() => expect(box.value).toBe('Hi Thank you!'));
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it('does not open again for a text that ends in a shortcut', async () => {
+        const { box, send } = await open({ templates: [...TEMPLATES, { id: '4', shortcut: 'more', texts: [{ language: 'en', text: 'More: /sell' }] }] });
+
+        type(box, '/more');
+        fireEvent.keyDown(box, { key: 'Enter' });
+        await waitFor(() => expect(box.value).toBe('More: /sell'));
+        fireEvent.select(box);
+        expect(screen.queryByRole('listbox')).toBeNull();
+        fireEvent.keyDown(box, { key: 'Enter' });
+        await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+        expect(send.mock.calls[0]!.some(argument => JSON.stringify(argument).includes('More: /sell'))).toBe(true);
+    });
+
     it('takes back a waiting pick when the agent types on', async () => {
         let answer!: (language: string) => void;
         const { box } = await open({ getTemplateLanguage: () => new Promise<string>((resolve) => {
@@ -174,6 +197,9 @@ describe('message templates', () => {
         expect(shortcuts()).toEqual(['/thanks']);
         fireEvent.blur(box);
         expect(screen.queryByRole('listbox')).toBeNull();
+        // Back from another window.
+        fireEvent.focus(box);
+        expect(shortcuts()).toEqual(['/thanks']);
         expect(send).not.toHaveBeenCalled();
     });
 

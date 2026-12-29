@@ -412,6 +412,8 @@ export function ChatComposer({
                 handleChange(event.target.value);
             }}
             onSelect={event => templates.handleCaret(event.currentTarget)}
+            // Coming back from another window: no other event says where the caret is.
+            onFocus={event => templates.handleCaret(event.currentTarget)}
             onBlur={templates.handleBlur}
             onKeyDown={(event) => {
                 if (templates.handleKeyDown(event)) {

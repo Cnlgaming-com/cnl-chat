@@ -38,6 +38,25 @@ it('lists shortcuts that start with the query first, then those that contain it'
     expect(filterTemplates(templates, 'nope')).toEqual([]);
 });
 
+it.each([
+    ['thánk', 'thanks'],
+    ['rèund', 'refund'],
+    ['dícord', 'discord'],
+    ['ìno', 'info'],
+    ['ađ', 'add'],
+    ['frê', 'free'],
+    ['ưait', 'wait'],
+    ['DÍC', 'discord'],
+    // The accent as a character of its own, as some keyboards write it.
+    ['tha\u0301nk', 'thanks'],
+])('finds what a Vietnamese keyboard makes of a shortcut: %j is %j', (query, shortcut) => {
+    expect(filterTemplates([template('bye'), template(shortcut)], query).map(found => found.shortcut)).toEqual([shortcut]);
+});
+
+it.each(['ánkth', 'привет', '\u0301', 'sl'])('finds nothing for %j', (query) => {
+    expect(filterTemplates([template('thanks'), template('sell')], query)).toEqual([]);
+});
+
 it('takes the customer\'s language, then English, then any', () => {
     const both = template('sell', [{ language: 'br', text: 'Oi' }, { language: 'en', text: 'Hi' }]);
 

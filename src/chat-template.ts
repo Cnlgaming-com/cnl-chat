@@ -41,10 +41,45 @@ export function findTemplateToken(value: string, caret: number): ChatTemplateTok
     return rest.includes('/') ? null : { start: caret - query.length - 1, query };
 }
 
+/**
+ * Whether a Vietnamese keyboard can have made this query out of the shortcut. It turns some letters into
+ * accents: "/thanks" becomes "/thánk", "/refund" "/rèund" and "/add" "/ađ". The letters that are left stand in
+ * the shortcut in the same order.
+ */
+function isAccentedForm(query: string, shortcut: string): boolean {
+    let from = 0;
+    let letters = 0;
+
+    for (const letter of query.normalize('NFC')) {
+        const decomposed = letter.normalize('NFD');
+
+        if (/^\p{M}/u.test(decomposed)) {
+            continue;
+        }
+
+        // The horn of "ư" is a typed "w", which alone gives "ư" too.
+        const allowed = decomposed.startsWith('u\u031B') ? 'uw' : letter === 'đ' ? 'd' : decomposed[0]!;
+
+        while (from < shortcut.length && !allowed.includes(shortcut[from]!)) {
+            from += 1;
+        }
+        if (from === shortcut.length) {
+            return false;
+        }
+        from += 1;
+        letters += 1;
+    }
+
+    return letters > 0;
+}
+
 /** Shortcuts that start with the query, then those that contain it. Keeps the given order otherwise. */
 export function filterTemplates(templates: readonly ChatTemplate[], query: string): ChatTemplate[] {
     const search = query.toLowerCase();
-    const matches = templates.filter(({ shortcut, texts }) => texts.length > 0 && shortcut.toLowerCase().includes(search));
+    // Plain letters mean what they say, so "/sl" doesn't list "/sell".
+    const isAccented = /[^\p{ASCII}]/u.test(search);
+    const isMatch = (shortcut: string) => shortcut.includes(search) || (isAccented && isAccentedForm(search, shortcut));
+    const matches = templates.filter(({ shortcut, texts }) => texts.length > 0 && isMatch(shortcut.toLowerCase()));
     const isPrefix = ({ shortcut }: ChatTemplate) => shortcut.toLowerCase().startsWith(search);
 
     return [...matches.filter(isPrefix), ...matches.filter(template => !isPrefix(template))];

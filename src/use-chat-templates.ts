@@ -114,6 +114,12 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
 
             return;
         }
+
+        // A text that ends in a word like "/sell" must not open the list again: the next Enter is for sending.
+        const nextStart = findTemplateToken(next.value, next.caret)?.start ?? null;
+
+        setLastStart(nextStart);
+        setDismissedAt(nextStart);
         setCaret(next.caret);
         onInsert(next.value, next.caret);
     };
