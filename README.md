@@ -181,8 +181,8 @@ Each conversation carries its backend id (`remoteId`), `orderId`, `done` and `ma
 
 With `templates`, an agent who types `/` at the start of a message or after a space gets the shortcuts in a
 list above the message box. Typing on narrows it. Tab, Enter or a click puts the template's text in place of
-the shortcut and keeps the rest of the message; the arrow keys choose and Escape closes. Nothing is sent until
-the agent sends it. The chat lists everything in `templates`, so leave inactive ones out.
+the shortcut and keeps the rest of the message, also text that follows without a space; the arrow keys choose
+and Escape closes. Nothing is sent until the agent sends it: holding Enter down doesn't. The chat lists everything in `templates`, so leave inactive ones out.
 
 The text is the one in the language `getTemplateLanguage` answers with, which the chat asks each time the list
 opens. Without a text in that language, without an answer in 3 seconds or after an error it is the `en` text,

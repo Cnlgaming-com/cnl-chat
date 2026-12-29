@@ -12,6 +12,9 @@ import { CHAT_MAX_TEXT_LENGTH } from './chat.util.ts';
 /** An agent waits no longer than this for the customer's language, then gets English. */
 const LANGUAGE_TIMEOUT_MS = 3000;
 
+/** An Enter pressed this soon after a late insert was meant for the list, not for sending. */
+const LATE_INSERT_GUARD_MS = 600;
+
 const NO_TEMPLATES: ChatTemplate[] = [];
 
 interface ChatTemplatesParams {
@@ -36,6 +39,7 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
     const [answer, setAnswer] = useState<{ conversationId: string; language: string | undefined } | null>(null);
     /** Picked before the language was known. */
     const [pickedId, setPickedId] = useState<string | null>(null);
+    const lateInsertAt = useRef(0);
 
     const token = isStaff && isFocused && !isLocked ? findTemplateToken(value, Math.min(caret, value.length)) : null;
     const tokenStart = token?.start ?? null;
@@ -52,6 +56,14 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
         setLastStart(tokenStart);
         setDismissedAt(null);
         setActiveId(null);
+    }
+
+    // Typing on, or moving the caret, takes back a pick that still waits.
+    const tokenKey = token && `${token.start} ${token.query}`;
+    const [lastKey, setLastKey] = useState(tokenKey);
+
+    if (lastKey !== tokenKey) {
+        setLastKey(tokenKey);
         setPickedId(null);
     }
 
@@ -94,7 +106,7 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
             return;
         }
 
-        const next = insertTemplate(value, token, text);
+        const next = insertTemplate(value, token, template.shortcut, text);
 
         if (next.value.length > CHAT_MAX_TEXT_LENGTH) {
             setDismissedAt(token.start);
@@ -120,12 +132,18 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
     useEffect(() => {
         if (picked) {
             setPickedId(null); // eslint-disable-line react-hooks/set-state-in-effect
+            lateInsertAt.current = Date.now();
             insert(picked);
         }
     });
 
     /** Returns whether the key was the list's, so the message box leaves it alone. */
     const handleKeyDown = (event: React.KeyboardEvent): boolean => {
+        if (event.key === 'Enter' && !event.shiftKey && Date.now() - lateInsertAt.current < LATE_INSERT_GUARD_MS) {
+            event.preventDefault();
+
+            return true;
+        }
         if (!isOpen || event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
             return false;
         }

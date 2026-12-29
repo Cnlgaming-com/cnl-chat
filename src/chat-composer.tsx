@@ -419,7 +419,10 @@ export function ChatComposer({
                 }
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                     event.preventDefault();
-                    submit();
+                    // A key held down repeats: the press that picked a template must not send it too.
+                    if (!event.repeat) {
+                        submit();
+                    }
                 }
                 else if (event.key === 'Escape' && banner) {
                     event.stopPropagation();

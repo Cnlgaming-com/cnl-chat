@@ -6,12 +6,12 @@ const template = (shortcut: string, texts = [{ language: 'en', text: shortcut }]
 
 describe('findTemplateToken', () => {
     it.each([
-        ['/', 1, { start: 0, end: 1, query: '' }],
-        ['/se', 3, { start: 0, end: 3, query: 'se' }],
-        ['Hi /se', 6, { start: 3, end: 6, query: 'se' }],
-        ['Hi\n/se', 6, { start: 3, end: 6, query: 'se' }],
-        // The caret is inside the word: the whole word goes.
-        ['Hi /sell now', 6, { start: 3, end: 8, query: 'se' }],
+        ['/', 1, { start: 0, query: '' }],
+        ['/se', 3, { start: 0, query: 'se' }],
+        ['Hi /se', 6, { start: 3, query: 'se' }],
+        ['Hi\n/se', 6, { start: 3, query: 'se' }],
+        // The caret is inside the word.
+        ['Hi /sell now', 6, { start: 3, query: 'se' }],
     ])('finds the shortcut in %j at %i', (value, caret, token) => {
         expect(findTemplateToken(value, caret)).toEqual(token);
     });
@@ -48,6 +48,16 @@ it('takes the customer\'s language, then English, then any', () => {
     expect(pickTemplateText(template('x', []), 'fr')).toBeUndefined();
 });
 
-it('replaces only the shortcut', () => {
-    expect(insertTemplate('Hi /sell now', { start: 3, end: 8 }, 'Join us.')).toEqual({ value: 'Hi Join us. now', caret: 11 });
+it.each([
+    { name: 'the typed part', value: 'Hi /se', caret: 6, result: 'Hi Join us.' },
+    { name: 'the whole shortcut with the caret inside it', value: 'Hi /sell now', caret: 6, result: 'Hi Join us. now' },
+    { name: 'the shortcut in capitals', value: '/SELL now', caret: 3, result: 'Join us. now' },
+    { name: 'not the text right after it', value: '/sellfriend, how are you?', caret: 5, result: 'Join us.friend, how are you?' },
+    { name: 'not the text right after a part of it', value: '/sefriend', caret: 3, result: 'Join us.friend' },
+    { name: 'not a message without spaces', value: '/sellご連絡ありがとうございます。', caret: 5, result: 'Join us.ご連絡ありがとうございます。' },
+    { name: 'a part from its middle', value: '/ell now', caret: 4, result: 'Join us. now' },
+])('replaces $name', ({ value, caret, result }) => {
+    const token = findTemplateToken(value, caret)!;
+
+    expect(insertTemplate(value, token, 'sell', 'Join us.')).toEqual({ value: result, caret: result.indexOf('Join us.') + 8 });
 });

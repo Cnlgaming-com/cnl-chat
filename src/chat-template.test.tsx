@@ -86,6 +86,63 @@ describe('message templates', () => {
         expect(box.selectionStart).toBe(13);
     });
 
+    it('keeps text that directly follows the shortcut', async () => {
+        const { box } = await open();
+
+        type(box, '/sellfriend, how are you?', 5);
+        fireEvent.keyDown(box, { key: 'Tab' });
+        await waitFor(() => expect(box.value).toBe('Contact our Discord: cnl.pathofexile.friend, how are you?'));
+    });
+
+    it('does not send when Enter is held down', async () => {
+        const { box, send } = await open();
+
+        type(box, '/se');
+        fireEvent.keyDown(box, { key: 'Enter' });
+        await waitFor(() => expect(box.value).toBe('Contact our Discord: cnl.pathofexile.'));
+        fireEvent.keyDown(box, { key: 'Enter', repeat: true });
+        fireEvent.keyDown(box, { key: 'Enter', repeat: true });
+        expect(send).not.toHaveBeenCalled();
+        expect(box.value).toBe('Contact our Discord: cnl.pathofexile.');
+    });
+
+    it('takes back a waiting pick when the agent types on', async () => {
+        let answer!: (language: string) => void;
+        const { box } = await open({ getTemplateLanguage: () => new Promise<string>((resolve) => {
+            answer = resolve;
+        }) });
+
+        type(box, '/sel');
+        await waitFor(() => expect(answer).toBeTypeOf('function'));
+        fireEvent.keyDown(box, { key: 'Tab' });
+        type(box, '/self');
+        type(box, '/sel');
+        await act(async () => answer('br'));
+        expect(box.value).toBe('/sel');
+    });
+
+    it('does not send with an Enter pressed right after a late insert', async () => {
+        let answer!: (language: string) => void;
+        const { box, send } = await open({ getTemplateLanguage: () => new Promise<string>((resolve) => {
+            answer = resolve;
+        }) });
+
+        type(box, '/sell');
+        await waitFor(() => expect(answer).toBeTypeOf('function'));
+        fireEvent.keyDown(box, { key: 'Enter' });
+        await act(async () => answer('br'));
+        await waitFor(() => expect(box.value).toBe('Fale no nosso Discord: cnl.pathofexile.'));
+        const now = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+        fireEvent.keyDown(box, { key: 'Enter' });
+        expect(send).not.toHaveBeenCalled();
+        clock.mockReturnValue(now + 700);
+        fireEvent.keyDown(box, { key: 'Enter' });
+        clock.mockRestore();
+        await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    });
+
     it('chooses with the arrow keys and with a click', async () => {
         const { box } = await open();
 

@@ -17,9 +17,7 @@ export interface ChatTemplate {
 export interface ChatTemplateToken {
     /** Where the slash is. */
     start: number;
-    /** The end of the word, which can be after the caret. */
-    end: number;
-    /** From the slash to the caret. */
+    /** From after the slash to the caret. */
     query: string;
 }
 
@@ -40,7 +38,7 @@ export function findTemplateToken(value: string, caret: number): ChatTemplateTok
     const query = match[1]!;
     const rest = /^\S*/.exec(value.slice(caret))![0];
 
-    return rest.includes('/') ? null : { start: caret - query.length - 1, end: caret + rest.length, query };
+    return rest.includes('/') ? null : { start: caret - query.length - 1, query };
 }
 
 /** Shortcuts that start with the query, then those that contain it. Keeps the given order otherwise. */
@@ -59,7 +57,15 @@ export function pickTemplateText({ texts }: ChatTemplate, language: string | und
         ?? texts[0];
 }
 
-/** The message with only the typed shortcut replaced, and where the caret goes. */
-export function insertTemplate(value: string, { start, end }: Pick<ChatTemplateToken, 'end' | 'start'>, text: string): { value: string; caret: number } {
+/**
+ * The message with only the typed shortcut replaced, and where the caret goes. A shortcut can stand right
+ * before other text ("/sellHello"; Japanese and Thai have no spaces), so what follows the caret goes only
+ * where it is the rest of this shortcut.
+ */
+export function insertTemplate(value: string, { start, query }: ChatTemplateToken, shortcut: string, text: string): { value: string; caret: number } {
+    const wholeEnd = start + 1 + shortcut.length;
+    const isWhole = value.slice(start + 1, wholeEnd).toLowerCase() === shortcut.toLowerCase();
+    const end = isWhole ? wholeEnd : start + 1 + query.length;
+
     return { value: `${value.slice(0, start)}${text}${value.slice(end)}`, caret: start + text.length };
 }
