@@ -1901,3 +1901,86 @@ describe('messages are read with their send key', () => {
         expect(transport.capabilities).toMatchObject({ reply: true, reactions: true });
     });
 });
+
+/** Cases W1-W3 of the 0.7.24 plan. */
+describe('the welcome text of an open Order with no messages', () => {
+    const WELCOME = 'GetChatV2StaffWelcomeLines';
+    const lines = () => events.flatMap(event => (event.type === 'conversation' && event.conversation.id === 'ORDER-o-new' ? [event.conversation.welcomeLines] : []));
+
+    async function openOn(level: Level) {
+        await start('STAFF', level);
+        await transport.openConversation({ orderId: 'o-new' });
+        transport.watch('ORDER-o-new');
+        await hint('chatV2Inbox', 'LISTENER_READY');
+        await settle();
+        ws.isAlertsReady = false;
+        forget();
+    }
+
+    /** Each new inbox subscription says once that it listens. A look can replace the first one. */
+    async function listenAgain() {
+        const heard = new Set<unknown>();
+
+        for (let [inbox] = live('chatV2Inbox'); inbox && !heard.has(inbox); [inbox] = live('chatV2Inbox')) {
+            heard.add(inbox);
+            await hint('chatV2Inbox', 'LISTENER_READY');
+        }
+        await settle(3000);
+    }
+
+    it.each([
+        ...(['1D', 'production', 'welcomeLines', 'doneAt', 'staffAlerts', 'sendKeyOnly'] as const).map(level => [level, true] as const),
+        ...(['1D', 'production', 'doneAt'] as const).map(level => [level, false] as const),
+    ])('W1 is asked once after a reconnect that turns features on, from %s, with alerts switched on: %s', async (level, hasAlertsOn) => {
+        backend.hasAlertsOn = hasAlertsOn;
+        await openOn(level);
+        backend.setLevel(NEWEST);
+        await drop('chatV2Inbox');
+        await listenAgain();
+
+        expect(backend.count(WELCOME)).toBe(1);
+        expect(lines().at(-1)).toEqual(LINES);
+    });
+
+    it('W1 also when another chat is the first to be back after the whole connection dropped', async () => {
+        await openOn('doneAt');
+        await show();
+        await hint('chatV2Updates', 'LISTENER_READY');
+        forget();
+        backend.setLevel('sendKeyOnly');
+        (ws.options!.on!.closed as (event: unknown) => void)({});
+        await hint('chatV2Updates', 'LISTENER_READY');
+        await listenAgain();
+
+        expect(live('chatV2Updates')).toHaveLength(1);
+        expect(backend.count(WELCOME)).toBe(1);
+        expect(lines().at(-1)).toEqual(LINES);
+    });
+
+    it.each(['doneAt', NEWEST] as const)('W2 is asked once after a reconnect that turns nothing on, on %s', async (level) => {
+        await openOn(level);
+        await drop('chatV2Inbox');
+        await listenAgain();
+
+        expect(backend.count(WELCOME)).toBe(1);
+    });
+
+    it.each(['1D', 'production', 'welcomeLines', 'doneAt', 'staffAlerts'] as const)('W3 is asked once when a look turns features on without a reconnect, from %s', async (level) => {
+        await openOn(level);
+        await show();
+        await hint('chatV2Updates', 'LISTENER_READY');
+        forget();
+        backend.setLevel(NEWEST);
+        // The other chat's subscription is the one that is back.
+        const [before] = live('chatV2Inbox');
+
+        await hint('chatV2Updates', 'LISTENER_READY');
+        if (live('chatV2Inbox')[0] !== before) {
+            await listenAgain();
+        }
+        await settle(3000);
+
+        expect(backend.count(WELCOME)).toBe(1);
+        expect(lines().at(-1)).toEqual(LINES);
+    });
+});

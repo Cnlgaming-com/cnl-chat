@@ -318,6 +318,8 @@ interface LiveListener {
      * another one means the connection dropped meanwhile, since graphql-ws resubscribes on its own.
      */
     isChecked: boolean;
+    /** Its READY is still to come or being handled, and catches up on what changed before it. */
+    isCatchingUp: boolean;
     /** The document of the current subscription. */
     query?: string;
     timer?: ReturnType<typeof setTimeout> | undefined;
@@ -610,6 +612,11 @@ class PassingFailure extends ChatTransportError {
     }
 }
 
+/** The server answered that it is busy, and did nothing. */
+class BusyRefusal extends PassingFailure {
+    override readonly isRefused = true;
+}
+
 /** No answer came (time limit, lost connection): a write may have been saved all the same. */
 class LostAnswer extends PassingFailure {}
 
@@ -618,6 +625,8 @@ class LostAnswer extends PassingFailure {}
  * Callers still see a temporary failure; `request` asks what is supported and tries once more.
  */
 class SchemaMismatch extends ChatTransportError {
+    override readonly isRefused = true;
+
     constructor(message: string) {
         super('temporary', message);
     }
@@ -2719,11 +2728,12 @@ export class ChatV2Transport implements ChatTransport {
     }
 
     /** A hint about the conversation only, not its messages. One switch can bring two (its chat and the inbox). */
-    private reloadConversation(scope: Scope): Promise<void> {
-        return this.runSingle(`conversation:${scope.key}`, () => this.refreshConversation(scope));
+    private reloadConversation(scope: Scope, withLines = true): Promise<void> {
+        return this.runSingle(`conversation:${scope.key}`, () => this.refreshConversation(scope, undefined, withLines));
     }
 
-    private async refreshConversation(scope: Scope, isCurrent?: () => boolean): Promise<void> {
+    /** `withLines`: with no chat yet, also reads its welcome lines, unless someone else is about to. */
+    private async refreshConversation(scope: Scope, isCurrent?: () => boolean, withLines = true): Promise<void> {
         // A late step for a chat of the user before: the one connected now has their own copy of it.
         if (!this.isOwnScope(scope)) {
             return;
@@ -2746,7 +2756,7 @@ export class ChatV2Transport implements ChatTransport {
         finally {
             endRead();
         }
-        if (!this.isLoadingFallback(scope)) {
+        if (withLines && !this.isLoadingFallback(scope)) {
             // With no chat and without its lines the window shows the client's own, in the staff language.
             await this.loadFallbackWelcome(scope);
         }
@@ -3217,10 +3227,16 @@ export class ChatV2Transport implements ChatTransport {
             this.followCustomerInbox();
         }
         this.saveLocales(true);
-        this.renewFallbackWelcome();
+
+        const inbox = this.live.get(INBOX_KEY);
+
+        // Otherwise the inbox renews them itself, once it listens.
+        if (!inbox?.run || !inbox.isCatchingUp) {
+            this.renewFallbackWelcome();
+        }
         this.scopes.forEach((scope) => {
             if (!scope.remoteId && this.watchers.get(scope.key)) {
-                void this.reloadConversation(scope);
+                void this.reloadConversation(scope, false);
             }
         });
     }
@@ -3247,7 +3263,17 @@ export class ChatV2Transport implements ChatTransport {
             lazy: true,
             retryAttempts: Number.POSITIVE_INFINITY,
             // An old one can close late, when the next is connected already.
-            on: { closed: () => this.ws === ws && this.alertSync.lost() },
+            on: {
+                closed: () => {
+                    if (this.ws === ws) {
+                        this.alertSync.lost();
+                        // It subscribes again by itself, and then each says READY once more.
+                        this.live.forEach((listener) => {
+                            listener.isCatchingUp = true;
+                        });
+                    }
+                },
+            },
             // Full jitter, so a backend restart doesn't bring every client back at the same moment.
             retryWait: retries => new Promise(resolve => setTimeout(resolve, jitteredWait(retries))),
             // 4403 is an Origin allowlist problem: retrying can't fix it.
@@ -3278,7 +3304,7 @@ export class ChatV2Transport implements ChatTransport {
             return;
         }
 
-        const listener: LiveListener = { ...subscription, stopped: false, attempt: 0, isChecked: true };
+        const listener: LiveListener = { ...subscription, stopped: false, attempt: 0, isChecked: true, isCatchingUp: true };
 
         this.live.set(key, listener);
         this.startLive(key, listener);
@@ -3306,6 +3332,8 @@ export class ChatV2Transport implements ChatTransport {
 
         const run = {};
         const query = liveQuery(listener);
+
+        listener.isCatchingUp = true;
         const fail = (error: unknown) => this.failLive(key, listener, run, error);
 
         listener.run = run;
@@ -3391,6 +3419,7 @@ export class ChatV2Transport implements ChatTransport {
         const { isChecked } = listener;
         const isBack = !isChecked || listener.attempt > 0;
 
+        listener.isCatchingUp = true;
         listener.attempt = 0;
         listener.isChecked = false;
         // Staff listen before `connect` knows whether chat is there at all: it says so itself.
@@ -3420,8 +3449,14 @@ export class ChatV2Transport implements ChatTransport {
         if (isBack) {
             this.saveLocales(true);
         }
+        // A look has replaced this subscription: the new one's READY catches up on the welcome lines.
+        if (listener.run === run) {
+            listener.isCatchingUp = false;
+        }
         if (key === INBOX_KEY) {
-            this.renewFallbackWelcome();
+            if (!listener.isCatchingUp) {
+                this.renewFallbackWelcome();
+            }
             if (this.hasStaffAlerts) {
                 this.inboxStart?.open();
                 this.alertSync.live(isBack);
@@ -3873,7 +3908,10 @@ export class ChatV2Transport implements ChatTransport {
             const code = String(firstError.extensions?.code ?? '');
 
             // INDETERMINATE_COMMIT: a write whose outcome is unknown. Only idempotent writes repeat it.
-            if (code === 'RETRYABLE_DEPENDENCY' || code === 'INDETERMINATE_COMMIT' || code === '503') {
+            if (code === 'RETRYABLE_DEPENDENCY') {
+                return fail(new BusyRefusal(firstError.message ?? 'Chat is busy.'));
+            }
+            if (code === 'INDETERMINATE_COMMIT' || code === '503') {
                 return fail(new PassingFailure(firstError.message ?? 'Chat is busy.'));
             }
             if (code === 'GRAPHQL_VALIDATION_FAILED') {
