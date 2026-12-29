@@ -1,12 +1,12 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 
 import type { ChatTemplate } from './chat-template.ts';
 import type { ChatConversation } from './chat.type.ts';
 
 import { useChat } from './chat-provider.tsx';
-import { filterTemplates, findTemplateToken, insertTemplate, pickTemplateText } from './chat-template.ts';
+import { CHAT_TEMPLATE_FALLBACK_LANGUAGE, filterTemplates, findTemplateToken, insertTemplate, listTemplateLanguages, pickTemplateText } from './chat-template.ts';
 import { CHAT_MAX_TEXT_LENGTH } from './chat.util.ts';
 
 /** An agent waits no longer than this for the customer's language, then gets English. */
@@ -28,7 +28,7 @@ interface ChatTemplatesParams {
 
 /** The `/` list above the message box: what it shows, and picking from it by keyboard or click. */
 export function useChatTemplates({ conversation, value, isLocked, onInsert, onTooLong }: ChatTemplatesParams) {
-    const { isStaff, templates, getTemplateLanguage } = useChat();
+    const { isStaff, templates, getTemplateLanguage, templateLanguages, setTemplateLanguage } = useChat();
     const listId = useId();
     const [caret, setCaret] = useState(0);
     const [isFocused, setIsFocused] = useState(false);
@@ -46,8 +46,15 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
     const items = token && token.start !== dismissedAt ? filterTemplates(templates ?? NO_TEMPLATES, token.query) : NO_TEMPLATES;
     const isOpen = items.length > 0;
     const activeIndex = Math.max(0, items.findIndex(({ id }) => id === activeId));
-    const isLanguageKnown = !getTemplateLanguage || answer?.conversationId === conversation.id;
-    const language = isLanguageKnown ? answer?.language : undefined;
+    const isAnswered = !getTemplateLanguage || answer?.conversationId === conversation.id;
+    const languages = useMemo(() => listTemplateLanguages(templates ?? NO_TEMPLATES), [templates]);
+    /** The language that is offered for an answer: the same, else English, else the first there is. */
+    const offered = (found: string | undefined) => [found, CHAT_TEMPLATE_FALLBACK_LANGUAGE].find(one => one && languages.includes(one)) ?? languages[0];
+    const customerLanguage = isAnswered ? offered(answer?.language) : undefined;
+    // The agent's own choice for this chat needs no answer.
+    const chosenLanguage = templateLanguages.get(conversation.id);
+    const isLanguageKnown = isAnswered || chosenLanguage !== undefined;
+    const language = chosenLanguage === undefined ? customerLanguage : offered(chosenLanguage);
 
     // Another word: its list shows again, from the top.
     const [lastStart, setLastStart] = useState(tokenStart);
@@ -133,6 +140,9 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
         }
     };
 
+    /** Choosing the customer's language follows the customer again. */
+    const chooseLanguage = (next: string) => setTemplateLanguage(conversation.id, next === customerLanguage ? null : next);
+
     const picked = isLanguageKnown && pickedId ? items.find(({ id }) => id === pickedId) : undefined;
 
     useEffect(() => {
@@ -159,6 +169,12 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
             setActiveId(items[(activeIndex + step + items.length) % items.length]!.id);
             setPickedId(null);
         }
+        else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && !event.shiftKey && languages.length > 1) {
+            const step = event.key === 'ArrowRight' ? 1 : -1;
+            const from = language === undefined ? 0 : languages.indexOf(language);
+
+            chooseLanguage(languages[(from + step + languages.length) % languages.length]!);
+        }
         else if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
             pick(items[activeIndex]!);
         }
@@ -180,7 +196,10 @@ export function useChatTemplates({ conversation, value, isLocked, onInsert, onTo
         isOpen,
         items,
         activeIndex,
+        languages,
         language,
+        customerLanguage,
+        chooseLanguage,
         isLanguageKnown,
         pickedId,
         pick,

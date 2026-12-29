@@ -472,11 +472,14 @@ export function ChatComposer({
                     id={templates.listId}
                     items={templates.items}
                     activeIndex={templates.activeIndex}
+                    languages={templates.languages}
                     language={templates.language}
+                    customerLanguage={templates.customerLanguage}
                     isLanguageKnown={templates.isLanguageKnown}
                     pickedId={templates.pickedId}
                     onPick={templates.pick}
                     onActive={templates.setActive}
+                    onLanguage={templates.chooseLanguage}
                 />
             )}
             {banner && <ContextBanner {...banner} closeLabel={text('cancel')} isLocked={isLocked} onClose={onCancelContext} />}

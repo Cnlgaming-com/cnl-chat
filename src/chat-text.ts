@@ -137,6 +137,9 @@ export const CHAT_COPY = {
     /** Names the list that `/` opens above the message box (staff). */
     templates: 'Message templates',
     templatesHint: '↑ ↓ to choose, Tab or Enter to insert, Esc to close',
+    templatesHintLanguages: '↑ ↓ to choose, ← → for the language, Tab or Enter to insert, Esc to close',
+    templateLanguage: 'Language of the text',
+    templateCustomerLanguage: 'The customer\'s language',
     templateTooLong: 'With this template the message would be too long. The limit is {limit} characters.',
     typingOne: '{name} is typing…',
     typingMany: 'Several people are typing…',

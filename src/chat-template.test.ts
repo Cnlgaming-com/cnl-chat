@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { filterTemplates, findTemplateToken, insertTemplate, pickTemplateText } from './chat-template.ts';
+import { filterTemplates, findTemplateToken, insertTemplate, listTemplateLanguages, pickTemplateText } from './chat-template.ts';
 
 const template = (shortcut: string, texts = [{ language: 'en', text: shortcut }]) => ({ id: shortcut, shortcut, texts });
 
@@ -55,6 +55,14 @@ it.each([
 
 it.each(['ánkth', 'привет', '\u0301', 'sl'])('finds nothing for %j', (query) => {
     expect(filterTemplates([template('thanks'), template('sell')], query)).toEqual([]);
+});
+
+it('lists every language once, English first', () => {
+    const text = (language: string) => ({ language, text: language });
+
+    expect(listTemplateLanguages([template('a', [text('br'), text('en')]), template('b', [text('ru'), text('br')])])).toEqual(['en', 'br', 'ru']);
+    expect(listTemplateLanguages([template('a', [text('ru')])])).toEqual(['ru']);
+    expect(listTemplateLanguages([])).toEqual([]);
 });
 
 it('takes the customer\'s language, then English, then any', () => {

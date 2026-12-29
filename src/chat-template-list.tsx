@@ -1,5 +1,6 @@
 'use client';
 
+import { UserOutlined } from '@ant-design/icons';
 import { Spin } from 'antd';
 import { useEffect, useRef } from 'react';
 
@@ -12,12 +13,17 @@ interface ChatTemplateListProps {
     id: string;
     items: ChatTemplate[];
     activeIndex: number;
+    /** To choose from, when there is more than one. */
+    languages: string[];
     language: string | undefined;
+    /** Marked among the languages. */
+    customerLanguage: string | undefined;
     isLanguageKnown: boolean;
     /** Waits for the customer's language. */
     pickedId: string | null;
     onPick: (template: ChatTemplate) => void;
     onActive: (template: ChatTemplate) => void;
+    onLanguage: (language: string) => void;
 }
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -26,7 +32,7 @@ export function templateOptionId(listId: string, index: number): string {
 }
 
 /** Opens above the message box while an agent types `/` and a shortcut. */
-export function ChatTemplateList({ id, items, activeIndex, language, isLanguageKnown, pickedId, onPick, onActive }: ChatTemplateListProps) {
+export function ChatTemplateList({ id, items, activeIndex, languages, language, customerLanguage, isLanguageKnown, pickedId, onPick, onActive, onLanguage }: ChatTemplateListProps) {
     const { text } = useChatText();
     const activeRef = useRef<HTMLLIElement>(null);
     const activeItemId = items[activeIndex]?.id;
@@ -36,7 +42,7 @@ export function ChatTemplateList({ id, items, activeIndex, language, isLanguageK
     }, [activeItemId]);
 
     return (
-        <div className="absolute inset-x-2 bottom-full z-10 mb-1 flex max-h-64 flex-col overflow-hidden rounded-lg border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-surface) text-(--cnl-chat-text) shadow-lg">
+        <div className="absolute inset-x-2 bottom-full z-10 mb-1 flex max-h-72 flex-col overflow-hidden rounded-lg border border-solid border-(--cnl-chat-border) bg-(--cnl-chat-surface) text-(--cnl-chat-text) shadow-lg">
             <ul id={id} role="listbox" aria-label={text('templates')} aria-busy={!isLanguageKnown} className="m-0 min-h-0 list-none overflow-y-auto p-1">
                 {items.map((template, index) => {
                     const shown = pickTemplateText(template, language);
@@ -64,7 +70,33 @@ export function ChatTemplateList({ id, items, activeIndex, language, isLanguageK
                     );
                 })}
             </ul>
-            <div className="shrink-0 border-0 border-t border-solid border-(--cnl-chat-border) px-3 py-1 text-xs text-(--cnl-chat-muted)">{text('templatesHint')}</div>
+            <div className="shrink-0 border-0 border-t border-solid border-(--cnl-chat-border) px-3 py-1 text-xs text-(--cnl-chat-muted)">
+                {languages.length > 1 && (
+                    <div role="group" aria-label={text('templateLanguage')} className="-mx-1 mb-1 flex flex-wrap gap-1">
+                        {languages.map((one) => {
+                            const isCustomers = one === customerLanguage;
+
+                            return (
+                                <button
+                                    key={one}
+                                    type="button"
+                                    // The arrow keys do it from the message box, which keeps the focus.
+                                    tabIndex={-1}
+                                    aria-pressed={one === language}
+                                    {...(isCustomers ? { title: text('templateCustomerLanguage') } : {})}
+                                    onMouseDown={event => event.preventDefault()}
+                                    onClick={() => onLanguage(one)}
+                                    className={`flex cursor-pointer items-center gap-1 rounded border border-solid border-(--cnl-chat-border) px-1.5 py-0.5 text-xs uppercase ${one === language ? 'bg-(--cnl-chat-row-selected-bg) font-semibold text-(--cnl-chat-row-selected-text)' : 'bg-transparent text-(--cnl-chat-text)'}`}
+                                >
+                                    {isCustomers && <UserOutlined aria-label={text('templateCustomerLanguage')} />}
+                                    {one}
+                                </button>
+                            );
+                        })}
+                    </div>
+                )}
+                {text(languages.length > 1 ? 'templatesHintLanguages' : 'templatesHint')}
+            </div>
         </div>
     );
 }

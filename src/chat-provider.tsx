@@ -48,6 +48,10 @@ interface ChatContextValue {
     /** Staff: what `/` offers in the message box. */
     templates?: ChatTemplate[] | undefined;
     getTemplateLanguage?: ChatProviderProps['getTemplateLanguage'];
+    /** The languages agents chose themselves, by conversation id, until the page is reloaded. */
+    templateLanguages: ReadonlyMap<string, string>;
+    /** `null` follows the customer's language again. */
+    setTemplateLanguage: (conversationId: string, language: string | null) => void;
     /** Called after a message is saved. */
     onMessageSent?: ((conversation: ChatConversation, message: ChatMessage) => void) | undefined;
 }
@@ -116,6 +120,7 @@ export interface ChatProviderProps {
     /**
      * Staff: which language's text to insert in this chat, asked each time the list opens. English when it
      * answers nothing, fails or takes over 3 seconds, or when a template has no text in that language.
+     * The agent can choose another language in the list, which then counts for that chat.
      */
     getTemplateLanguage?: ((conversation: ChatConversation) => Promise<string | null | undefined>) | undefined;
     /** Called after each message is saved, e.g. to stop an alert for that conversation. */
@@ -129,6 +134,7 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
     const [onlineUsers, setOnlineUsers] = useState<ReadonlySet<string>>(() => new Set());
     const [alertPreferences, setPreferencesState] = useState<ChatAlertPreferences>(DEFAULT_ALERT_PREFERENCES);
     const [attempt, setAttempt] = useState(0);
+    const [templateLanguages, setTemplateLanguages] = useState<ReadonlyMap<string, string>>(() => new Map());
     /** Counts list restarts, after which the transport's `capabilities` may be others. */
     const [restarts, countRestart] = useReducer((count: number) => count + 1, 0);
     const { staffAlerts } = transport;
@@ -312,6 +318,19 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
 
     const resolvedSupportTeamName = supportTeamName?.trim() || transport.supportTeamName?.trim() || DEFAULT_SUPPORT_TEAM_NAME;
 
+    const setTemplateLanguage = useCallback((conversationId: string, language: string | null) => setTemplateLanguages((current) => {
+        const next = new Map(current);
+
+        if (language === null) {
+            next.delete(conversationId);
+        }
+        else {
+            next.set(conversationId, language);
+        }
+
+        return next;
+    }), []);
+
     const value = useMemo<ChatContextValue>(() => ({
         transport,
         capabilities: transport.capabilities,
@@ -335,8 +354,10 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         supportTeamName: resolvedSupportTeamName,
         templates,
         getTemplateLanguage,
+        templateLanguages,
+        setTemplateLanguage,
         onMessageSent,
-    }), [transport, restarts, me, isAccountReady, connection, conversations, unread, staffUnread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, templates, getTemplateLanguage, onMessageSent]);
+    }), [transport, restarts, me, isAccountReady, connection, conversations, unread, staffUnread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, templates, getTemplateLanguage, templateLanguages, setTemplateLanguage, onMessageSent]);
 
     return (
         <ChatContext value={value}>

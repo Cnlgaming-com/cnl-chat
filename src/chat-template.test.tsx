@@ -239,6 +239,71 @@ describe('message templates', () => {
         await waitFor(() => expect(box.value).toBe('Thank you!'));
     });
 
+    const chips = () => within(screen.getByRole('group', { name: 'Language of the text' })).getAllByRole('button').map(chip => `${chip.textContent}${chip.getAttribute('aria-pressed') === 'true' ? '*' : ''}${chip.title ? ' customer' : ''}`);
+
+    it('lets the agent choose another language, and keeps it for this chat', async () => {
+        const { box, send } = await open({ getTemplateLanguage: () => Promise.resolve('en') });
+
+        type(box, '/sell');
+        await waitFor(() => expect(chips()).toEqual(['en* customer', 'br']));
+
+        const chip = screen.getByRole('button', { name: 'br' });
+
+        // The focus, and so the list, stays.
+        expect(fireEvent.mouseDown(chip)).toBe(false);
+        fireEvent.click(chip);
+        expect(chips()).toEqual(['en customer', 'br*']);
+        expect(screen.getByRole('option').textContent).toContain('Fale no nosso Discord');
+        fireEvent.keyDown(box, { key: 'Tab' });
+        await waitFor(() => expect(box.value).toBe('Fale no nosso Discord: cnl.pathofexile.'));
+
+        // The next one too, and a template without that text says it is English.
+        type(box, '/');
+        await waitFor(() => expect(chips()).toEqual(['en customer', 'br*']));
+        expect(screen.getAllByRole('option').map(option => option.lastElementChild?.textContent)).toEqual(['br', 'en', 'en']);
+        // The customer's own language again.
+        fireEvent.click(within(screen.getByRole('group', { name: 'Language of the text' })).getByText('en'));
+        expect(chips()).toEqual(['en* customer', 'br']);
+        expect(send).not.toHaveBeenCalled();
+    });
+
+    it('switches the language with the left and right arrow keys', async () => {
+        const { box } = await open({ getTemplateLanguage: () => Promise.resolve('br') });
+
+        type(box, '/sell');
+        await waitFor(() => expect(chips()).toEqual(['en', 'br* customer']));
+        fireEvent.keyDown(box, { key: 'ArrowRight' });
+        expect(chips()).toEqual(['en*', 'br customer']);
+        fireEvent.keyDown(box, { key: 'ArrowLeft' });
+        expect(chips()).toEqual(['en', 'br* customer']);
+        // Selecting text stays the browser's.
+        expect(fireEvent.keyDown(box, { key: 'ArrowLeft', shiftKey: true })).toBe(true);
+        expect(chips()).toEqual(['en', 'br* customer']);
+        fireEvent.keyDown(box, { key: 'ArrowLeft' });
+        fireEvent.keyDown(box, { key: 'Enter' });
+        await waitFor(() => expect(box.value).toBe('Contact our Discord: cnl.pathofexile.'));
+    });
+
+    it('does not wait for the customer\'s language once the agent chose one', async () => {
+        const { box } = await open({ getTemplateLanguage: () => new Promise(() => undefined) });
+
+        type(box, '/sell');
+        await waitFor(() => expect(chips()).toEqual(['en', 'br']));
+        fireEvent.keyDown(box, { key: 'Tab' });
+        expect(box.value).toBe('/sell');
+        fireEvent.click(screen.getByRole('button', { name: 'br' }));
+        await waitFor(() => expect(box.value).toBe('Fale no nosso Discord: cnl.pathofexile.'));
+    });
+
+    it('offers no languages when there is only one, and leaves the arrow keys to the box', async () => {
+        const { box } = await open({ templates: TEMPLATES.slice(1) });
+
+        type(box, '/');
+        expect(screen.getByRole('listbox')).toBeTruthy();
+        expect(screen.queryByRole('group', { name: 'Language of the text' })).toBeNull();
+        expect(fireEvent.keyDown(box, { key: 'ArrowLeft' })).toBe(true);
+    });
+
     it('falls back to English when the language can\'t be had', async () => {
         const { box } = await open({ getTemplateLanguage: () => Promise.reject(new Error('down')) });
 

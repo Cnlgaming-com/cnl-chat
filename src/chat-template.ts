@@ -92,6 +92,13 @@ export function pickTemplateText({ texts }: ChatTemplate, language: string | und
         ?? texts[0];
 }
 
+/** Every language the templates have a text in: English first, the others in the templates' order. */
+export function listTemplateLanguages(templates: readonly ChatTemplate[]): string[] {
+    const languages = new Set(templates.flatMap(({ texts }) => texts.map(({ language }) => language)));
+
+    return languages.delete(CHAT_TEMPLATE_FALLBACK_LANGUAGE) ? [CHAT_TEMPLATE_FALLBACK_LANGUAGE, ...languages] : [...languages];
+}
+
 /**
  * The message with only the typed shortcut replaced, and where the caret goes. A shortcut can stand right
  * before other text ("/sellHello"; Japanese and Thai have no spaces), so what follows the caret goes only

@@ -186,9 +186,11 @@ that follows without a space; the arrow keys choose and Escape closes. Nothing i
 holding Enter down doesn't. The chat lists everything in `templates`, so leave inactive ones out.
 
 The text is the one in the language `getTemplateLanguage` answers with, which the chat asks each time the list
-opens. Without a text in that language, without an answer in 3 seconds or after an error it is the `en` text,
-or else the template's first one. The list shows which language it will insert. The app loads and manages the
-templates; the transport knows nothing about them.
+opens. Without a text in that language, without an answer in 3 seconds or after an error it is the `en` text, or
+else the template's first one. The list shows which language it will insert. With texts in more than one
+language the list also has a button for each, the customer's marked: the agent chooses another with a click or ←
+→, and it counts for that chat until the page is reloaded. The app loads and manages the templates; the
+transport knows nothing about them.
 
 ### Unread badge (storefront)
 
