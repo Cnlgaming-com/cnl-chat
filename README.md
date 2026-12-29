@@ -127,7 +127,8 @@ minutes finds what a lost signal missed.
 
 `status` is `off` when the backend lacks the capability, has it switched off or can't answer for it (keep the
 old alerts then), `loading` until the first snapshot, and `signedOut` when the session is over: chat
-requests stop until the next `connect`.
+requests stop until the next `connect`. When the backend was only too busy to answer, the transport asks again
+by itself, up to about every two minutes, so `off` can become `ready` without a reconnect.
 It is also `signedOut` when the backend answers for another agent (`viewerId`), because someone else
 signed in with the same browser: check who is signed in then. `waitingSince` is server time; compare it
 with `Date.now() + clockOffsetMs`. Arrivals also come for the chat the agent is looking at: leave those

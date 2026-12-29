@@ -226,6 +226,8 @@ describe('C1 an up-to-date backend', () => {
         await start(audience, NEWEST);
         await show();
         await transport.sendMessage({ ...text('c1'), replyToId: 'm1' });
+        // The chat has it from then on. An open chat that lacks its row's newest message keeps asking for it.
+        messages.push(remoteMessage('sent-c1', 's9', { kind: audience === 'STAFF' ? 'AGENT' : 'CUSTOMER', authorId: ME.id, sendKey: 'c1' }));
         await transport.toggleReaction(CHAT, 'm1', '👍');
         await settle(3_600_000);
 
@@ -1596,8 +1598,11 @@ describe('staff alerts are on from the start', () => {
         backend.on(ALERTS, () => backend.staffAlerts({ waiting: [WAITING] }));
     });
 
-    /** Works like on a backend without alerts: a hint reloads the list, and no snapshot is asked. */
-    async function expectPlainInbox() {
+    /**
+     * Works like on a backend without alerts: a hint reloads the list, and no snapshot is asked. Only alerts
+     * that failed (`isFailing`) are asked for again, at most as often as a snapshot is tried again.
+     */
+    async function expectPlainInbox(isFailing = false) {
         expect(alerts()).toMatchObject({ status: 'off', unread: { total: 0 } });
         expect(alerts().waiting.size).toBe(0);
         expect(transport.capabilities.staffAlerts).toBe(false);
@@ -1605,7 +1610,11 @@ describe('staff alerts are on from the start', () => {
         expect((await transport.listConversations()).map(chat => chat.id)).toEqual([CHAT]);
         forget();
         await settle(3_600_000);
-        expect(names(backend.calls)).toEqual([]);
+        expect(names(backend.calls).filter(name => !isFailing || name !== ALERTS)).toEqual([]);
+        expect(backend.count(ALERTS) > 0).toBe(isFailing);
+        // One a minute at most, once the wait has grown.
+        expect(backend.count(ALERTS)).toBeLessThan(66);
+        backend.calls.length = 0;
         await hint('chatV2Inbox', 'INBOX');
         expect(names(backend.calls)).toContain(INBOX);
         expect(backend.count(ALERTS)).toBe(0);
@@ -1781,7 +1790,7 @@ describe('staff alerts are on from the start', () => {
         expect(backend.count(ALERTS)).toBe(requests);
         expect(backend.looks).toEqual([LOOK.STAFF]);
         if (status === 'off') {
-            await expectPlainInbox();
+            await expectPlainInbox(true);
             backend.on(ALERTS, () => backend.staffAlerts({ waiting: [WAITING] }));
             await drop('chatV2Inbox');
             await hint('chatV2Inbox', 'LISTENER_READY');
@@ -1807,6 +1816,99 @@ describe('staff alerts are on from the start', () => {
         await hint('chatV2Inbox', 'INBOX');
 
         expect(alerts().waiting.size).toBe(1);
+    });
+});
+
+describe('an Order chat opened by its id before its row is loaded', () => {
+    const READ = 'GetChatV2ConversationWithReceipts';
+    const byId = () => transport.openConversation({ conversationId: 'conv-7' });
+    const byOrder = () => transport.openConversation({ orderId: 'o-7' });
+    const filed = async () => (await transport.listConversations()).map(({ id, remoteId }) => [id, remoteId]);
+    const told = () => new Set(events.flatMap(event => (event.type === 'conversation' ? [event.conversation.id] : [])));
+
+    /** Connected with alerts on, which loads no list. */
+    async function begin(audience: Audience = 'STAFF') {
+        create(audience, NEWEST);
+        await connect(ME);
+        await settle();
+        forget();
+    }
+
+    async function expectOne(...opened: Array<{ id: string }>) {
+        expect(opened.map(({ id }) => id)).toEqual(opened.map(() => CHAT));
+        expect(told()).toEqual(new Set([CHAT]));
+        await transport.listConversationPage();
+        await settle();
+        expect(await filed()).toEqual([[CHAT, 'conv-7']]);
+        expect(told()).toEqual(new Set([CHAT]));
+    }
+
+    it.each([
+        ['by its id, then by its Order', [byId, byOrder]],
+        ['by its Order, then by its id', [byOrder, byId]],
+        ['by its id twice, then by its Order', [byId, byId, byOrder]],
+    ])('is one chat when opened %s', async (_name, steps) => {
+        await begin();
+        const opened = [];
+
+        for (const step of steps) {
+            opened.push(await step());
+        }
+        await expectOne(...opened);
+    });
+
+    it.each([
+        ['its id', [byId, byOrder]],
+        ['its Order', [byOrder, byId]],
+    ])('is one chat when the read by %s is answered last', async (_name, [slow, fast]) => {
+        await begin();
+        const answer = holdNext(backend, READ);
+        const first = slow!();
+
+        await answer.arrived;
+        const second = await fast!();
+
+        answer.release();
+        await expectOne(await first, second);
+    });
+
+    it('is one chat when the first read by its id failed', async () => {
+        await begin();
+        const answer = backend.handlers.get(READ)!;
+
+        backend.on(READ, () => graphqlError('FORBIDDEN', 'no'));
+        await reasonOf(byId());
+        expect(await filed()).toEqual([]);
+        backend.on(READ, answer);
+        await expectOne(await byOrder(), await byId());
+    });
+
+    it('is the open Order that had no chat before', async () => {
+        chats = [];
+        await begin();
+        const before = await byOrder();
+
+        transport.watch(CHAT);
+        expect(before).toMatchObject({ id: CHAT, notStarted: true });
+        // Its first message, whose signal is lost.
+        chats = [orderChat()];
+        const after = await byId();
+
+        expect(after).toMatchObject({ id: CHAT, remoteId: 'conv-7' });
+        expect(live('chatV2Updates')).toHaveLength(1);
+        await expectOne(after, await byOrder());
+    });
+
+    it('for a customer too, and their general chat by its id is the one they have', async () => {
+        const general = conversation({ id: 'conv-g' });
+
+        chats = [orderChat()];
+        await begin('CUSTOMER');
+        chats = [orderChat(), general];
+        const opened = [await byId(), await byOrder(), await transport.openConversation({ conversationId: 'conv-g' }), await transport.openConversation({})];
+
+        expect(opened.map(({ id }) => id)).toEqual([CHAT, CHAT, `GENERAL-${ME.id}`, `GENERAL-${ME.id}`]);
+        expect((await filed()).map(([id]) => id).sort()).toEqual([`GENERAL-${ME.id}`, CHAT]);
     });
 });
 

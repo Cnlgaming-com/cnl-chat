@@ -1047,6 +1047,68 @@ describe('a message read with its send key (Chat v2)', () => {
         expect(onMessageSent).toHaveBeenCalledTimes(1);
     });
 
+    describe('on screen already when the backend gets send keys', () => {
+        /** The chat stays open while the backend is updated; the message is on screen without its key and as "Not sent". */
+        async function update(send: (thread: Awaited<ReturnType<typeof openThread>>) => Promise<void>) {
+            backend.setLevel('doneAt');
+            const thread = await openThread();
+
+            answer = lost;
+            await send(thread);
+            await refetch();
+            expect(thread.mine()).toHaveLength(2);
+            expect(onMessageSent).not.toHaveBeenCalled();
+
+            backend.setLevel('messageSendKey');
+            const updated = vi.fn();
+
+            transport.subscribe(event => event.type === 'message:updated' && updated(event.message.id));
+            // As after a reconnect: a look, then every open chat is read again.
+            await act(async () => {
+                await transport.connect(CUSTOMER);
+                await flush();
+            });
+            await refetch();
+            await refetch();
+
+            return { ...thread, updated };
+        }
+
+        it('C7 a "Not sent" message and its saved copy become one, once', async () => {
+            const { result, mine, updated } = await update(async ({ result, mine }) => {
+                act(() => result.current.sendText('hi'));
+                await waitFor(() => expect(mine()).toEqual(['hi: failed']));
+            });
+
+            expect(mine()).toEqual(['hi: sent']);
+            expect(result.current.messages.map(({ id }) => id)).toEqual(['m-1', 'm-2']);
+            expect(updated.mock.calls).toEqual([['m-2']]);
+            expect(onMessageSent).toHaveBeenCalledTimes(1);
+
+            const sends = keysSent().length;
+
+            act(() => result.current.retrySend(result.current.messages.at(-1)!.clientId!));
+            await act(flush);
+            expect(keysSent()).toHaveLength(sends);
+        });
+
+        it('C7 a message sent as usual is not updated for its key', async () => {
+            const { result, mine } = await openThread();
+            const updated = vi.fn();
+
+            transport.subscribe(event => event.type === 'message:updated' && updated());
+            act(() => result.current.sendText('hi'));
+            await waitFor(() => expect(mine()).toEqual(['hi: sent']));
+            await refetch();
+            backend.setLevel('doneAt');
+            await refetch();
+
+            expect(mine()).toEqual(['hi: sent']);
+            expect(updated).not.toHaveBeenCalled();
+            expect(onMessageSent).toHaveBeenCalledTimes(1);
+        });
+    });
+
     it('C8 a single photo that shows while its send still waits: its preview is freed once, and the answer brings it back no more', async () => {
         const { result, mine } = await openThread();
         const gate = deferred();

@@ -16,6 +16,8 @@ Works with an older backend too. A backend can have staff alerts, send keys, bot
 - **A photo message that the server refused because it was busy is forgotten when its photos are removed.**
   Before, the chat went on treating it as one that may have been saved. When the answer got lost, or the
   server can't tell, it still does.
+- **A message on screen before the backend got send keys also takes its "Not sent" copy's place**, once the chat
+  is read again. Before, both stayed in a chat that was open during the update.
 - `ChatTransportError` has `isRefused`: with the reason `temporary`, the server said that it did nothing. A
   custom transport may set it too.
 
@@ -23,6 +25,10 @@ Works with an older backend too. A backend can have staff alerts, send keys, bot
 
 - **An open Order with no messages asks for its welcome text once** after a reconnect that turned features
   on, not two or three times.
+
+- **An Order chat opened by its id, from the bell or a link, is the same chat as on its Order page.** It could
+  be in the list twice, with an unsent text in only one of them. Opened by id, it now has the id
+  `ORDER-<orderId>` from the start, also when the list has not loaded.
 
 Everything below needs a backend with `staffAlerts` that has its switch on.
 
@@ -32,6 +38,11 @@ Everything below needs a backend with `staffAlerts` that has its switch on.
   before when chat is switched off, nobody is signed in or there is no network. If only the snapshot fails,
   the chat asks once what is supported and tries it once more, then goes on without alerts. So
   `status` never stays `loading` once `connect` is done.
+- **A busy backend at page load no longer leaves alerts off until the next reconnect.** The chat asks for them
+  again by itself, after some seconds and then less and less often, and never before the server allows it.
+  The inbox works meanwhile. When alerts turn on, older messages don't ring.
+- **A message that the open chat reads at once is announced once**, also when a snapshot comes in between. One
+  that a reply or Done had already handled by then is not announced by that snapshot.
 - **Staff alerts are pushed, not polled.** `transport.staffAlerts` (`StaffAlertStore`) says which chats
   wait for an answer and since when, this agent's unread messages per kind, the server clock, and when
   new messages arrive (`onArrival`: a list with one item per chat, with `unreadCount`, `toast` and `chime`, so the app

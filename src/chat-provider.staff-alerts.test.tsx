@@ -1,13 +1,16 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { Call } from '../test/chat-v2-backend.ts';
 import type { ChatConversation, ChatEvent, ChatMessage, ChatTransport, ChatUser, StaffAlertSnapshot, StaffAlertStore } from './chat.type.ts';
 
+import { API, conversation, FakeBackend, FakeWs, flush, ok, remoteMessage } from '../test/chat-v2-backend.ts';
 import { ChatBox } from './chat-box.tsx';
 import { ChatInbox } from './chat-inbox.tsx';
 import { createMockChatTransport } from './chat-mock.transport.ts';
 import { ChatProvider, useChat } from './chat-provider.tsx';
 import { ChatTransportError } from './chat-transport.error.ts';
+import { ChatV2Transport } from './chat-v2.transport.ts';
 
 const ME = { id: 'me', name: 'Me' };
 
@@ -261,5 +264,91 @@ describe('ChatProvider when the staff session ends (33, 78)', () => {
         emit({ type: 'connection', status: 'failed' });
         expect(screen.queryByRole('textbox', { name: /message/i })).toBeNull();
         expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    }, 20_000);
+});
+
+describe('an Order chat opened from the bell before the list has loaded (Chat v2)', () => {
+    const orderChat = (number: string) => conversation({
+        id: `conv-${number}`, channel: 'ORDER', orderId: `o-${number}`, orderCode: `ORD-${number}`, customerName: `Customer ${number}`, latestMessageSequence: 's1', lastReadSequence: 's1', unreadCount: 0,
+        peerLastReadSequence: '', followerNames: [], following: false, followVersion: 0, revision: 1, alert: null, agentUnreadCount: 0, agentUnreadVersion: 1,
+    });
+    let chats: Array<ReturnType<typeof conversation>>;
+    let transport: ChatV2Transport;
+
+    const pages = {
+        start: null,
+        bell: <ChatInbox openGeneral={false} kind="order" selectFirst focusConversationId="conv-2" />,
+        chat: <ChatInbox openGeneral={false} kind="order" selectFirst />,
+        order: <ChatBox orderId="o-2" orderCode="ORD-2" />,
+    };
+    const view = (page: keyof typeof pages) => <ChatProvider transport={transport} me={ME} alerts={false}>{pages[page]}</ChatProvider>;
+    const box = () => screen.getByRole('textbox', { name: /message/i }) as HTMLTextAreaElement;
+    const rows = () => screen.queryAllByRole('button').filter(button => button.textContent?.includes('ORD-2'));
+
+    beforeEach(() => {
+        window.matchMedia ??= vi.fn().mockImplementation(() => ({
+            matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(),
+        }));
+        globalThis.ResizeObserver ??= class {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+        chats = ['1', '2', '3'].map(orderChat);
+        const backend = new FakeBackend();
+
+        backend.setLevel('messageSendKey');
+        backend.viewerId = ME.id;
+        backend.on('GetChatV2ConversationWithReceipts', ({ variables: { input } }: Call) => ok('chatV2Conversation', chats.find(({ id, orderId }) => id === input?.['conversationId'] || orderId === input?.['orderId']) ?? null));
+        backend.on('GetChatV2ConversationsWithReceipts', () => ok('chatV2Conversations', { items: chats, nextCursor: null }));
+        backend.on('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: [remoteMessage('m1', 's1', { kind: 'CUSTOMER', authorId: 'c' })], nextCursor: null }));
+        backend.on('GetChatV2StaffWelcomeLines', () => ok('chatV2StaffWelcomeLines', null));
+        backend.on('MarkChatV2Read', () => ok('markChatV2Read', { lastReadSequence: 's1' }));
+        transport = new ChatV2Transport({ audience: 'STAFF', graphqlUrl: `${API}/graphql`, graphqlWsUrl: 'ws://api.test/graphql', apiOrigin: API, fetch: backend.fetch, createWsClient: new FakeWs().create, sleep: async () => undefined });
+    });
+
+    afterEach(() => {
+        cleanup();
+        transport.disconnect();
+    });
+
+    async function open() {
+        const { rerender } = render(view('start'));
+
+        await act(flush);
+
+        return async (page: keyof typeof pages) => {
+            await act(async () => {
+                rerender(view(page));
+                await flush();
+            });
+            await waitFor(() => expect(box()).toBeTruthy(), { timeout: 5000 });
+            await act(flush);
+        };
+    }
+
+    it('is the same chat on its Order page: one row, and the unsent text stays', async () => {
+        const go = await open();
+
+        await go('bell');
+        expect(rows()).toHaveLength(1);
+        fireEvent.change(box(), { target: { value: 'half a reply' } });
+        await go('order');
+        expect(box().value).toBe('half a reply');
+        await go('chat');
+        expect(rows()).toHaveLength(1);
+    }, 20_000);
+
+    it('is the same chat when the Order page was first, also if the Order had no chat then', async () => {
+        const chat = chats.splice(1, 1)[0]!;
+        const go = await open();
+
+        await go('order');
+        fireEvent.change(box(), { target: { value: 'half a reply' } });
+        // The customer writes first, and the signal about it is lost.
+        chats.push(chat);
+        await go('bell');
+        expect(rows()).toHaveLength(1);
+        expect(box().value).toBe('half a reply');
     }, 20_000);
 });

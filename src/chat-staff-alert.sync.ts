@@ -31,7 +31,7 @@ const CLOCK_NOISE_MS = 500;
 const CLOCK_TRIP_MAX_MS = 10_000;
 
 /** A failure can say when to come back (`Retry-After`, in seconds). */
-function retryAfterMs(error: unknown): number {
+export function retryAfterMs(error: unknown): number {
     const seconds = typeof error === 'object' && error !== null ? Number((error as { retryAfter?: unknown }).retryAfter) : 0;
 
     return seconds > 0 ? Math.min(RETRY_AFTER_MAX_MS, seconds * 1000) : 0;

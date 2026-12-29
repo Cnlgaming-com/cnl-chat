@@ -784,6 +784,192 @@ describe('ChatV2Transport with staffAlerts', () => {
         expect(new Set(backend.names)).toEqual(new Set([ALERTS]));
     });
 
+    describe('a first snapshot that fails', () => {
+        const busy = () => failed('RETRYABLE_DEPENDENCY');
+        const askedAt: number[] = [];
+        /** Answers alerts with `answer`, and notes when each was asked. */
+        const failAlerts = (answer: () => unknown) => backend.override.set(ALERTS, () => {
+            askedAt.push(Date.now());
+
+            return answer();
+        });
+
+        /** Connects with the clock running, as each try waits for the one before. */
+        async function begin(ms = 100) {
+            const connected = transport.connect(ME);
+
+            connected.catch(() => undefined);
+            await settle();
+            ws.send({ kind: 'LISTENER_READY' });
+            await vi.advanceTimersByTimeAsync(ms);
+            await connected;
+        }
+
+        beforeEach(() => {
+            askedAt.length = 0;
+            fill(3, { alert: { waitingSince: iso(START), isNewSession: true } });
+            backend.override.set('GetChatV2MessagesWithReactions', () => ok('chatV2Messages', { items: [], nextCursor: null }));
+        });
+
+        it.each([
+            ['busy twice', busy, 2, 1],
+            ['a rate limit', () => failed('RATE_LIMITED'), 2, 1],
+            ['429 with Retry-After', () => new Response('Too many requests', { status: 429, headers: { 'Retry-After': '300' } }), 1, 5.1],
+            ['no answer', () => new Promise(() => undefined), 2, 1],
+        ])('turns alerts on without a reconnect after %s, and rings only for what is new', async (name, answer, asked, wait) => {
+            backend.write('001', 'Old question');
+            failAlerts(answer);
+            await begin(name === 'no answer' ? 60_100 : 100);
+            expect(store().status).toBe('off');
+            expect(askedAt).toHaveLength(asked);
+            backend.override.delete(ALERTS);
+            backend.write('002', 'Asked meanwhile');
+            backend.calls.length = 0;
+            events.length = 0;
+
+            // The inbox works meanwhile.
+            ws.send({ kind: 'INBOX', conversationId: '002' });
+            await settle();
+            expect(backend.names[0]).toBe(LIST);
+            expect(backend.count(ALERTS)).toBe(0);
+            expect(ids()[0]).toBe('002');
+            if (name === '429 with Retry-After') {
+                await minutes(4.9);
+                expect(backend.count(ALERTS)).toBe(0);
+            }
+
+            await minutes(wait);
+            ws.send({ kind: 'LISTENER_READY' });
+            await settle();
+            expect(store()).toMatchObject({ status: 'ready', unread: { total: 2 } });
+            expect(store().waiting.size).toBe(3);
+            expect(transport.capabilities.staffAlerts).toBe(true);
+            expect(ws.inbox.query).toContain('withNotices');
+            // The inbox on screen loads its list again, with alerts.
+            expect(events).toContainEqual({ type: 'conversations:restart' });
+            await load();
+            expect(arrivals).toEqual([]);
+
+            ws.send(...Object.values(backend.write('003', 'New')));
+            expect(arrivals).toMatchObject([{ conversationId: '003', toast: true, chime: true }]);
+        });
+
+        it('asks less and less often until it is answered, and leaves the inbox alone meanwhile', async () => {
+            failAlerts(busy);
+            await begin();
+            backend.calls.length = 0;
+            events.length = 0;
+            await minutes(60);
+
+            const waits = askedAt.slice(1).map((at, index) => at - askedAt[index]!).slice(1);
+
+            // The waits of the snapshot's own retries after two failures: 8 s doubling to 2 min, with jitter.
+            expect(waits.slice(0, 6)).toEqual([6000, 12_000, 24_000, 48_000, 90_000, 90_000]);
+            expect(Math.min(...waits.slice(4))).toBe(90_000);
+            expect(new Set(backend.names)).toEqual(new Set([ALERTS]));
+            expect(events).toEqual([]);
+            expect(store().status).toBe('off');
+
+            backend.override.delete(ALERTS);
+            await minutes(2);
+            expect(store().status).toBe('ready');
+        });
+
+        it.each([
+            ['switched off', () => { backend.staffAlerts = false; }],
+            ['rejected', () => { backend.staffAlerts = 'unknown'; }],
+            ['answered for a signed-out agent', () => backend.override.set(ALERTS, () => failed('UNAUTHENTICATED'))],
+        ])('stops once it is %s', async (_name, change) => {
+            failAlerts(busy);
+            await begin();
+            backend.override.delete(ALERTS);
+            change();
+            backend.calls.length = 0;
+            await minutes(60);
+
+            expect(backend.names).toEqual([ALERTS]);
+            expect(store().status).toBe('off');
+        });
+
+        it.each([
+            ['the session ends', () => transport.disconnect()],
+            ['the user is forgotten', () => transport.forget()],
+            ['another agent connects', async () => {
+                backend.viewer = () => 'agent-2';
+                backend.staffAlerts = false;
+                await connect({ id: 'agent-2', name: 'Bao' });
+            }],
+        ])('stops when %s, also while it is asking', async (_name, end) => {
+            for (const isAsking of [false, true]) {
+                failAlerts(busy);
+                await begin();
+                let release = () => undefined as void;
+
+                if (isAsking) {
+                    backend.override.set(ALERTS, () => {
+                        backend.override.delete(ALERTS);
+
+                        return new Promise((resolve) => {
+                            release = () => resolve(ok('chatV2StaffAlerts', { waiting: [], unread: [], changed: [], tooManyChanged: false, nextCursor: null, watermark: iso(START), serverTime: iso(START), viewerId: ME.id }));
+                        });
+                    });
+                    await vi.advanceTimersByTimeAsync(7000);
+                }
+                else {
+                    backend.override.delete(ALERTS);
+                }
+                await end();
+                await settle();
+                backend.calls.length = 0;
+                const { status } = store();
+
+                release();
+                await minutes(60);
+                expect(backend.names).toEqual([]);
+                expect(store().status).toBe(status);
+                transport.disconnect();
+                backend.viewer = () => ME.id;
+                backend.staffAlerts = true;
+            }
+        });
+
+        it('takes nothing of an answer for another agent', async () => {
+            failAlerts(busy);
+            await begin();
+            backend.override.delete(ALERTS);
+            backend.viewer = () => 'agent-2';
+            await minutes(1);
+
+            expect(store()).toMatchObject({ status: 'signedOut', unread: { total: 0 } });
+            expect(ids()).toEqual([]);
+            backend.calls.length = 0;
+            await minutes(60);
+            expect(backend.names).toEqual([]);
+        });
+
+        it('also when a look had just turned alerts on in an open chat', async () => {
+            backend.staffAlerts = 'unknown';
+            await start();
+            expect(store().status).toBe('off');
+            ws.send({ kind: 'LISTENER_READY' });
+            await settle();
+            backend.staffAlerts = true;
+            failAlerts(busy);
+            ws.send({ kind: 'LISTENER_READY' });
+            await settle();
+            ws.send({ kind: 'LISTENER_READY' });
+            await vi.advanceTimersByTimeAsync(4000);
+            expect(askedAt).toHaveLength(2);
+            expect(store().status).toBe('off');
+
+            backend.override.delete(ALERTS);
+            await minutes(1);
+            ws.send({ kind: 'LISTENER_READY' });
+            await settle();
+            expect(store().status).toBe('ready');
+        });
+    });
+
     it('drops the alerts of the user before, and their late answers (78)', async () => {
         fill(2, { alert: { waitingSince: iso(START), isNewSession: true } });
         await start();

@@ -209,6 +209,83 @@ describe('StaffAlertState', () => {
         expect(state.unreadOf('a')).toBe(0);
     });
 
+    describe('a snapshot asked before a signal and answered after it', () => {
+        /** Unread as the server had it when the snapshot was asked. */
+        const captured = { unread: [unread('a', 21, 1, 's1')] };
+        const rings = () => arrivals.map(({ conversationId, isRead, toast, chime }) => [conversationId, isRead, toast, chime]);
+
+        it.each([
+            ['the snapshot, then its notice', ['snapshot', 'notice']],
+            ['its notice, then the snapshot', ['notice', 'snapshot']],
+        ] as const)('announces a message that the open chat read meanwhile once: %s', (_name, order) => {
+            snapshot();
+            const mark = state.getMark();
+
+            state.applyNotice(readState('a', 22, 0, 's1'));
+            order.forEach(step => (step === 'snapshot' ? snapshot(captured, mark) : state.applyNotice(notice('a', 21, 1, 's1'))));
+            // Sent twice, and told by one more late snapshot.
+            state.applyNotice(notice('a', 21, 1, 's1'));
+            snapshot(captured, mark);
+
+            expect(rings()).toEqual([['a', true, true, true]]);
+            expect(state.getSnapshot().unread.total).toBe(0);
+        });
+
+        it('also when only the row told that it was read', () => {
+            snapshot();
+            const mark = state.getMark();
+
+            state.applyRows([row('a', { lastReadSequence: 's1' })]);
+            snapshot(captured, mark);
+            expect(arrivals).toEqual([]);
+            state.applyNotice(notice('a', 21, 1, 's1'));
+
+            expect(arrivals).toHaveLength(1);
+        });
+
+        it('announces a message it lists itself, and not again by its notice', () => {
+            snapshot();
+            snapshot(captured);
+            state.applyNotice(readState('a', 22, 0, 's1'));
+            state.applyNotice(notice('a', 21, 1, 's1'));
+
+            expect(rings()).toEqual([['a', undefined, true, true]]);
+        });
+
+        it.each([['', false], [', also one this agent had read', true]])('never announces a message that an agent answered meanwhile%s', (_name, isRead) => {
+            snapshot();
+            const mark = state.getMark();
+
+            state.applyNotice(readState('a', 22, 0, null));
+            if (isRead) {
+                state.applyRows([row('a', { lastReadSequence: 's1' })]);
+            }
+            snapshot(captured, mark);
+            state.applyNotice(notice('a', 21, 1, 's1'));
+
+            expect(arrivals).toEqual([]);
+        });
+
+        it('still announces the next message after an answered one', () => {
+            snapshot();
+            const mark = state.getMark();
+
+            state.applyNotice(readState('a', 22, 0, null));
+            snapshot(captured, mark);
+            state.applyNotice(notice('a', 23, 1, 's2'));
+
+            expect(rings()).toEqual([['a', undefined, true, true]]);
+        });
+
+        it('never announces a message that was read before this page opened', () => {
+            state.applyRows([row('a', { lastReadSequence: 's1' })]);
+            snapshot(captured);
+            state.applyNotice(notice('a', 21, 1, 's1'));
+
+            expect(arrivals).toEqual([]);
+        });
+    });
+
     it('does not chime for a question read before a snapshot that has only a newer "thanks"', () => {
         snapshot();
         state.applyRows([row('a', { lastReadSequence: 's2' })]);

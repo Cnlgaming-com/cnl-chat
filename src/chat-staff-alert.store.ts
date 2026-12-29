@@ -36,6 +36,8 @@ interface AlertChat {
     unread: number;
     unreadMark: number;
     unreadClearedAt?: number;
+    /** `unreadVersion` when a reply or Done last cleared it. */
+    answeredVersion?: number;
     /** The newest messages announced, or known when the store started. Kept after the chat is read. */
     announced?: string | undefined;
     announcedAudible?: string | undefined;
@@ -182,6 +184,9 @@ export class StaffAlertState {
         // Read by this agent. A reply or Done that cleared the notice says no sequence.
         if (signal.kind === 'READ_STATE') {
             chat.readThrough = latest(chat.readThrough, signal.sequence);
+            if (!signal.sequence && unreadCount === 0) {
+                chat.answeredVersion = Math.max(chat.answeredVersion ?? 0, unreadVersion);
+            }
         }
         this.takeUnread(conversationId, chat, unreadCount, unreadVersion, true);
         // The badge counts per kind, which only a snapshot can tell now.
@@ -233,10 +238,18 @@ export class StaffAlertState {
             unreadTold.add(conversationId);
             this.takeUnread(conversationId, chat, entry.count, entry.version, false);
 
+            // Asked before a reply or Done: handled by now, so its late notice is no news either.
+            const isAnswered = entry.version < (chat.answeredVersion ?? 0);
+
+            // Read by this agent meanwhile, with its notice still to come: that one announces it (see `applyNotice`).
+            if (!isFirst && !isAnswered && !isAfter(entry.lastSequence, chat.readThrough)) {
+                return;
+            }
+
             const found = this.takeArrival(chat, entry.lastSequence, entry.audibleSequence, chat.readThrough);
             const preview = previews.get(conversationId);
 
-            if (found) {
+            if (found && !isAnswered) {
                 news.push({ conversationId, chat, preview: preview?.sequence === entry.lastSequence ? preview.preview : undefined, ...found });
             }
         });
