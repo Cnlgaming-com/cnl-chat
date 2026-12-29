@@ -6,6 +6,7 @@ import { message as antdMessage } from 'antd';
 import { createContext, use, useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { ChatAlertPreferences } from './chat-alert.util.ts';
+import type { ChatTemplate } from './chat-template.ts';
 import type { ChatTranslate } from './chat-text.ts';
 import type { ChatCapabilities, ChatConnectionStatus, ChatConversation, ChatMessage, ChatTransport, ChatUnreadSummary, ChatUser } from './chat.type.ts';
 
@@ -44,6 +45,9 @@ interface ChatContextValue {
     isStaff: boolean;
     /** Display name for the support team identity (defaults to `'Cnlgaming Support'`). */
     supportTeamName: string;
+    /** Staff: what `/` offers in the message box. */
+    templates?: ChatTemplate[] | undefined;
+    getTemplateLanguage?: ChatProviderProps['getTemplateLanguage'];
     /** Called after a message is saved. */
     onMessageSent?: ((conversation: ChatConversation, message: ChatMessage) => void) | undefined;
 }
@@ -104,11 +108,21 @@ export interface ChatProviderProps {
     appearance?: ChatAppearance;
     /** Support team display name. Overrides the transport's `supportTeamName`; defaults to `'Cnlgaming Support'`. */
     supportTeamName?: string;
+    /**
+     * Staff: ready-made texts. Typing `/` in the message box lists them, and picking one puts its text in
+     * place of the shortcut. Leave out inactive ones. Without templates, and for customers, `/` does nothing.
+     */
+    templates?: ChatTemplate[] | undefined;
+    /**
+     * Staff: which language's text to insert in this chat, asked each time the list opens. English when it
+     * answers nothing, fails or takes over 3 seconds, or when a template has no text in that language.
+     */
+    getTemplateLanguage?: ((conversation: ChatConversation) => Promise<string | null | undefined>) | undefined;
     /** Called after each message is saved, e.g. to stop an alert for that conversation. */
     onMessageSent?: (conversation: ChatConversation, message: ChatMessage) => void;
 }
 
-export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, appearance = 'dark', supportTeamName, onMessageSent }: ChatProviderProps) {
+export function ChatProvider({ transport, me, children, translate, locale, notify = DEFAULT_NOTIFY, loginPrompt, alerts = true, appearance = 'dark', supportTeamName, templates, getTemplateLanguage, onMessageSent }: ChatProviderProps) {
     const [connection, setConnection] = useState<ChatConnectionStatus>('connecting');
     const [conversations, setConversations] = useState<ChatConversation[]>([]);
     const [unread, setUnread] = useState<ChatUnreadSummary | null>(null);
@@ -319,8 +333,10 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
         appearance,
         isStaff,
         supportTeamName: resolvedSupportTeamName,
+        templates,
+        getTemplateLanguage,
         onMessageSent,
-    }), [transport, restarts, me, isAccountReady, connection, conversations, unread, staffUnread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, onMessageSent]);
+    }), [transport, restarts, me, isAccountReady, connection, conversations, unread, staffUnread, onlineUsers, alertPreferences, setAlertPreferences, watchConversation, notify, loginPrompt, alerts, appearance, isStaff, resolvedSupportTeamName, templates, getTemplateLanguage, onMessageSent]);
 
     return (
         <ChatContext value={value}>

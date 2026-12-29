@@ -1,0 +1,172 @@
+'use client';
+
+import { useEffect, useId, useRef, useState } from 'react';
+
+import type { ChatTemplate } from './chat-template.ts';
+import type { ChatConversation } from './chat.type.ts';
+
+import { useChat } from './chat-provider.tsx';
+import { filterTemplates, findTemplateToken, insertTemplate, pickTemplateText } from './chat-template.ts';
+import { CHAT_MAX_TEXT_LENGTH } from './chat.util.ts';
+
+/** An agent waits no longer than this for the customer's language, then gets English. */
+const LANGUAGE_TIMEOUT_MS = 3000;
+
+const NO_TEMPLATES: ChatTemplate[] = [];
+
+interface ChatTemplatesParams {
+    conversation: ChatConversation;
+    value: string;
+    isLocked: boolean;
+    /** Puts the text in the message box. */
+    onInsert: (value: string, caret: number) => void;
+    onTooLong: () => void;
+}
+
+/** The `/` list above the message box: what it shows, and picking from it by keyboard or click. */
+export function useChatTemplates({ conversation, value, isLocked, onInsert, onTooLong }: ChatTemplatesParams) {
+    const { isStaff, templates, getTemplateLanguage } = useChat();
+    const listId = useId();
+    const [caret, setCaret] = useState(0);
+    const [isFocused, setIsFocused] = useState(false);
+    const [activeId, setActiveId] = useState<string | null>(null);
+    /** Escape hides the list for the word being written, until another one starts. */
+    const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+    /** Which chat this language is for. `null` while it is being asked. */
+    const [answer, setAnswer] = useState<{ conversationId: string; language: string | undefined } | null>(null);
+    /** Picked before the language was known. */
+    const [pickedId, setPickedId] = useState<string | null>(null);
+
+    const token = isStaff && isFocused && !isLocked ? findTemplateToken(value, Math.min(caret, value.length)) : null;
+    const tokenStart = token?.start ?? null;
+    const items = token && token.start !== dismissedAt ? filterTemplates(templates ?? NO_TEMPLATES, token.query) : NO_TEMPLATES;
+    const isOpen = items.length > 0;
+    const activeIndex = Math.max(0, items.findIndex(({ id }) => id === activeId));
+    const isLanguageKnown = !getTemplateLanguage || answer?.conversationId === conversation.id;
+    const language = isLanguageKnown ? answer?.language : undefined;
+
+    // Another word: its list shows again, from the top.
+    const [lastStart, setLastStart] = useState(tokenStart);
+
+    if (lastStart !== tokenStart) {
+        setLastStart(tokenStart);
+        setDismissedAt(null);
+        setActiveId(null);
+        setPickedId(null);
+    }
+
+    const latest = useRef({ conversation, getTemplateLanguage });
+
+    useEffect(() => {
+        latest.current = { conversation, getTemplateLanguage };
+    });
+
+    // Asked each time the list opens: the customer may have changed the site's language since.
+    useEffect(() => {
+        const { conversation: current, getTemplateLanguage: ask } = latest.current;
+
+        if (!isOpen || !ask) {
+            return;
+        }
+
+        let isStale = false;
+        const settle = (found?: string) => {
+            if (!isStale) {
+                isStale = true;
+                setAnswer({ conversationId: current.id, language: found });
+            }
+        };
+        const timer = setTimeout(settle, LANGUAGE_TIMEOUT_MS);
+
+        setAnswer(null); // eslint-disable-line react-hooks/set-state-in-effect
+        Promise.resolve().then(() => ask(current)).then(found => settle(found ?? undefined), () => settle());
+
+        return () => {
+            isStale = true;
+            clearTimeout(timer);
+        };
+    }, [isOpen, conversation.id]);
+
+    const insert = (template: ChatTemplate) => {
+        const text = pickTemplateText(template, language)?.text;
+
+        if (!token || text === undefined) {
+            return;
+        }
+
+        const next = insertTemplate(value, token, text);
+
+        if (next.value.length > CHAT_MAX_TEXT_LENGTH) {
+            setDismissedAt(token.start);
+            onTooLong();
+
+            return;
+        }
+        setCaret(next.caret);
+        onInsert(next.value, next.caret);
+    };
+
+    const pick = (template: ChatTemplate) => {
+        if (isLanguageKnown) {
+            insert(template);
+        }
+        else {
+            setPickedId(template.id);
+        }
+    };
+
+    const picked = isLanguageKnown && pickedId ? items.find(({ id }) => id === pickedId) : undefined;
+
+    useEffect(() => {
+        if (picked) {
+            setPickedId(null); // eslint-disable-line react-hooks/set-state-in-effect
+            insert(picked);
+        }
+    });
+
+    /** Returns whether the key was the list's, so the message box leaves it alone. */
+    const handleKeyDown = (event: React.KeyboardEvent): boolean => {
+        if (!isOpen || event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+        }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            const step = event.key === 'ArrowDown' ? 1 : -1;
+
+            setActiveId(items[(activeIndex + step + items.length) % items.length]!.id);
+            setPickedId(null);
+        }
+        else if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
+            pick(items[activeIndex]!);
+        }
+        else if (event.key === 'Escape') {
+            setDismissedAt(tokenStart);
+            setPickedId(null);
+        }
+        else {
+            return false;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+
+        return true;
+    };
+
+    return {
+        listId,
+        isOpen,
+        items,
+        activeIndex,
+        language,
+        isLanguageKnown,
+        pickedId,
+        pick,
+        setActive: (template: ChatTemplate) => setActiveId(template.id),
+        handleKeyDown,
+        /** Where the caret is, from every event of the message box that may move it. */
+        handleCaret: (element: HTMLTextAreaElement) => {
+            setIsFocused(true);
+            setCaret(element.selectionStart);
+        },
+        handleBlur: () => setIsFocused(false),
+    };
+}

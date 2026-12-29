@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.25 - 2026-12-29
+
+### For staff
+
+- **Message templates.** Typing `/` in the message box lists ready-made texts by their shortcut. Tab, Enter or a
+  click puts the text in place of the shortcut, in the customer's language where the template has it. The app
+  gives them with the new `ChatProvider` props `templates` and `getTemplateLanguage`. Without `templates`, and
+  for customers, nothing changes.
+
 ## 0.7.24 - 2026-12-29
 
 Works with an older backend too. A backend can have staff alerts, send keys, both or neither.

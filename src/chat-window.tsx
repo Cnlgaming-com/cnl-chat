@@ -507,6 +507,7 @@ function OpenChatWindow({ conversation, autoFocus, onBack, headerActions, classN
 
             <ChatComposer
                 ref={composerRef}
+                conversation={conversation}
                 replyTo={replyTo}
                 editing={editing}
                 isDisabled={thread.status !== 'ready'}

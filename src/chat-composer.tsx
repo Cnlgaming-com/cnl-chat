@@ -4,18 +4,20 @@ import type { GetRef } from 'antd';
 
 import { AudioOutlined, CloseOutlined, DeleteOutlined, EnvironmentOutlined, PaperClipOutlined, ReloadOutlined, SendOutlined, SmileOutlined } from '@ant-design/icons';
 import { Button, Dropdown, Input, Progress, Tooltip } from 'antd';
-import { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 
 import type { ChatText } from './chat-text.ts';
-import type { ChatCapabilities, ChatFailureReason, ChatMessage } from './chat.type.ts';
+import type { ChatCapabilities, ChatConversation, ChatFailureReason, ChatMessage } from './chat.type.ts';
 import type { ChatImageDraft } from './use-image-drafts.ts';
 import type { VoiceRecorderError, VoiceRecording } from './use-voice-recorder.ts';
 
 import { ChatEmojiPicker } from './chat-emoji-picker.tsx';
 import { FAILURE_COPY } from './chat-message-bubble.tsx';
 import { useChat } from './chat-provider.tsx';
+import { ChatTemplateList, templateOptionId } from './chat-template-list.tsx';
 import { getMessagePreview, useChatText } from './chat-text.ts';
 import { attachmentErrorValues, CHAT_MAX_TEXT_LENGTH, formatDuration } from './chat.util.ts';
+import { useChatTemplates } from './use-chat-templates.ts';
 import { canSendMessage } from './use-image-drafts.ts';
 import { useVoiceRecorder } from './use-voice-recorder.ts';
 
@@ -30,6 +32,7 @@ export interface ChatComposerHandle {
 
 interface ChatComposerProps {
     ref?: React.Ref<ChatComposerHandle>;
+    conversation: ChatConversation;
     replyTo: ChatMessage | null;
     editing: ChatMessage | null;
     /** The message being written. An edit has its own text and leaves this alone. */
@@ -149,6 +152,7 @@ function contextBannerCopy(replyTo: ChatMessage | null, editing: ChatMessage | n
 
 export function ChatComposer({
     ref,
+    conversation,
     replyTo,
     editing,
     draftText,
@@ -171,7 +175,7 @@ export function ChatComposer({
 }: ChatComposerProps) {
     const chatText = useChatText();
     const { text } = chatText;
-    const { capabilities, appearance } = useChat();
+    const { capabilities, appearance, notify } = useChat();
     const isClassic = appearance === 'classic';
     const canAttach = capabilities.files || capabilities.images;
     const attachItems = [
@@ -270,6 +274,29 @@ export function ChatComposer({
         }
         typingTimer.current = setTimeout(stopTyping, TYPING_IDLE_MS);
     };
+
+    /** Where the caret goes once the box shows the inserted text. */
+    const nextCaret = useRef<number | null>(null);
+    const templates = useChatTemplates({
+        conversation,
+        value,
+        isLocked,
+        onInsert: (next, caret) => {
+            nextCaret.current = caret;
+            handleChange(next);
+        },
+        onTooLong: () => notify.error(text('templateTooLong', { limit: CHAT_MAX_TEXT_LENGTH })),
+    });
+
+    useLayoutEffect(() => {
+        const caret = nextCaret.current;
+
+        if (caret !== null) {
+            nextCaret.current = null;
+            inputRef.current?.focus();
+            inputRef.current?.resizableTextArea?.textArea.setSelectionRange(caret, caret);
+        }
+    }, [value]);
 
     const submit = () => {
         const trimmed = value.trim();
@@ -377,8 +404,19 @@ export function ChatComposer({
             readOnly={isLocked}
             autoSize={{ minRows: 1, maxRows: 5 }}
             autoFocus={autoFocus}
-            onChange={event => handleChange(event.target.value)}
+            {...(templates.isOpen
+                ? { 'aria-autocomplete': 'list', 'aria-controls': templates.listId, 'aria-activedescendant': templateOptionId(templates.listId, templates.activeIndex) }
+                : {})}
+            onChange={(event) => {
+                templates.handleCaret(event.target);
+                handleChange(event.target.value);
+            }}
+            onSelect={event => templates.handleCaret(event.currentTarget)}
+            onBlur={templates.handleBlur}
             onKeyDown={(event) => {
+                if (templates.handleKeyDown(event)) {
+                    return;
+                }
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                     event.preventDefault();
                     submit();
@@ -424,6 +462,18 @@ export function ChatComposer({
 
     const aboveBox = (
         <>
+            {templates.isOpen && (
+                <ChatTemplateList
+                    id={templates.listId}
+                    items={templates.items}
+                    activeIndex={templates.activeIndex}
+                    language={templates.language}
+                    isLanguageKnown={templates.isLanguageKnown}
+                    pickedId={templates.pickedId}
+                    onPick={templates.pick}
+                    onActive={templates.setActive}
+                />
+            )}
             {banner && <ContextBanner {...banner} closeLabel={text('cancel')} isLocked={isLocked} onClose={onCancelContext} />}
             {!editing && images.length > 0 && <ImageTray images={images} isLocked={isLocked} onCancel={onCancelImage} onRetry={onRetryImage} />}
             {!editing && sendFailure && (
@@ -434,7 +484,7 @@ export function ChatComposer({
 
     if (isClassic) {
         return (
-            <div className="shrink-0">
+            <div className="relative shrink-0">
                 {aboveBox}
                 <div className="flex items-end gap-2 bg-(--cnl-chat-composer-bg) px-4 py-3">
                     <div className="flex min-w-0 flex-1 items-end rounded-lg bg-(--cnl-chat-input-bg) py-1 pr-1 pl-3">
@@ -450,7 +500,7 @@ export function ChatComposer({
     }
 
     return (
-        <div className="shrink-0">
+        <div className="relative shrink-0">
             {aboveBox}
             <div className="flex items-end gap-1 border-0 border-t border-solid border-(--cnl-chat-border) p-2.5">
                 {emojiButton}

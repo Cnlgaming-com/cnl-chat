@@ -174,6 +174,20 @@ Each conversation carries its backend id (`remoteId`), `orderId`, `done` and `ma
 | `loginPrompt` | Plain "log in" text | What a logged-out visitor sees |
 | `alerts` | `true` | The chat's own message sound and browser notifications. Turn off when the app alerts on its own |
 | `onMessageSent` | none | Called after each message is saved |
+| `templates` | none | Staff: `{ id, shortcut, texts: [{ language, text }] }[]`, see below |
+| `getTemplateLanguage` | English | Staff: `(conversation) => Promise<string \| null \| undefined>`, the language to insert in that chat |
+
+### Message templates (staff)
+
+With `templates`, an agent who types `/` at the start of a message or after a space gets the shortcuts in a
+list above the message box. Typing on narrows it. Tab, Enter or a click puts the template's text in place of
+the shortcut and keeps the rest of the message; the arrow keys choose and Escape closes. Nothing is sent until
+the agent sends it. The chat lists everything in `templates`, so leave inactive ones out.
+
+The text is the one in the language `getTemplateLanguage` answers with, which the chat asks each time the list
+opens. Without a text in that language, without an answer in 3 seconds or after an error it is the `en` text,
+or else the template's first one. The list shows which language it will insert. The app loads and manages the
+templates; the transport knows nothing about them.
 
 ### Unread badge (storefront)
 
