@@ -134,6 +134,13 @@ export const CHAT_COPY = {
     sentTickHint: 'Sent, not read yet',
     /** General chat header (customer side) before any agent has replied in the current case. */
     supportWillReply: 'Our support team will reply here',
+    /** Names the list that `/` opens above the message box (staff). */
+    templates: 'Message templates',
+    templatesHint: '↑ ↓ to choose, Tab or Enter to insert, Esc to close',
+    templatesHintLanguages: '↑ ↓ to choose, ← → for the language, Tab or Enter to insert, Esc to close',
+    templateLanguage: 'Language of the text',
+    templateCustomerLanguage: 'The customer\'s language',
+    templateTooLong: 'With this template the message would be too long. The limit is {limit} characters.',
     typingOne: '{name} is typing…',
     typingMany: 'Several people are typing…',
     /** Read by screen readers on a conversation with unread messages. `{count}` is 2 or more. */

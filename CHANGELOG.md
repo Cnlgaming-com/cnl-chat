@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.26 - 2026-12-30
+
+### For staff
+
+- **Message templates.** Typing `/` in the message box lists ready-made texts by their shortcut. Tab, Enter or a
+  click puts the text in place of the shortcut, in the customer's language where the template has it. An agent
+  can choose another language in the list, by click or with ← →, and the chat keeps it. The app
+  gives them with the new `ChatProvider` props `templates` and `getTemplateLanguage`. Without `templates`, and
+  for customers, nothing changes.
+
 ## 0.7.25 - 2026-12-30
 
 - **A photo message that was saved is reported although its chat was left.** When its answer got lost, it was
