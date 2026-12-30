@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.25 - 2026-12-29
+## 0.7.26 - 2026-12-30
 
 ### For staff
 
@@ -9,6 +9,16 @@
   can choose another language in the list, by click or with ← →, and the chat keeps it. The app
   gives them with the new `ChatProvider` props `templates` and `getTemplateLanguage`. Without `templates`, and
   for customers, nothing changes.
+
+## 0.7.25 - 2026-12-30
+
+- **A photo message that was saved is reported although its chat was left.** When its answer got lost, it was
+  sent again and that failed too, `onMessageSent` came only once the chat was opened again. Now it is called
+  as soon as the second send fails, once, if the chat had shown the saved message by then. The photos, text
+  and quote leave the message box as before.
+- **Nothing more is asked for a customer who signed out.** A request still on its way is not repeated and
+  makes no other one. `ChatProvider` now calls the transport's `forget()` for customers too when `me` is
+  `null`, as it did for staff.
 
 ## 0.7.24 - 2026-12-29
 

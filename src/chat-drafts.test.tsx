@@ -1053,6 +1053,63 @@ describe('the composer\'s draft', () => {
                 expect(app.onMessageSent).toHaveBeenCalledTimes(1);
             });
 
+            it.each([['its answer gets lost too', TEMPORARY], ['the server refuses it', RATE_LIMITED]])('E1 is reported once when it showed while sent again, the chat was left, and %s', async (_name, reason) => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                const second = await sendAgain();
+
+                arrive(message);
+                app.leave();
+                expect(app.onMessageSent).not.toHaveBeenCalled();
+                await second.fail(reason);
+
+                expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+                expect(app.onMessageSent).toHaveBeenCalledWith(expect.objectContaining({ title: CHAT_X.orderCode }), expect.objectContaining({ id: 'lost-1' }));
+                // Not in the chat's history here, so only the draft itself can have been emptied.
+                await app.open();
+                expect(composer().value).toBe('');
+                expect(tray()).toEqual([]);
+                expect(alerts()).toEqual([]);
+                expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+            });
+
+            it('E2 is reported once when it showed while sent again, the chat was left, and that send succeeds', async () => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                const second = await sendAgain();
+
+                arrive(message);
+                app.leave();
+                await second.confirm({ id: 'lost-1' });
+                expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+
+                await app.open();
+                expect(log().getAllByText('look')).toHaveLength(1);
+                expect(composer().value).toBe('');
+                expect(tray()).toEqual([]);
+                expect(app.onMessageSent).toHaveBeenCalledTimes(1);
+            });
+
+            it('E3 stays not sent when the chat was left and no saved message had shown', async () => {
+                const { app, send, message } = await loseAnswer();
+
+                await send.fail(TEMPORARY);
+                const second = await sendAgain();
+
+                // Reads the same, but has another photo.
+                arrive({ ...message, attachment: uploaded('att-x', 'x.jpg'), attachments: [uploaded('att-x', 'x.jpg')] });
+                app.leave();
+                await second.fail(TEMPORARY);
+                await app.open();
+
+                expect(composer().value).toBe('look');
+                expect(trayStates()).toEqual(['uploaded']);
+                expect(alerts()).toHaveLength(1);
+                expect(app.onMessageSent).not.toHaveBeenCalled();
+            });
+
             it('F4 is forgotten when the user signs out', async () => {
                 const { app, send, message } = await loseAnswer();
 
@@ -1275,6 +1332,27 @@ describe('the composer\'s draft', () => {
             drafts.settleSent('chat', [message]);
             expect(onSaved).toHaveBeenCalledTimes(1);
             expect(records()).toBe(0);
+        });
+
+        it('E4 settles nothing for the next account when the drafts are cleared while a send runs', async () => {
+            await add('a.jpg');
+            await send().fail(new ChatTransportError('temporary'));
+
+            const last = send();
+
+            drafts.settleSent('chat', [savedMessage(last.draft)]);
+            drafts.clear();
+            // The next account's own message, on its way when the former one's send fails.
+            await add('b.jpg');
+            drafts.setText('chat', 'look');
+            const next = send();
+
+            await last.fail(new ChatTransportError('temporary'));
+            expect(drafts.get('chat').isSending).toBe(true);
+            await next.fail(new ChatTransportError('temporary'));
+
+            expect(onSaved).not.toHaveBeenCalled();
+            expect(drafts.get('chat')).toMatchObject({ text: 'look', isSending: false, sendFailure: 'temporary', images: [{ name: 'b.jpg', status: 'uploaded' }] });
         });
     });
 
