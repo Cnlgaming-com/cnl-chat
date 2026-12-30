@@ -352,3 +352,159 @@ describe('an Order chat opened from the bell before the list has loaded (Chat v2
         expect(box().value).toBe('half a reply');
     }, 20_000);
 });
+
+describe('a customer who signs out (Chat v2)', () => {
+    const CHAT = 'ORDER-o-1';
+    const HELLO = 'Hi, how can we help?';
+    const draft = { clientId: 'local-1', conversationId: CHAT, kind: 'text' as const, text: 'late' };
+    let backend: FakeBackend;
+    let ws: FakeWs;
+    let transport: ChatV2Transport;
+    /** Holds every answer until it settles. */
+    let gate: Promise<void> | undefined;
+    let isLost: boolean;
+
+    const view = (me: ChatUser | null) => <ChatProvider transport={transport} me={me} alerts={false} loginPrompt="Log in"><ChatBox orderId="o-1" orderCode="ORD-1" /></ChatProvider>;
+    const box = () => screen.getByRole('textbox', { name: /message/i }) as HTMLTextAreaElement;
+
+    beforeEach(() => {
+        window.matchMedia ??= vi.fn().mockImplementation(() => ({
+            matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(),
+        }));
+        globalThis.ResizeObserver ??= class {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+        };
+        gate = undefined;
+        isLost = false;
+        backend = new FakeBackend();
+        ws = new FakeWs();
+        const stored = [remoteMessage('m1', 's1', { body: HELLO })];
+
+        backend.on('GetChatV2Conversation', ({ variables: { input } }: Call) => ok('chatV2Conversation', input?.['orderId'] || input?.['conversationId'] === 'conv-1'
+            ? conversation({ id: 'conv-1', channel: 'ORDER', orderId: 'o-1', latestMessageSequence: stored.at(-1)!.sequence })
+            : null));
+        backend.on('GetChatV2Messages', () => ok('chatV2Messages', { items: [...stored], nextCursor: null }));
+        backend.on('MarkChatV2Read', () => ok('markChatV2Read', { lastReadSequence: 's1' }));
+        backend.on('SendChatV2Message', ({ variables: { input } }: Call) => {
+            const sequence = `s${stored.length + 1}`;
+            const sentAt = '2026-11-27T03:05:00.000Z';
+
+            stored.push(remoteMessage(`m${stored.length + 1}`, sequence, { kind: 'CUSTOMER', authorId: ME.id, body: input?.['text'], sentAt }));
+
+            return ok('sendChatV2Message', { kind: 'CREATED', conversationId: 'conv-1', messageId: stored.at(-1)!.id, sequence, sentAt });
+        });
+        transport = new ChatV2Transport({
+            graphqlUrl: `${API}/graphql`,
+            graphqlWsUrl: 'ws://api.test/graphql',
+            apiOrigin: API,
+            fetch: async (input, init) => {
+                const held = gate;
+                const response = await backend.fetch(input, init);
+
+                await held;
+                if (held && isLost) {
+                    throw new TypeError('Failed to fetch');
+                }
+
+                return response;
+            },
+            createWsClient: ws.create,
+            sleep: async () => undefined,
+        });
+    });
+
+    afterEach(() => {
+        cleanup();
+        transport.disconnect();
+    });
+
+    async function open(me: ChatUser | null) {
+        const { rerender } = render(view(me));
+
+        await act(flush);
+
+        return (next: ChatUser | null) => act(async () => {
+            rerender(view(next));
+            await flush();
+        });
+    }
+
+    /** Sends from the message box, and gets a live message: the chat works. */
+    async function expectWorkingChat(text: string) {
+        await screen.findByText(HELLO, undefined, { timeout: 10_000 });
+        fireEvent.change(box(), { target: { value: text } });
+        await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+            await flush();
+        });
+        expect(screen.getAllByText(text)).toHaveLength(1);
+        expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+        expect(ws.active.filter(({ payload }) => payload.query.includes('chatV2Updates'))).toHaveLength(1);
+    }
+
+    const requests: Array<[string, string, () => Promise<unknown>]> = [
+        ['read', 'GetChatV2Messages', () => transport.listMessages(CHAT)],
+        ['"mark read"', 'MarkChatV2Read', () => transport.markRead(CHAT, { id: 'm1', createdAt: '2026-11-27T03:00:00.000Z', sequence: 's1' })],
+        ['send', 'SendChatV2Message', () => transport.sendMessage(draft)],
+    ];
+
+    it.each(requests.flatMap(([name, operation, start]) => [false, true].map(lost => [name, lost ? 'gets lost' : 'arrives', operation, start, lost] as const)))(
+        'E5 makes no request after a %s whose answer %s after the sign-out',
+        async (_name, _answer, operation, start, lost) => {
+            const show = await open(ME);
+
+            await screen.findByText(HELLO, undefined, { timeout: 10_000 });
+            await act(flush);
+
+            let release = () => {};
+
+            isLost = lost;
+            gate = new Promise((resolve) => {
+                release = resolve;
+            });
+            const before = backend.count(operation);
+            const running = Promise.allSettled([start()]);
+
+            await act(flush);
+            expect(backend.count(operation)).toBe(before + 1);
+            await show(null);
+            const { length } = backend.calls;
+
+            gate = undefined;
+            release();
+            await act(async () => {
+                await running;
+                await flush();
+            });
+
+            expect(backend.calls.slice(length).map(call => call.operationName)).toEqual([]);
+            expect(ws.active).toHaveLength(0);
+        },
+        20_000,
+    );
+
+    it('E6 opens the chat when a guest signs in after the page has loaded', async () => {
+        const show = await open(null);
+
+        expect(screen.getByText('Log in')).toBeTruthy();
+        expect(backend.calls).toEqual([]);
+        await show(ME);
+
+        await expectWorkingChat('first question');
+    }, 20_000);
+
+    it('E6 opens the chat again when the same customer signs in again', async () => {
+        const show = await open(ME);
+
+        await expectWorkingChat('first question');
+        await show(null);
+        expect(screen.queryByText(HELLO)).toBeNull();
+        expect(ws.active).toHaveLength(0);
+        await show(ME);
+
+        expect(await screen.findAllByText('first question', undefined, { timeout: 10_000 })).toHaveLength(1);
+        await expectWorkingChat('second question');
+    }, 20_000);
+});

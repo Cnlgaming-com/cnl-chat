@@ -340,7 +340,11 @@ export interface ChatTransport {
     readonly staffAlerts?: StaffAlertStore;
     connect: (me: ChatUser) => Promise<void>;
     disconnect: () => void;
-    /** The user is gone: disconnects and drops everything loaded for them. `disconnect` keeps it for the same user's next `connect`. */
+    /**
+     * The user, staff or customer, is gone: disconnects and drops everything loaded for them. `disconnect`
+     * keeps it for the same user's next `connect`. `ChatProvider` calls it whenever `me` is `null`, also
+     * before anyone has signed in.
+     */
     forget?: () => void;
     /** Returns the unsubscribe function. */
     subscribe: (listener: ChatEventListener) => () => void;

@@ -241,9 +241,8 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
             setConversations([]);
         }
         if (!meId) {
-            if (isStaff) {
-                transport.forget?.();
-            }
+            // Customers too: a request of theirs still on its way is then neither repeated nor followed by another.
+            transport.forget?.();
 
             return;
         }
