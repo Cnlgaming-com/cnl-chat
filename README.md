@@ -140,6 +140,7 @@ After a sign-out the open chat and its unsent draft stay on screen, with a Retry
 sign in again. When `me` becomes another agent or `null`, `ChatProvider` clears everything (for `null`
 with the transport's `forget()`), and no answer asked for the former agent comes in any more. Without
 `ChatProvider`, call `forget()` on logout yourself; `disconnect()` keeps the data for the same user.
+`ChatProvider` calls `forget()` for customers too when `me` is `null`.
 
 Staff-only transport methods:
 

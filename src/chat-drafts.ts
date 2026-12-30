@@ -41,6 +41,11 @@ interface Draft {
     state: ChatDraftState;
     /** The files behind `state.images`, by key. */
     entries: Map<string, DraftEntry>;
+    /**
+     * Messages with photos of an earlier or this try, by id, that `settleSent` was given while a send was
+     * on its way. Settled once that send fails. Kept here, so they are gone with the draft.
+     */
+    seenWhileSending?: Map<string, ChatMessage>;
 }
 
 /**
@@ -65,6 +70,11 @@ interface Attempt {
 const EMPTY: ChatDraftState = { text: '', replyTo: null, images: [], isSending: false };
 
 let nextKey = 0;
+
+/** Whether `saved` has a photo of this try. */
+function isAnsweredBy(attempt: Attempt, saved: ChatMessage): boolean {
+    return attachmentsOf(saved).some(({ id }) => !!id && attempt.photos.has(id));
+}
 
 function listen<T>(listeners: Map<string, Set<T>>, id: string, listener: T): () => void {
     const current = listeners.get(id) ?? new Set<T>();
@@ -237,11 +247,23 @@ export class ChatDraftStore {
     /**
      * Finds messages with photos that were saved although their answer got lost, among the chat's
      * messages, and takes them out of the draft: their photos always, the text and quote only when one of
-     * those photos was still there and both are the saved ones. What was changed since stays.
+     * those photos was still there and both are the saved ones. What was changed since stays. While a
+     * send is on its way they wait: its own answer comes first, and they are settled if it fails.
      */
     settleSent(conversationId: string, messages: ChatMessage[]): void {
-        // While one is on its way, its own answer comes first.
-        if (!this.attempts.has(conversationId) || this.get(conversationId).isSending) {
+        const attempted = this.attempts.get(conversationId);
+        const draft = this.drafts.get(conversationId);
+
+        if (!attempted) {
+            return;
+        }
+        if (draft?.state.isSending) {
+            for (const message of messages) {
+                if (message.delivery === 'sent' && attempted.some(attempt => isAnsweredBy(attempt, message))) {
+                    (draft.seenWhileSending ??= new Map()).set(message.id, message);
+                }
+            }
+
             return;
         }
         for (const message of messages) {
@@ -342,7 +364,12 @@ export class ChatDraftStore {
 
             attempt.mayBeSaved ||= mayBeSavedAfter(error);
             if (this.isCurrent(conversationId, draft)) {
+                const seen = [...draft.seenWhileSending?.values() ?? []];
+
+                delete draft.seenWhileSending;
                 this.failSend(conversationId, draft, reason);
+                // The chat may have been left since, so nothing else would look at them again.
+                this.settleSent(conversationId, seen);
             }
 
             return;
@@ -364,7 +391,7 @@ export class ChatDraftStore {
      */
     private takeAttempts(conversationId: string, saved: ChatMessage, answered?: Attempt): Attempt[] {
         const attempts = this.attempts.get(conversationId) ?? [];
-        const isTaken = (attempt: Attempt) => attempt === answered || attachmentsOf(saved).some(({ id }) => !!id && attempt.photos.has(id));
+        const isTaken = (attempt: Attempt) => attempt === answered || isAnsweredBy(attempt, saved);
 
         this.keepAttempts(conversationId, attempt => !isTaken(attempt));
 
