@@ -265,6 +265,8 @@ export type ChatEvent
         | { type: 'read'; conversationId: string; userId: string; readAt?: string; sequence?: string }
         | { type: 'unread'; unread: ChatUnreadSummary }
         | { type: 'presence'; userId: string; isOnline: boolean }
+        /** Staff only: the server refused this session as signed out; the transport has stopped. */
+        | { type: 'signedOut' }
         | { type: 'connection'; status: ChatConnectionStatus };
 
 export type ChatEventListener = (event: ChatEvent) => void;

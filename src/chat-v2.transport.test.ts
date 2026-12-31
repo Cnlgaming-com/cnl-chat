@@ -1522,6 +1522,18 @@ describe('ChatV2Transport', () => {
             expect(events.filter(event => event.type === 'connection').at(-1)).toEqual({ type: 'connection', status: 'failed' });
         });
 
+        it('emits no signedOut event for a customer when a request or socket close 4401 fails as signed out', async () => {
+            vi.useFakeTimers();
+            await transport.connect(ME);
+            transport.watch(`GENERAL-${ME.id}`);
+
+            backend.on('GetChatV2Conversation', () => graphqlError('UNAUTHENTICATED', 'no'));
+            await expect(transport.openConversation({})).rejects.toMatchObject({ reason: 'signedOut' });
+            ws.active[0]!.sink.error({ code: 4401, reason: 'Unauthorized' });
+
+            expect(events.filter(event => event.type === 'signedOut')).toEqual([]);
+        });
+
         it('stops for good when the backend refuses the Origin', async () => {
             vi.useFakeTimers();
             await transport.connect(ME);
