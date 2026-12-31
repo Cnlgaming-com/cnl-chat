@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.27 - 2027-01-01
+
+### For staff
+
+- **A staff chat stops when its session is over, also without pushed alerts.** Once the backend refuses a request,
+  an upload or the live connection as signed out, the transport sends nothing more until the next `connect()`.
+  Before, a chat without pushed alerts went on asking.
+- **New event `{ type: 'signedOut' }`,** sent once when that happens. A staff app should listen for it and check who
+  is signed in. Customers' chats behave as before.
+
 ## 0.7.26 - 2026-12-30
 
 ### For staff

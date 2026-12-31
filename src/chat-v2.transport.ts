@@ -1503,7 +1503,7 @@ export class ChatV2Transport implements ChatTransport {
     async loadAttachment(url: string): Promise<Blob> {
         const { generation, account } = this;
 
-        if (this.hasStaffAlerts && this.isSignedOut) {
+        if (this.isStaff && this.isSignedOut) {
             throw new ChatTransportError('signedOut');
         }
 
@@ -1512,7 +1512,9 @@ export class ChatV2Transport implements ChatTransport {
         if (!response.ok) {
             const error = uploadStatusError({ status: response.status });
 
-            this.noteSignedOut(error, generation);
+            if (!this.isStaff || this.isApiOrigin(url)) {
+                this.noteSignedOut(error, generation);
+            }
             throw error;
         }
 
@@ -2269,12 +2271,29 @@ export class ChatV2Transport implements ChatTransport {
      * The session is over: no request, timer or subscription is left, also in a hidden tab, until the
      * next `connect`. Only for a clear answer; a network error, 429 or 5xx never comes here.
      */
-    private signOutStaff(generation = this.generation): void {
+    private signOutStaff(generation = this.generation, isExpired = true): void {
+        if (generation === this.signedOutGeneration) {
+            return;
+        }
+
+        // Captured before disconnect/resetState can alter `hasStaffAlerts`.
+        const alertStatus = isExpired && !this.hasStaffAlerts ? 'off' : 'signedOut';
+        const stopped = this.generation + 1;
+
         this.signedOutGeneration = generation;
         this.disconnect();
+        if (this.generation !== stopped) {
+            return;
+        }
         this.isSignedOut = true;
-        this.alertState.reset('signedOut');
+        this.alertState.reset(alertStatus);
+        if (this.generation !== stopped) {
+            return;
+        }
         this.announce({ type: 'connection', status: 'failed' });
+        if (isExpired && this.generation === stopped) {
+            this.announce({ type: 'signedOut' });
+        }
     }
 
     /** Another agent is signed in now: unlike after an expired session, nothing of this one stays, on screen either. */
@@ -2286,7 +2305,7 @@ export class ChatV2Transport implements ChatTransport {
         // Told to the UI only, which keeps an open chat while it is on. The next `connect` turns it on again.
         this.capabilities = { ...this.capabilities, staffAlerts: false };
         this.emit({ type: 'conversation:removed', conversationIds });
-        this.signOutStaff(generation);
+        this.signOutStaff(generation, false);
     }
 
     /** `StaffAlertSync` is the only one that repeats this request. */
@@ -3382,6 +3401,15 @@ export class ChatV2Transport implements ChatTransport {
         });
     }
 
+    private isApiOrigin(url: string): boolean {
+        try {
+            return new URL(url, this.options.apiOrigin).origin === new URL(this.options.apiOrigin).origin;
+        }
+        catch {
+            return false;
+        }
+    }
+
     private resolveApiUrl(path: string | null | undefined): string | undefined {
         if (!path) {
             return undefined;
@@ -3544,7 +3572,7 @@ export class ChatV2Transport implements ChatTransport {
                     // graphql-ws already gave up on this socket. Reconnecting can't fix an Origin.
                     fail(new ChatTransportError('chatUnavailable', 'This site is not allowed to open chat.'));
                 }
-                else if (this.hasStaffAlerts && isCloseCode(error, UNAUTHORIZED)) {
+                else if (this.isStaff && isCloseCode(error, UNAUTHORIZED)) {
                     fail(new ChatTransportError('signedOut'));
                 }
                 else {
@@ -3620,7 +3648,7 @@ export class ChatV2Transport implements ChatTransport {
         const reason = getFailureReason(error) ?? 'temporary';
         const dispose = listener.dispose;
 
-        if (reason === 'signedOut' && this.hasStaffAlerts) {
+        if (reason === 'signedOut' && this.isStaff) {
             this.signOutStaff();
 
             return;
@@ -3927,8 +3955,8 @@ export class ChatV2Transport implements ChatTransport {
                 throw new ChatCancelledError('No longer needed.');
             }
             stopIfLate();
-            // With staff alerts nothing is asked for a session that is over. `connect` starts the next one.
-            if (this.hasStaffAlerts && this.isSignedOut) {
+            // For staff nothing is asked for a session that is over. `connect` starts the next one.
+            if (this.isStaff && this.isSignedOut) {
                 throw new ChatTransportError('signedOut');
             }
         };
@@ -3999,9 +4027,8 @@ export class ChatV2Transport implements ChatTransport {
     private noteSignedOut(error: unknown, generation: number): void {
         if (generation === this.generation && getFailureReason(error) === 'signedOut') {
             this.isSignedOut = true;
-            // Before that, `connect` is still asking and reports it.
-            if (this.alertSync.isRunning) {
-                this.signOutStaff();
+            if (this.isStaff) {
+                this.signOutStaff(generation);
             }
         }
     }

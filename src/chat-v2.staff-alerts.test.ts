@@ -627,7 +627,7 @@ describe('ChatV2Transport with staffAlerts', () => {
         async function expectSilence() {
             expect(store()).toMatchObject({ status: 'signedOut', unread: { total: 0 } });
             expect(store().waiting.size).toBe(0);
-            expect(events.at(-1)).toEqual({ type: 'connection', status: 'failed' });
+            expect(events.filter(event => event.type === 'connection').at(-1)).toEqual({ type: 'connection', status: 'failed' });
             expect(ws.active).toHaveLength(0);
 
             backend.calls.length = 0;
@@ -1752,5 +1752,360 @@ describe('ChatV2Transport with staffAlerts', () => {
         await start();
 
         await expect(transport.fetchConversationState('001')).resolves.toMatchObject({ unreadCount: 1, unreadCountCapped: false });
+    });
+
+    describe('signedOut event', () => {
+        const signedOutEvents = () => events.filter(event => event.type === 'signedOut');
+        const modes = [
+            { mode: 'pushed', staffAlerts: true, expectedStatus: 'signedOut' as const },
+            { mode: 'polled', staffAlerts: false, expectedStatus: 'off' as const },
+        ] as const;
+
+        function useFetch(fetchImpl: typeof fetch, uploadBytes?: (url: string, file: File, onProgress: (fraction: number) => void, signal?: AbortSignal) => Promise<{ status: number }>) {
+            transport.disconnect();
+            events = [];
+            transport = new ChatV2Transport({
+                audience: 'STAFF',
+                graphqlUrl: 'http://api.test/graphql',
+                graphqlWsUrl: 'ws://api.test/graphql',
+                apiOrigin: 'http://api.test',
+                fetch: fetchImpl,
+                createWsClient: ws.create,
+                ...(uploadBytes ? { uploadBytes } : {}),
+                sleep: async () => undefined,
+            });
+            transport.subscribe(event => events.push(event));
+        }
+
+        async function startMode(staffAlerts: boolean) {
+            backend.staffAlerts = staffAlerts;
+            await start();
+            await load();
+        }
+
+        it.each(modes)('$mode: stops and emits one signedOut event when a query is refused', async ({ staffAlerts, expectedStatus }) => {
+            fill(1);
+            await startMode(staffAlerts);
+            events.length = 0;
+            backend.override.set('GetChatV2Conversation', () => failed('UNAUTHENTICATED'));
+
+            await expect(transport.fetchConversationState('001')).rejects.toMatchObject({ reason: 'signedOut' });
+            expect(signedOutEvents()).toHaveLength(1);
+            expect(store().status).toBe(expectedStatus);
+            expect(events.filter(event => event.type === 'connection').at(-1)).toEqual({ type: 'connection', status: 'failed' });
+            expect(ws.active).toHaveLength(0);
+
+            backend.calls.length = 0;
+            await minutes(5);
+            expect(backend.names).toEqual([]);
+        });
+
+        it.each(modes)('$mode: rejects connect with signedOut and emits one event when refused during connect', async ({ staffAlerts, expectedStatus }) => {
+            backend.staffAlerts = staffAlerts;
+            backend.override.set(staffAlerts ? ALERTS : LIST, () => failed('UNAUTHENTICATED'));
+
+            await expect(connect(ME)).rejects.toMatchObject({ reason: 'signedOut' });
+            expect(signedOutEvents()).toHaveLength(1);
+            expect(store().status).toBe(expectedStatus);
+            expect(ws.active).toHaveLength(0);
+        });
+
+        it.each(modes)('$mode: emits one signedOut event when three in-flight requests are all refused', async ({ staffAlerts, expectedStatus }) => {
+            fill(1);
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            const releases = ['GetChatV2Conversation', 'GetChatV2ConversationWithReceipts', 'GetChatV2Messages'].map((name) => {
+                backend.override.set(name, () => failed('UNAUTHENTICATED'));
+
+                return backend.hold(name);
+            });
+            const pending = Promise.allSettled([
+                transport.fetchConversationState('001'),
+                transport.openConversation({ conversationId: '001' }),
+                transport.fetchMessagePage('001'),
+            ]);
+
+            await settle();
+            releases.forEach(release => release());
+            const results = await pending;
+
+            expect(results.every(result => result.status === 'rejected')).toBe(true);
+            expect(signedOutEvents()).toHaveLength(1);
+            expect(store().status).toBe(expectedStatus);
+        });
+
+        it.each(modes)('$mode: emits one signedOut event and does not reconnect on socket close 4401', async ({ staffAlerts, expectedStatus }) => {
+            fill(1);
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            const count = ws.entries.length;
+
+            ws.inbox.sink.error({ code: 4401, reason: 'Unauthorized' });
+            await minutes(5);
+
+            expect(signedOutEvents()).toHaveLength(1);
+            expect(store().status).toBe(expectedStatus);
+            expect(ws.active).toHaveLength(0);
+            expect(ws.entries).toHaveLength(count);
+        });
+
+        it('polled: emits one signedOut event and does not reconnect on subscription UNAUTHENTICATED error', async () => {
+            fill(1);
+            await startMode(false);
+            events.length = 0;
+
+            const count = ws.entries.length;
+
+            ws.inbox.sink.next({ errors: [{ message: 'Sign in.', extensions: { code: 'UNAUTHENTICATED' } }] as never });
+            await minutes(5);
+
+            expect(signedOutEvents()).toHaveLength(1);
+            expect(store().status).toBe('off');
+            expect(ws.active).toHaveLength(0);
+            expect(ws.entries).toHaveLength(count);
+        });
+
+        it.each(modes)('$mode: emits one signedOut event when an upload gets HTTP 401', async ({ staffAlerts, expectedStatus }) => {
+            fill(1);
+            useFetch(backend.fetch, async () => ({ status: 401 }));
+            backend.override.set('CreateChatV2ImageIntent', () => ok('createChatV2ImageIntent', {
+                id: 'att-1', kind: 'IMAGE', fileName: null, available: true, byteSize: 1, format: 'JPEG', width: 1, height: 1, mime: 'image/jpeg', originalUrl: null, state: 'PENDING',
+            }));
+            backend.override.set('DiscardChatV2Image', () => ok('discardChatV2Image', { id: 'att-1' }));
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            await expect(transport.uploadAttachment('ORDER-o-001', new File(['x'], 'a.jpg', { type: 'image/jpeg' }), () => undefined))
+                .rejects.toMatchObject({ reason: 'signedOut' });
+            await settle();
+
+            expect(signedOutEvents()).toHaveLength(1);
+            expect(store().status).toBe(expectedStatus);
+            expect(backend.count('DiscardChatV2Image')).toBe(0);
+        });
+
+        it.each(modes)('$mode: ignores a refusal arriving after disconnect or a new connect', async ({ staffAlerts }) => {
+            fill(1);
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            backend.override.set('GetChatV2Conversation', () => failed('UNAUTHENTICATED'));
+            const releaseDisconnect = backend.hold('GetChatV2Conversation');
+            const staleDisconnect = transport.fetchConversationState('001').catch(() => undefined);
+
+            await settle();
+            transport.disconnect();
+            releaseDisconnect();
+            await staleDisconnect;
+            expect(signedOutEvents()).toEqual([]);
+
+            backend.override.clear();
+            await startMode(staffAlerts);
+            events.length = 0;
+            backend.override.set('GetChatV2Conversation', () => failed('UNAUTHENTICATED'));
+            const releaseReconnect = backend.hold('GetChatV2Conversation');
+            const staleReconnect = transport.fetchConversationState('001').catch(() => undefined);
+
+            await settle();
+            backend.override.clear();
+            await startMode(staffAlerts);
+            releaseReconnect();
+            await staleReconnect;
+
+            expect(signedOutEvents()).toEqual([]);
+            expect(store().status).toBe(staffAlerts ? 'ready' : 'off');
+        });
+
+        it.each(modes)('$mode: reconnects after sign-out and emits a second event on a second expiry', async ({ staffAlerts, expectedStatus }) => {
+            fill(1);
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            ws.inbox.sink.error({ code: 4401, reason: 'Unauthorized' });
+            expect(signedOutEvents()).toHaveLength(1);
+
+            await startMode(staffAlerts);
+            expect(store().status).toBe(staffAlerts ? 'ready' : 'off');
+
+            ws.inbox.sink.error({ code: 4401, reason: 'Unauthorized' });
+            expect(signedOutEvents()).toHaveLength(2);
+            expect(store().status).toBe(expectedStatus);
+        });
+
+        it.each(modes)('$mode: emits no signedOut event for transient errors, FORBIDDEN, HTTP statuses or non-4401 closes', async ({ staffAlerts }) => {
+            fill(1);
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            const failures = [
+                () => { throw new TypeError('Failed to fetch'); },
+                () => new Promise<never>(() => undefined),
+                () => failed('FORBIDDEN'),
+                () => new Response('too many', { status: 429 }),
+                () => new Response('error', { status: 500 }),
+                () => new Response('busy', { status: 503 }),
+            ];
+
+            for (const answer of failures) {
+                backend.override.set('GetChatV2Conversation', answer);
+                const pending = transport.fetchConversationState('001').catch(() => undefined);
+
+                await minutes(2);
+                await pending;
+            }
+            ws.inbox.sink.error({ code: 1013, reason: 'Try again later' });
+            await minutes(1);
+            ws.inbox.sink.error({ code: 1006, reason: 'Abnormal closure' });
+            await settle();
+
+            expect(signedOutEvents()).toEqual([]);
+        });
+
+        it.each(modes)('$mode: emits no event and sets alertState signedOut when another agent is signed in', async ({ staffAlerts }) => {
+            fill(1);
+            if (!staffAlerts) {
+                backend.override.set(ALERTS, () => failed('RETRYABLE_DEPENDENCY'));
+                backend.override.set(LOOK, () => ok('chatV2Capabilities', { ...FLAGS, staffAlerts: true }));
+                const connecting = transport.connect(ME);
+
+                await settle();
+                if (ws.inbox?.query.includes('withNotices')) {
+                    ws.send({ kind: 'LISTENER_READY' });
+                }
+                await minutes(1);
+                await connecting;
+                await settle();
+                expect(store().status).toBe('off');
+                backend.override.delete(ALERTS);
+                backend.viewer = () => 'agent-2';
+                events.length = 0;
+                await minutes(1);
+            }
+            else {
+                await startMode(true);
+                events.length = 0;
+                backend.viewer = () => 'agent-2';
+                await minutes(3);
+            }
+
+            expect(signedOutEvents()).toEqual([]);
+            expect(store().status).toBe('signedOut');
+        });
+
+        it.each(['disconnect', 'forget', 'connect'] as const)('handles %s called inside signedOut, connection and alert listeners without throwing or notifying the new session', async (action) => {
+            for (const where of ['signedOut', 'connection', 'alert'] as const) {
+                fill(1);
+                ws = new FakeWs();
+                useFetch(backend.fetch);
+                backend.staffAlerts = true;
+                backend.override.clear();
+                await start();
+
+                let ran = false;
+                const act = () => {
+                    if (ran) {
+                        return;
+                    }
+                    ran = true;
+                    if (action === 'disconnect') {
+                        transport.disconnect();
+                    }
+                    else if (action === 'forget') {
+                        transport.forget();
+                    }
+                    else {
+                        void transport.connect(ME).catch(() => undefined);
+                    }
+                };
+
+                if (where === 'signedOut') {
+                    transport.subscribe((event) => {
+                        if (event.type === 'signedOut') {
+                            act();
+                        }
+                    });
+                }
+                else if (where === 'connection') {
+                    transport.subscribe((event) => {
+                        if (event.type === 'connection' && event.status === 'failed') {
+                            act();
+                        }
+                    });
+                }
+                else {
+                    transport.staffAlerts!.subscribe(() => {
+                        if (store().status === 'signedOut') {
+                            act();
+                        }
+                    });
+                }
+
+                events.length = 0;
+                expect(() => ws.inbox.sink.error({ code: 4401, reason: 'Unauthorized' })).not.toThrow();
+                await settle();
+
+                if (where === 'signedOut') {
+                    expect(signedOutEvents()).toHaveLength(1);
+                }
+                else {
+                    expect(signedOutEvents()).toEqual([]);
+                }
+            }
+        });
+
+        it.each(modes)('$mode: rejects send, done and markRead with signedOut and emits one event each', async ({ staffAlerts, expectedStatus }) => {
+            for (const write of ['send', 'done', 'read'] as const) {
+                fill(1);
+                ws = new FakeWs();
+                useFetch(backend.fetch);
+                backend.override.clear();
+                await startMode(staffAlerts);
+                await transport.listMessages('ORDER-o-001');
+                events.length = 0;
+
+                if (write === 'send') {
+                    backend.override.set('SendChatV2Message', () => failed('UNAUTHENTICATED'));
+                    await expect(transport.sendMessage({ clientId: 'c1', conversationId: 'ORDER-o-001', kind: 'text', text: 'hi' }))
+                        .rejects.toMatchObject({ reason: 'signedOut' });
+                }
+                else if (write === 'done') {
+                    backend.override.set('MarkChatV2Done', () => failed('UNAUTHENTICATED'));
+                    await expect(transport.markDone('ORDER-o-001')).rejects.toMatchObject({ reason: 'signedOut' });
+                }
+                else {
+                    backend.override.set('MarkChatV2Read', () => failed('UNAUTHENTICATED'));
+                    await expect(transport.markRead('ORDER-o-001', { id: 'm-1', createdAt: iso(START), sequence: 's1001' }))
+                        .rejects.toMatchObject({ reason: 'signedOut' });
+                }
+
+                expect(signedOutEvents()).toHaveLength(1);
+                expect(store().status).toBe(expectedStatus);
+            }
+        });
+
+        it.each(modes)('$mode: treats attachment 401 from apiOrigin as signedOut', async ({ staffAlerts, expectedStatus }) => {
+            fill(1);
+            useFetch(async (input, init) => (String(input).endsWith('/graphql') ? backend.fetch(input, init) : new Response('no', { status: 401 })));
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            await expect(transport.loadAttachment('http://api.test/rest/a.jpg')).rejects.toMatchObject({ reason: 'signedOut' });
+            expect(signedOutEvents()).toHaveLength(1);
+            expect(store().status).toBe(expectedStatus);
+        });
+
+        it.each(modes)('$mode: does not treat attachment 401 from another host as signedOut', async ({ staffAlerts }) => {
+            fill(1);
+            useFetch(async (input, init) => (String(input).endsWith('/graphql') ? backend.fetch(input, init) : new Response('no', { status: 401 })));
+            await startMode(staffAlerts);
+            events.length = 0;
+
+            await expect(transport.loadAttachment('http://api.test.evil.com/rest/a.jpg')).rejects.toMatchObject({ reason: 'signedOut' });
+            expect(signedOutEvents()).toEqual([]);
+            expect(store().status).toBe(staffAlerts ? 'ready' : 'off');
+            expect(ws.active.length).toBeGreaterThan(0);
+        });
     });
 });
