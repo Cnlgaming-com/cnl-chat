@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.28 - 2027-01-01
+
+### For staff
+
+- **Browser notifications go with the staff member.** When `me` changes or becomes `null`, or the chat is removed
+  from the page, a staff tab closes the notifications it has shown: they name the customer and show the message.
+  A reconnect keeps them, and nothing changes for customers.
+
 ## 0.7.27 - 2027-01-01
 
 ### For staff
