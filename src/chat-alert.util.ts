@@ -53,6 +53,9 @@ export function playMessageSound(): void {
     }
 }
 
+/** Still on screen: they name the sender and show the message. */
+const shown = new Set<Notification>();
+
 /** Notifications with the same `tag` replace each other, so several tabs show one. */
 export function showDesktopNotification(title: string, body: string, tag?: string): void {
     if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
@@ -62,6 +65,8 @@ export function showDesktopNotification(title: string, body: string, tag?: strin
     try {
         const notification = new Notification(title, { body, icon: '/favicon.ico', ...(tag ? { tag } : {}) });
 
+        shown.add(notification);
+        notification.onclose = () => shown.delete(notification);
         notification.onclick = () => {
             window.focus();
             notification.close();
@@ -70,4 +75,12 @@ export function showDesktopNotification(title: string, body: string, tag?: strin
     catch {
         // Some mobile browsers only allow notifications from a service worker.
     }
+}
+
+/** Closes the notifications this tab has shown. */
+export function closeDesktopNotifications(): void {
+    const notifications = [...shown];
+
+    shown.clear();
+    notifications.forEach(notification => notification.close());
 }

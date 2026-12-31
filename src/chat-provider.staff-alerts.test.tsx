@@ -104,7 +104,9 @@ describe('ChatProvider with staffAlerts', () => {
     });
 
     it.each([[true, { tag: 'cnl-chat:ORDER-1' }], [false, {}]])('tags desktop notifications per chat only with staffAlerts (%s)', (isOn, tag) => {
-        const notify = vi.fn();
+        const notify = vi.fn(function (this: { close: () => void }) {
+            this.close = () => undefined;
+        });
 
         window.localStorage.setItem('cnl-chat-alerts', JSON.stringify({ sound: false, desktop: true }));
         vi.stubGlobal('Notification', Object.assign(notify, { permission: 'granted', requestPermission: vi.fn() }));
@@ -119,6 +121,103 @@ describe('ChatProvider with staffAlerts', () => {
 
         expect(notify).toHaveBeenCalledTimes(1);
         expect(notify).toHaveBeenCalledWith('Customer', { body: 'Hello?', icon: '/favicon.ico', ...tag });
+    });
+});
+
+describe('ChatProvider and the notifications it has shown', () => {
+    const closed = vi.fn();
+
+    beforeEach(() => {
+        window.localStorage.setItem('cnl-chat-alerts', JSON.stringify({ sound: false, desktop: true }));
+        vi.stubGlobal('Notification', class {
+            static permission = 'granted';
+            onclose: (() => void) | null = null;
+            constructor(private readonly title: string) {}
+            close = () => closed(this.title);
+        });
+        vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    });
+
+    afterEach(() => {
+        cleanup();
+        closed.mockClear();
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        window.localStorage.clear();
+    });
+
+    let retry: () => void;
+
+    function Retry() {
+        const { retryConnection } = useChat();
+
+        retry = retryConnection;
+
+        return null;
+    }
+
+    async function showOne(isStaff: boolean) {
+        const mock = createMockChatTransport({ latencyMs: 0, autoReply: false });
+        const listeners = new Set<(event: ChatEvent) => void>();
+        const transport: ChatTransport = {
+            ...mock,
+            isStaff,
+            connect: async () => undefined,
+            listConversations: async () => [],
+            subscribe: (listener) => {
+                listeners.add(listener);
+
+                return () => {
+                    listeners.delete(listener);
+                };
+            },
+        };
+        const view = (me: ChatUser | null) => <ChatProvider transport={transport} me={me}><Retry /></ChatProvider>;
+        const { rerender, unmount } = render(view(ME));
+
+        await flush();
+        act(() => listeners.forEach(listener => listener({
+            type: 'message:new',
+            message: { id: 'm1', conversationId: 'ORDER-1', senderId: 'customer', senderName: 'Customer', senderRole: isStaff ? 'customer' : 'staff', kind: 'text', text: 'Hello?', reactions: [], delivery: 'sent', createdAt: '2026-12-01T00:00:01.000Z' },
+        })));
+
+        return { signInAs: (me: ChatUser | null) => rerender(view(me)), unmount };
+    }
+
+    it('closes them once when a staff member signs out', async () => {
+        const { signInAs } = await showOne(true);
+
+        signInAs({ ...ME });
+        act(() => retry());
+        await flush();
+        expect(closed).not.toHaveBeenCalled();
+
+        signInAs(null);
+        expect(closed.mock.calls).toEqual([['Customer']]);
+        signInAs(ME);
+        signInAs(null);
+        expect(closed).toHaveBeenCalledTimes(1);
+    });
+
+    it('closes them for another agent, and when the chat is removed from the page', async () => {
+        const { signInAs } = await showOne(true);
+
+        signInAs({ id: 'other', name: 'Other' });
+        expect(closed).toHaveBeenCalledTimes(1);
+        cleanup();
+
+        const { unmount } = await showOne(true);
+
+        unmount();
+        expect(closed).toHaveBeenCalledTimes(2);
+    });
+
+    it('leaves a customer\'s alone', async () => {
+        const { signInAs } = await showOne(false);
+
+        signInAs(null);
+        cleanup();
+        expect(closed).not.toHaveBeenCalled();
     });
 });
 

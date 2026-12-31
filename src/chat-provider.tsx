@@ -10,7 +10,7 @@ import type { ChatTemplate } from './chat-template.ts';
 import type { ChatTranslate } from './chat-text.ts';
 import type { ChatCapabilities, ChatConnectionStatus, ChatConversation, ChatMessage, ChatTransport, ChatUnreadSummary, ChatUser } from './chat.type.ts';
 
-import { DEFAULT_ALERT_PREFERENCES, loadAlertPreferences, playMessageSound, saveAlertPreferences, showDesktopNotification } from './chat-alert.util.ts';
+import { closeDesktopNotifications, DEFAULT_ALERT_PREFERENCES, loadAlertPreferences, playMessageSound, saveAlertPreferences, showDesktopNotification } from './chat-alert.util.ts';
 import { ChatAccountReadyContext, ChatDraftsContext, ChatDraftStore } from './chat-drafts.ts';
 import { ChatTextContext, createChatText, getMessagePreview } from './chat-text.ts';
 import { getFailureReason } from './chat-transport.error.ts';
@@ -173,6 +173,9 @@ export function ChatProvider({ transport, me, children, translate, locale, notif
 
     // Before the connection's effect, so it is cleared first. Reconnecting as the same user keeps it.
     useEffect(() => () => drafts.clear(), [drafts]);
+
+    // A staff member who is gone leaves no customer's name or message on the desktop. A reconnect keeps them.
+    useEffect(() => isStaff && meId ? () => closeDesktopNotifications() : undefined, [isStaff, meId]);
 
     useEffect(() => {
         meRef.current = me;
