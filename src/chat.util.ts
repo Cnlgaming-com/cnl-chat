@@ -1,4 +1,4 @@
-import type { ChatAttachment, ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage, ChatReaction, ChatUser } from './chat.type.ts';
+import type { ChatAttachment, ChatCapabilities, ChatConversation, ChatConversationKind, ChatMessage, ChatReaction, ChatStaffReader, ChatUser } from './chat.type.ts';
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -131,6 +131,18 @@ export function findFirstUnreadId(messages: ChatMessage[], meId: string, lastRea
         : Date.parse(message.createdAt) > readAt);
 
     return messages.find(message => message.senderId !== meId && !message.fromMySide && message.kind !== 'system' && isUnread(message))?.id;
+}
+
+/**
+ * Staff: the names of the other agents who have read up to `message`, newest mark first. Its author and the
+ * viewer are left out. A customer message's author is never an agent, though the two accounts can share an id.
+ */
+export function staffWhoSaw(message: ChatMessage, readers: readonly ChatStaffReader[] | undefined, meId: string): string {
+    const { sequence } = message;
+
+    return sequence && message.delivery === 'sent'
+        ? (readers ?? []).filter(({ id, lastReadSequence }) => lastReadSequence >= sequence && id !== meId && (message.senderRole === 'customer' || id !== message.senderId)).map(({ name }) => name).join(', ')
+        : '';
 }
 
 /** A backend sequence wins over a timestamp, as in `findFirstUnreadId`. */

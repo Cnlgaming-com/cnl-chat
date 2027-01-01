@@ -1,4 +1,4 @@
-import type { ChatV2Conversation, ChatV2Signal } from './chat-v2.operations.ts';
+import type { ChatV2Conversation, ChatV2Signal, ChatV2StaffReader } from './chat-v2.operations.ts';
 
 import { isAfter } from './chat.util.ts';
 
@@ -41,6 +41,19 @@ export function mergeStaffRow(known: ChatV2Conversation | null | undefined, next
         lastReadSequence: isAfter(known.lastReadSequence, next.lastReadSequence) ? known.lastReadSequence : next.lastReadSequence,
         ...(peerRead === undefined ? {} : { peerLastReadSequence: peerRead }),
     };
+}
+
+/** Read marks only move forward, so an older answer that comes late takes nothing back. Newest mark first. */
+export function mergeStaffReaders(known: ChatV2StaffReader[] | undefined, next: ChatV2StaffReader[]): ChatV2StaffReader[] {
+    const readers = new Map((known ?? []).map(reader => [reader.agentId, reader]));
+
+    for (const reader of next) {
+        const before = readers.get(reader.agentId);
+
+        readers.set(reader.agentId, before && isAfter(before.lastReadSequence, reader.lastReadSequence) ? { ...reader, lastReadSequence: before.lastReadSequence } : reader);
+    }
+
+    return [...readers.values()].sort((a, b) => (isAfter(a.lastReadSequence, b.lastReadSequence) ? -1 : isAfter(b.lastReadSequence, a.lastReadSequence) ? 1 : 0));
 }
 
 /** The row after an `INBOX` signal, or `null` when the signal says nothing new (or can't fill a new row). */

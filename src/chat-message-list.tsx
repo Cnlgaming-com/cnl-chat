@@ -5,13 +5,13 @@ import { Spin } from 'antd';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { ChatMessageHandlers } from './chat-message-bubble.tsx';
-import type { ChatConversationKind, ChatMessage } from './chat.type.ts';
+import type { ChatConversationKind, ChatMessage, ChatStaffReader } from './chat.type.ts';
 import type { ChatThread } from './use-chat-thread.ts';
 
 import { ChatMessageBubble } from './chat-message-bubble.tsx';
 import { useChat } from './chat-provider.tsx';
 import { useChatText } from './chat-text.ts';
-import { buildTimeline } from './chat.util.ts';
+import { buildTimeline, staffWhoSaw } from './chat.util.ts';
 
 const BOTTOM_THRESHOLD_PX = 48;
 const LOAD_OLDER_THRESHOLD_PX = 80;
@@ -58,13 +58,14 @@ interface ChatMessageListProps extends ChatMessageHandlers {
     thread: ChatThread;
     conversationKind: ChatConversationKind;
     meId: string;
+    staffReaders?: ChatStaffReader[] | undefined;
     welcomeLines: string[];
     query?: string | undefined;
     jumpTarget?: ChatJumpTarget | null;
     onBottomChange: (isAtBottom: boolean) => void;
 }
 
-export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, query, jumpTarget, onBottomChange, ...handlers }: ChatMessageListProps) {
+export function ChatMessageList({ thread, conversationKind, meId, staffReaders, welcomeLines, query, jumpTarget, onBottomChange, ...handlers }: ChatMessageListProps) {
     const { text, locale } = useChatText();
     const isClassic = useChat().appearance === 'classic';
     const { messages, hasMore, isLoadingOlder, unreadAnchorId, typingUsers, peerLastReadAt, peerLastReadSequence, loadOlder } = thread;
@@ -298,6 +299,7 @@ export function ChatMessageList({ thread, conversationKind, meId, welcomeLines, 
                                 isHighlighted={highlightedId === item.message.id}
                                 peerLastReadAt={peerLastReadAt}
                                 peerLastReadSequence={peerLastReadSequence}
+                                seenBy={staffWhoSaw(item.message, staffReaders, meId)}
                                 meId={meId}
                                 query={query}
                                 {...handlers}

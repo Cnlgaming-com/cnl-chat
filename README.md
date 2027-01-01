@@ -225,7 +225,7 @@ what the backend supports. It works with an older backend too:
 - On a backend known to lack something, the transport looks again when a dropped connection is back or
   the same user connects again. Another user starts with everything on.
 - When the look itself fails (no answer, a busy backend), what is known stays, except that messages are
-  read without their send key when that was rejected. Only a chat that can't start without an answer goes
+  read without their send key, and a chat without `staffReaders`, when that was rejected. Only a chat that can't start without an answer goes
   on with text and images only. The transport looks again up to three times over about a minute, and on
   every reconnect, and turns the rest on then.
 - During a deploy, servers of two versions can answer. Loading that is rejected again after a look is
@@ -249,6 +249,12 @@ removed from the composer are then forgotten. Without it the message is taken as
   backend is asked again with the same value. Reactors are shown by name (tooltip), never by id.
 - **Receipts** (release 1D): my messages show Sent, then Read once the other side's read mark reaches
   them. For a customer, that is any agent.
+- **Seen by, for staff only** (a backend with `staffReaders`): hovering the mark names the other agents who
+  have opened the chat that far. A customer's message gets an eye mark once one has; on a message from
+  staff, the tooltip of the tick then says apart whether the customer has read it and which agents have
+  seen it. It follows a colleague live, comes only with a chat that is opened (not with list rows), and
+  changes nobody's unread count. `ChatConversation.staffReaders` has the same names; customers never ask
+  for it. It says that an agent opened the chat, not that they are answering it.
 - **Group chats** as in TalkJS: one customer with the whole support team. Every agent sees and
   answers each chat under their own name. Once more than one other person has written, the header
   lists them; members come from the loaded messages, and nobody is added or removed by hand.
@@ -272,8 +278,7 @@ removed from the composer are then forgotten. Without it the message is taken as
 Edit, delete, search, typing, presence, voice, location and files stay hidden through
 `transport.capabilities` until the backend adds them. The mock transport turns everything on.
 
-Not built yet for staff: Follow and personal notices. Chat v2 doesn't say whether another agent has
-read a chat.
+Not built yet for staff: Follow and personal notices.
 
 ## Develop
 

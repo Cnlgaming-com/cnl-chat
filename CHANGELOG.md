@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.29 - 2027-01-01
+
+### For staff
+
+- **See which other agents have opened a chat.** Hovering the mark on a message shows their names, such as
+  "Seen by Minh, Lan". A customer's message gets an eye mark once another agent has opened the chat that far. On a
+  message from staff, the tick's tooltip then also says whether the customer has read it. It updates live. Each
+  agent's own unread count stays as it was.
+- New `ChatConversation.staffReaders` (`id`, `name`, `lastReadSequence`, newest first), on a chat that was opened.
+
+It needs a backend with `chatV2Capabilities.staffReaders`. An older backend rejects one or two requests when a staff
+member opens their first chat, then everything works as in 0.7.28. Nothing changes for customers, who never ask for it.
+
 ## 0.7.28 - 2027-01-01
 
 ### For staff

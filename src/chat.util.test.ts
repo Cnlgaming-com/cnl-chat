@@ -15,6 +15,7 @@ import {
     isReadByPeer,
     isSafeAttachmentUrl,
     splitByQuery,
+    staffWhoSaw,
     tokenizeText,
     validateAttachment,
 } from './chat.util.ts';
@@ -344,5 +345,27 @@ describe('filterConversations', () => {
         expect(filterConversations([order, general], 'order', '')).toEqual([order]);
         expect(filterConversations([order, general], 'all', 'supp')).toEqual([general]);
         expect(filterConversations([order, general], 'general', 'cnl')).toEqual([]);
+    });
+});
+
+describe('staffWhoSaw', () => {
+    const readers = [{ id: 'me', name: 'Me', lastReadSequence: 's9' }, { id: 'a', name: 'Minh', lastReadSequence: 's5' }, { id: 'b', name: 'Lan', lastReadSequence: 's2' }];
+    const at = (sequence: string | undefined, extra: Partial<ChatMessage> = {}) => message('m', 'cust', '2026-12-01T00:00:00.000Z', { sequence, senderRole: 'customer', ...extra } as Partial<ChatMessage>);
+
+    it('names the others whose mark has reached the message, without me', () => {
+        expect(staffWhoSaw(at('s2'), readers, 'me')).toBe('Minh, Lan');
+        expect(staffWhoSaw(at('s3'), readers, 'me')).toBe('Minh');
+        expect(staffWhoSaw(at('s6'), readers, 'me')).toBe('');
+    });
+
+    it('leaves out the agent who wrote it, but not one who shares an id with the customer', () => {
+        expect(staffWhoSaw(at('s1', { senderId: 'a', senderRole: 'staff' }), readers, 'me')).toBe('Lan');
+        expect(staffWhoSaw(at('s1', { senderId: 'a' }), readers, 'me')).toBe('Minh, Lan');
+    });
+
+    it('says nothing without readers, or for a message the backend does not have yet', () => {
+        expect(staffWhoSaw(at('s1'), undefined, 'me')).toBe('');
+        expect(staffWhoSaw(at(undefined), readers, 'me')).toBe('');
+        expect(staffWhoSaw(at('s1', { delivery: 'failed' }), readers, 'me')).toBe('');
     });
 });

@@ -88,6 +88,8 @@ export interface ChatV2Conversation {
     markDoneAvailable: boolean;
     /** Release 1D: how far the other side has read. Empty when they have read nothing. */
     peerLastReadSequence?: string | null;
+    /** Staff only, asked for where one chat is read: the other agents who have read it. Not asked for on a backend known to lack it. */
+    staffReaders?: ChatV2StaffReader[] | null;
     /** Release 1D, staff only. */
     customerName?: string | null;
     /** Release 1D, staff only. */
@@ -107,6 +109,13 @@ export interface ChatV2Conversation {
     /** `null` when no customer message waits for an answer. */
     alert?: ChatV2Alert | null;
     lastMessage?: ChatV2LastMessage | null;
+}
+
+/** Another agent who has read the chat, and how far. */
+export interface ChatV2StaffReader {
+    agentId: string;
+    name: string;
+    lastReadSequence: string;
 }
 
 /** An unanswered customer message that the team is reminded of. */
@@ -206,6 +215,8 @@ export interface ChatV2Capabilities {
     staffAlerts?: boolean;
     /** Messages carry `sendKey`. Missing on older backends. */
     messageSendKey?: boolean;
+    /** Staff conversations carry `staffReaders`, and staff get `PEER_READ` when a colleague reads. Missing on older backends. */
+    staffReaders?: boolean;
 }
 
 /** Staff: a chat with an unanswered customer message. */
@@ -353,6 +364,16 @@ export function withCustomerIdConversationField<TResult, TVariables>(op: ChatV2O
 export function withDoneAtConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
     return op.query.includes('doneThroughSequence')
         ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence doneAt') }
+        : op;
+}
+
+/**
+ * Added where staff read one chat (never to lists: the backend looks its readers up chat by chat), unless the
+ * backend is known to lack it (`capabilities.staffReaders`).
+ */
+export function withStaffReadersConversationField<TResult, TVariables>(op: ChatV2Operation<TResult, TVariables>): ChatV2Operation<TResult, TVariables> {
+    return op.name === GET_CONVERSATION_1D.name || op.name === GET_STAFF_CONVERSATION.name
+        ? { name: op.name, query: op.query.replaceAll('doneThroughSequence', 'doneThroughSequence staffReaders { agentId name lastReadSequence }') }
         : op;
 }
 
@@ -550,6 +571,18 @@ query GetChatV2CapabilitiesSendKey($input: Input_ChatV2Capabilities!) {
   chatV2Capabilities(input: $input) {
     success message
     result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt messageSendKey }
+  }
+}`);
+
+/** Staff only: the same with `staffReaders`, on top of everything below. */
+export const GET_CAPABILITIES_STAFF_READERS = operation<
+    { chatV2Capabilities: ChatV2Response<ChatV2Capabilities> },
+    { input: { audience: ChatV2Audience } }
+>('GetChatV2CapabilitiesStaffReaders', `
+query GetChatV2CapabilitiesStaffReaders($input: Input_ChatV2Capabilities!) {
+  chatV2Capabilities(input: $input) {
+    success message
+    result { reply reactions reactionEmojis staffStart inboxSearch readReceipts customerUnread followerNames inboxOrderSearch customerId welcomeLines welcomeLinesFallback doneAt staffAlerts messageSendKey staffReaders }
   }
 }`);
 
@@ -813,6 +846,9 @@ export const CHAT_V2_OPERATIONS = [
     GET_CAPABILITIES_1D,
     GET_CAPABILITIES_FOLLOWERS,
     GET_CAPABILITIES_ORDER_SEARCH,
+    withStaffReadersConversationField(GET_CONVERSATION_1D),
+    withStaffReadersConversationField(GET_STAFF_CONVERSATION),
+    GET_CAPABILITIES_STAFF_READERS,
     GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY,
     GET_CAPABILITIES_STAFF_ALERTS,
     GET_CAPABILITIES_SEND_KEY,
