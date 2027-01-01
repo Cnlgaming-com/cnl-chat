@@ -371,6 +371,34 @@ describe('ChatV2Transport with staffAlerts', () => {
         }
     }
 
+    it('keeps the name of a colleague who read while the snapshot was on its way, which has no readers', async () => {
+        const LAN = { agentId: 'a-2', name: 'Lan', lastReadSequence: 's9999' };
+        const thread = () => ws.active.find(entry => entry.query.includes('chatV2Updates('))!;
+
+        fill(3);
+        await start();
+        await load();
+        const { id } = await transport.openConversation({ conversationId: '003' });
+        const leave = transport.watch(id);
+
+        thread().sink.next({ data: { chatV2Updates: { kind: 'LISTENER_READY', conversationId: '003' } } });
+        await settle();
+        ws.send(backend.write('003', 'Hello?').inbox);
+
+        // The chat's own read answers last, with a row that is no newer than the snapshot's.
+        backend.override.set('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', { ...backend.view(backend.chats.get('003')!), staffReaders: [LAN] }));
+        const release = backend.hold('GetChatV2ConversationWithReceipts');
+
+        ws.send({ kind: 'LISTENER_READY' });
+        thread().sink.next({ data: { chatV2Updates: { kind: 'PEER_READ', conversationId: '003', sequence: 's9999' } } });
+        await vi.advanceTimersByTimeAsync(4000);
+        release();
+        await settle();
+
+        expect(rowOf('003').staffReaders).toEqual([{ id: 'a-2', name: 'Lan', lastReadSequence: 's9999' }]);
+        leave();
+    });
+
     it('sends documents the agreed schema accepts', () => {
         const schema = buildSchema(`
             scalar DateTime

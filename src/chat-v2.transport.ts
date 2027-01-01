@@ -1978,6 +1978,11 @@ export class ChatV2Transport implements ChatTransport {
             scope.chatLines = remote ? remote.welcomeLines ?? [] : undefined;
         }
 
+        // From the answer itself: the merged row below can be the alert snapshot's, which has no readers.
+        if (this.isStaff && remote?.staffReaders) {
+            scope.staffReaders = mergeStaffReaders(scope.staffReaders, remote.staffReaders);
+        }
+
         if (!this.hasStaffAlerts) {
             return this.setRemote(scope, remote);
         }
@@ -1996,9 +2001,6 @@ export class ChatV2Transport implements ChatTransport {
         scope.remote = this.isStaff && !this.hasStaffAlerts && remote && scope.remote ? keepNewerDoneState(scope.remote, remote) : remote;
         if (this.hasStaffAlerts && remote?.lastMessage && isAfter(remote.lastMessage.sequence, scope.lastMessage?.sequence)) {
             scope.lastMessage = this.toRowMessage(scope, remote.lastMessage);
-        }
-        if (this.isStaff && remote?.staffReaders) {
-            scope.staffReaders = mergeStaffReaders(scope.staffReaders, remote.staffReaders);
         }
         // Opened by id, a conversation only says it belongs to an Order once loaded.
         if (remote?.channel === 'ORDER' && remote.orderId && !scope.orderId) {

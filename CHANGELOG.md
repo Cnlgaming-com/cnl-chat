@@ -10,8 +10,8 @@
   agent's own unread count stays as it was.
 - New `ChatConversation.staffReaders` (`id`, `name`, `lastReadSequence`, newest first), on a chat that was opened.
 
-It needs a backend with `chatV2Capabilities.staffReaders`. An older backend rejects one request when a staff member
-opens their first chat, then everything works as in 0.7.28. Nothing changes for customers, who never ask for it.
+It needs a backend with `chatV2Capabilities.staffReaders`. An older backend rejects one or two requests when a staff
+member opens their first chat, then everything works as in 0.7.28. Nothing changes for customers, who never ask for it.
 
 ## 0.7.28 - 2027-01-01
 
