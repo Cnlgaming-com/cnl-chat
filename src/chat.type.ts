@@ -152,6 +152,14 @@ export interface ChatMessage {
     failureReason?: ChatFailureReason;
 }
 
+/** Staff: another agent who has read a chat. */
+export interface ChatStaffReader {
+    id: string;
+    name: string;
+    /** The newest message they have read. */
+    lastReadSequence: string;
+}
+
 export interface ChatConversation {
     /** Same scheme as today: `ORDER-<orderId>` or `GENERAL-<userId>`. */
     id: string;
@@ -169,6 +177,11 @@ export interface ChatConversation {
     peerLastReadAt?: string;
     /** How far the other side has read. Preferred over `peerLastReadAt` when present. */
     peerLastReadSequence?: string;
+    /**
+     * Staff: the other agents who have opened the chat, and how far each has read. Known once the chat itself
+     * was loaded; absent before that and on a backend without `capabilities.staffReaders`.
+     */
+    staffReaders?: ChatStaffReader[];
     /** Staff: nobody has written yet, so inboxes leave it out. */
     notStarted?: boolean;
     /**

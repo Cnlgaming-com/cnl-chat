@@ -35,6 +35,7 @@ import type {
     ChatV2ReplyPreview,
     ChatV2ScopeInput,
     ChatV2Signal,
+    ChatV2StaffReader,
     ChatV2StaffConversationInput,
 } from './chat-v2.operations.ts';
 import type { StaffAlertSyncHooks } from './chat-staff-alert.sync.ts';
@@ -42,7 +43,7 @@ import type { StaffList } from './chat-staff-row.ts';
 
 import { STAFF_ALERT_DOUBT_MS, StaffAlertState, toKind } from './chat-staff-alert.store.ts';
 import { LIVE_START_WAIT_MS, retryAfterMs, snapshotRetryWait, StaffAlertSync } from './chat-staff-alert.sync.ts';
-import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow, placeOf, StaffRowBuffer } from './chat-staff-row.ts';
+import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffReaders, mergeStaffRow, placeOf, StaffRowBuffer } from './chat-staff-row.ts';
 import { upsertConversation } from './chat.reducer.ts';
 import { DEFAULT_SUPPORT_TEAM_NAME, isAfter, withMyReaction } from './chat.util.ts';
 import { ChatCancelledError, ChatTransportError, getFailureReason, isChatCancelled } from './chat-transport.error.ts';
@@ -61,6 +62,7 @@ import {
     GET_CAPABILITIES_SEND_KEY,
     GET_CAPABILITIES_STAFF_ALERTS,
     GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY,
+    GET_CAPABILITIES_STAFF_READERS,
     GET_CAPABILITIES_WELCOME_FALLBACK,
     GET_CAPABILITIES_WELCOME_LINES,
     GET_CONVERSATION,
@@ -92,6 +94,7 @@ import {
     withWelcomeLinesConversationField,
     withFollowerConversationFields,
     withStaffAlertConversationFields,
+    withStaffReadersConversationField,
 } from './chat-v2.operations.ts';
 
 /**
@@ -227,6 +230,7 @@ function featuresFor(isStaff: boolean, isOn: boolean) {
             hasFollowerNames: isOn,
             hasCustomerId: isOn && isStaff,
             hasDoneAt: isOn && isStaff,
+            hasStaffReaders: isOn && isStaff,
             hasWelcomeLines: isOn,
             hasWelcomeLinesFallback: isOn,
             hasStaffAlerts: isOn && isStaff,
@@ -250,6 +254,7 @@ function featuresFor(isStaff: boolean, isOn: boolean) {
  * rejects. A backend can have `staffAlerts`, `messageSendKey`, both or neither, so each mix has its own.
  */
 const CAPABILITY_QUERIES = [
+    { query: GET_CAPABILITIES_STAFF_READERS, isStaffOnly: true },
     { query: GET_CAPABILITIES_STAFF_ALERTS_SEND_KEY, isStaffOnly: true },
     { query: GET_CAPABILITIES_STAFF_ALERTS, isStaffOnly: true },
     { query: GET_CAPABILITIES_SEND_KEY },
@@ -271,6 +276,8 @@ interface Scope {
     /** Backend conversation id, once the conversation exists. */
     remoteId?: string;
     remote?: ChatV2Conversation | null;
+    /** Staff: the other agents who have read the chat. Kept here because list rows and signals come without them. */
+    staffReaders?: ChatV2StaffReader[];
     lastMessage?: ChatMessage | undefined;
     /** The other side's name from their newest message seen (the customer, for staff). */
     peerName?: string;
@@ -757,6 +764,8 @@ export class ChatV2Transport implements ChatTransport {
     /** Staff: conversation queries ask for `customerId`. */
     private hasCustomerId = false;
     private hasDoneAt = false;
+    /** Staff: one chat's queries ask for `staffReaders`. */
+    private hasStaffReaders = false;
     /** Staff ask for `welcomeLines`, customers record their locale. */
     private hasWelcomeLines = false;
     /** Orders with no chat get lines, customers record their language without one. */
@@ -1988,6 +1997,9 @@ export class ChatV2Transport implements ChatTransport {
         if (this.hasStaffAlerts && remote?.lastMessage && isAfter(remote.lastMessage.sequence, scope.lastMessage?.sequence)) {
             scope.lastMessage = this.toRowMessage(scope, remote.lastMessage);
         }
+        if (this.isStaff && remote?.staffReaders) {
+            scope.staffReaders = mergeStaffReaders(scope.staffReaders, remote.staffReaders);
+        }
         // Opened by id, a conversation only says it belongs to an Order once loaded.
         if (remote?.channel === 'ORDER' && remote.orderId && !scope.orderId) {
             scope.kind = 'order';
@@ -2694,7 +2706,9 @@ export class ChatV2Transport implements ChatTransport {
         // Staff alerts are turned on only once every server has the release, so there it is safe.
         const withDoneAt = this.hasDoneAt && (this.hasStaffAlerts || operation.name !== OPEN_CONVERSATION.name) ? withDoneAtConversationField(withFollowers) : withFollowers;
 
-        return this.hasStaffAlerts ? withStaffAlertConversationFields(withDoneAt) : withDoneAt;
+        const withReaders = this.hasStaffReaders ? withStaffReadersConversationField(withDoneAt) : withDoneAt;
+
+        return this.hasStaffAlerts ? withStaffAlertConversationFields(withReaders) : withReaders;
     }
 
     private toConversation(scope: Scope): ChatConversation {
@@ -2724,6 +2738,7 @@ export class ChatV2Transport implements ChatTransport {
             ...(remote?.doneThroughSequence ? { doneThroughSequence: remote.doneThroughSequence } : {}),
             ...(Array.isArray(remote?.followerNames) ? { followerNames: remote.followerNames } : {}),
             ...(typeof remote?.following === 'boolean' ? { following: remote.following } : {}),
+            ...(this.isStaff && scope.staffReaders ? { staffReaders: scope.staffReaders.map(({ agentId, name, lastReadSequence }) => ({ id: agentId, name, lastReadSequence })) } : {}),
             ...(this.isStaff && remote?.customerId ? { customerId: remote.customerId } : {}),
             ...(welcomeLines?.length ? { welcomeLines } : {}),
         };
@@ -3222,8 +3237,8 @@ export class ChatV2Transport implements ChatTransport {
      *
      * When the backend can't tell, nothing known changes. Only a chat that can't start without an answer
      * (a read, before `connect` is done and before any look has succeeded in this session) goes on with
-     * what every backend has; a later look turns the rest on. After that, messages are still read, without
-     * their send key: a chat must load whether or not the newest field is there.
+     * what every backend has; a later look turns the rest on. After that, messages are still read without
+     * their send key, and a chat without its readers: it must load whether or not the newest field is there.
      */
     private async learnFromRejection(isRead: boolean, query: string): Promise<boolean> {
         const { generation } = this;
@@ -3236,10 +3251,12 @@ export class ChatV2Transport implements ChatTransport {
         }
         if (this.isReady || this.hasLooked) {
             const asksSendKey = query.includes(' sendKey ');
+            const asksReaders = query.includes(' staffReaders ');
 
             this.hasMessageSendKey &&= !asksSendKey;
+            this.hasStaffReaders &&= !asksReaders;
 
-            return asksSendKey;
+            return asksSendKey || asksReaders;
         }
         this.setFeatures(featuresFor(this.isStaff, false));
 
@@ -3307,6 +3324,7 @@ export class ChatV2Transport implements ChatTransport {
                     hasFollowerNames: !!result?.followerNames,
                     hasCustomerId: isStaff && !!result?.customerId,
                     hasDoneAt: isStaff && !!result?.doneAt,
+                    hasStaffReaders: isStaff && !!result?.staffReaders,
                     hasWelcomeLines: !!result?.welcomeLines,
                     hasWelcomeLinesFallback: !!result?.welcomeLinesFallback,
                     hasStaffAlerts: isStaff && !!result?.staffAlerts,
@@ -3543,7 +3561,7 @@ export class ChatV2Transport implements ChatTransport {
 
                     return;
                 }
-                // The other side read, or the customer showed the chat in another language: reload the
+                // The other side or a colleague read, or the customer showed the chat in another language: reload the
                 // conversation only. DONE and FOLLOW take the full refresh below.
                 if (signal?.kind === 'PEER_READ' || signal?.kind === 'CUSTOMER_LOCALE') {
                     const scope = this.scopes.get(key);

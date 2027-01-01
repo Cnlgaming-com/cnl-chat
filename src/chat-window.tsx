@@ -497,6 +497,7 @@ function OpenChatWindow({ conversation, autoFocus, onBack, headerActions, classN
                     thread={thread}
                     conversationKind={conversation.kind}
                     meId={meId}
+                    staffReaders={isStaff ? conversation.staffReaders : undefined}
                     welcomeLines={welcomeLines}
                     query={query}
                     jumpTarget={jumpTarget}

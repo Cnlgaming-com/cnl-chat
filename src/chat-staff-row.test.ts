@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { ChatV2Conversation, ChatV2Signal } from './chat-v2.operations.ts';
 
 import { keepListPlace } from './chat-list-scroll.ts';
-import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffRow, StaffRowBuffer } from './chat-staff-row.ts';
+import { applyFollowSignal, applyInboxSignal, isWithinList, mergeStaffReaders, mergeStaffRow, StaffRowBuffer } from './chat-staff-row.ts';
 
 const T0 = '2026-12-27T03:00:00.000Z';
 const T1 = '2026-12-27T04:00:00.000Z';
@@ -138,5 +138,15 @@ describe('keepListPlace (47)', () => {
 
     it('passes over rows that are gone', () => {
         expect(keepListPlace(60, list('a', 'b', 'c', 'd'), list('a', 'd'))).toBe(0);
+    });
+});
+
+describe('mergeStaffReaders', () => {
+    const reader = (agentId: string, lastReadSequence: string, name = agentId) => ({ agentId, name, lastReadSequence });
+
+    it('moves each mark only forward, takes a new name, keeps who is missing, newest mark first', () => {
+        expect(mergeStaffReaders(undefined, [])).toEqual([]);
+        expect(mergeStaffReaders([reader('a', 's5'), reader('b', 's2')], [reader('a', 's3', 'Anna'), reader('c', 's4')]))
+            .toEqual([reader('a', 's5', 'Anna'), reader('c', 's4'), reader('b', 's2')]);
     });
 });

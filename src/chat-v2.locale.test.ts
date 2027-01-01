@@ -81,7 +81,7 @@ class FakeBackend {
         this.on(CAPS, () => capabilities());
         // This backend has no staff alerts and no send keys, so it rejects their fields.
         this.on('GetChatV2StaffAlerts', () => graphqlError('GRAPHQL_VALIDATION_FAILED'));
-        for (const name of ['StaffAlertsSendKey', 'StaffAlerts', 'SendKey']) {
+        for (const name of ['StaffReaders', 'StaffAlertsSendKey', 'StaffAlerts', 'SendKey']) {
             this.on(`GetChatV2Capabilities${name}`, () => graphqlError('GRAPHQL_VALIDATION_FAILED'));
         }
         this.on('GetChatV2CapabilitiesDoneAt', () => graphqlError('GRAPHQL_VALIDATION_FAILED'));

@@ -18,7 +18,7 @@ const ME = { id: 'user-1', name: 'Linh' };
 const OTHER = { id: 'user-2', name: 'Bao' };
 const AUDIENCES: Audience[] = ['STAFF', 'CUSTOMER'];
 const EVERY_LEVEL: Level[] = [...LEVELS, 'sendKeyOnly', 'production'];
-const NEWEST = 'messageSendKey';
+const NEWEST = 'staffReaders';
 
 const CHAT = 'ORDER-o-7';
 const LINES = ['Bonjour'];
@@ -31,7 +31,7 @@ const INBOX = 'GetChatV2ConversationsWithReceipts';
 const ALERTS = 'GetChatV2StaffAlerts';
 const SEND = 'SendChatV2Message';
 const SAVE = 'SetChatV2CustomerLocale';
-const LOOK = { STAFF: 'GetChatV2CapabilitiesStaffAlertsSendKey', CUSTOMER: 'GetChatV2CapabilitiesSendKey' } as const;
+const LOOK = { STAFF: 'GetChatV2CapabilitiesStaffReaders', CUSTOMER: 'GetChatV2CapabilitiesSendKey' } as const;
 
 const busy = () => graphqlError('RETRYABLE_DEPENDENCY', 'busy');
 const silent = () => new Promise<never>(() => undefined);
@@ -189,7 +189,7 @@ async function drop(field: string) {
 function lookAt(level: Level, audience: Audience) {
     const newestFirst = [
         ...(audience === 'STAFF'
-            ? [['messageSendKey', 'StaffAlertsSendKey'], ['staffAlerts', 'StaffAlerts'], ['sendKeyOnly', 'SendKey'], ['doneAt', 'DoneAt']]
+            ? [['staffReaders', 'StaffReaders'], ['messageSendKey', 'StaffAlertsSendKey'], ['staffAlerts', 'StaffAlerts'], ['sendKeyOnly', 'SendKey'], ['doneAt', 'DoneAt']]
             : [['messageSendKey', 'SendKey']]),
         ['welcomeLinesFallback', 'WelcomeFallback'], ['welcomeLines', 'WelcomeLines'], ['customerId', 'CustomerId'],
         ['inboxOrderSearch', 'OrderSearch'], ['followerNames', 'Followers'], ['1D', 'Full'], ['1C', ''],
@@ -466,10 +466,10 @@ describe.each(EVERY_LEVEL)('C4 a backend of level %s ends up as after a look at 
         expect(live('chatV2Inbox')).toHaveLength(1);
         expect(live('chatV2Inbox')[0]?.payload.query.includes('customerId')).toBe(has('welcomeLinesFallback'));
         expectCommon();
-        // All of it was learned while connecting, but for the send key, which only the messages have.
-        const looks = level === 'staffAlerts' ? lookAt(level, 'STAFF') : [];
+        // All of it was learned while connecting, but for what only an open chat asks: its readers and its messages' send key.
+        const looks = level === 'staffAlerts' || level === 'messageSendKey' ? lookAt(level, 'STAFF') : [];
 
-        expect(rejected()).toEqual(level === 'staffAlerts' ? ['GetChatV2MessagesWithReactions', ...looks.slice(0, -1)] : []);
+        expect(rejected()).toEqual(looks.length > 0 ? ['GetChatV2ConversationWithReceipts', ...looks.slice(0, -1)] : []);
         expect(backend.looks).toEqual(looks);
     });
 
@@ -1922,6 +1922,7 @@ describe('messages are read with their send key', () => {
         ['staffAlerts', true, false],
         ['sendKeyOnly', false, true],
         ['messageSendKey', true, true],
+        ['staffReaders', true, true],
     ] as const)('A6 staff on %s: alerts %s and send key %s are told apart by one look', async (level, hasAlerts, hasKey) => {
         create('STAFF', level);
         // Something is rejected on each of them, so each is asked what it has.
@@ -2084,5 +2085,99 @@ describe('the welcome text of an open Order with no messages', () => {
 
         expect(backend.count(WELCOME)).toBe(1);
         expect(lines().at(-1)).toEqual(LINES);
+    });
+});
+
+describe('staff readers: which other agents have opened a chat', () => {
+    const MINH = { agentId: 'a-1', name: 'Minh', lastReadSequence: 's1' };
+    const LAN = { agentId: 'a-2', name: 'Lan', lastReadSequence: 's0' };
+    const ONE = 'GetChatV2StaffConversation';
+    const readers = async () => (await transport.listConversations()).find(chat => chat.id === CHAT)?.staffReaders;
+    const queriesWithReaders = () => new Set(names(backend.calls.filter(({ query }) => query?.includes('staffReaders {'))));
+
+    it('asks only where one chat is read, and shows them', async () => {
+        chats = [orderChat({ staffReaders: [MINH, LAN] })];
+        await start('STAFF', NEWEST);
+        expect(await readers()).toBeUndefined();
+        await show();
+        await transport.listConversationPage({ search: 'ORD-7', kind: 'order' });
+        await transport.openConversation({ orderId: 'o-new' });
+        await transport.sendMessage(text('c1', 'ORDER-o-new'));
+        await reasonOf(transport.openConversation({ customerId: 'cust-1' }));
+
+        expect(await readers()).toEqual([{ id: 'a-1', name: 'Minh', lastReadSequence: 's1' }, { id: 'a-2', name: 'Lan', lastReadSequence: 's0' }]);
+        expect([...queriesWithReaders()].sort()).toEqual(['GetChatV2ConversationWithReceipts', ONE]);
+        expect(rejected()).toEqual([]);
+    });
+
+    it('a customer never asks, and gets none even from a backend that says them', async () => {
+        backend.on('GetChatV2ConversationWithReceipts', () => ok('chatV2Conversation', orderChat({ staffReaders: [MINH] })));
+        await start('CUSTOMER', NEWEST);
+        await show();
+        await hint('chatV2Updates', 'PEER_READ');
+
+        expect(await readers()).toBeUndefined();
+        expect(queriesWithReaders().size).toBe(0);
+    });
+
+    it('a colleague opening the chat shows live, without reading the messages again', async () => {
+        chats = [orderChat({ staffReaders: [] })];
+        await start('STAFF', NEWEST);
+        await show();
+        expect(await readers()).toEqual([]);
+        forget();
+        chats = [orderChat({ staffReaders: [LAN] })];
+        await hint('chatV2Updates', 'PEER_READ', { sequence: 's0' });
+
+        expect(await readers()).toEqual([{ id: 'a-2', name: 'Lan', lastReadSequence: 's0' }]);
+        expect(events).toContainEqual(expect.objectContaining({ type: 'conversation', conversation: expect.objectContaining({ staffReaders: [expect.objectContaining({ name: 'Lan' })] }) }));
+        expect(backend.count('GetChatV2MessagesWithReactions')).toBe(0);
+
+        // An older answer and the list, which has no readers, take nothing back.
+        chats = [orderChat({ staffReaders: [{ ...LAN, lastReadSequence: 'r9' }] })];
+        await hint('chatV2Updates', 'PEER_READ', { sequence: 's0' });
+        await transport.listConversationPage();
+        expect(await readers()).toEqual([{ id: 'a-2', name: 'Lan', lastReadSequence: 's0' }]);
+    });
+
+    it('the next person to sign in starts with none', async () => {
+        chats = [orderChat({ staffReaders: [MINH] })];
+        await start('STAFF', NEWEST);
+        await show();
+        chats = [orderChat()];
+        await connect(OTHER);
+        await transport.listConversationPage();
+
+        expect(await readers()).toBeUndefined();
+    });
+
+    it('an older backend rejects it once, and the chat opens without them', async () => {
+        await start('STAFF', 'messageSendKey');
+        await show();
+        expect(rejected()).toEqual(['GetChatV2ConversationWithReceipts', LOOK.STAFF]);
+        forget();
+        await hint('chatV2Updates', 'PEER_READ');
+        await show();
+
+        expect(await readers()).toBeUndefined();
+        expect(queriesWithReaders().size).toBe(0);
+        expect(backend.count('GetChatV2ConversationWithReceipts')).toBeGreaterThan(0);
+        expect(rejected()).toEqual([]);
+    });
+
+    it('a look that fails does not keep the chat closed, and a later look turns them on', async () => {
+        chats = [orderChat({ staffReaders: [MINH] })];
+        await start('STAFF', NEWEST);
+        backend.setLevel('messageSendKey');
+        backend.failLook = busy;
+
+        expect(await reasonOf(show())).toBe('fine');
+        expect(await readers()).toBeUndefined();
+
+        backend.setLevel(NEWEST);
+        backend.failLook = undefined;
+        await settle(60_000);
+        await hint('chatV2Updates', 'PEER_READ');
+        expect((await readers())?.map(({ name }) => name)).toEqual(['Minh']);
     });
 });

@@ -114,6 +114,9 @@ export const CHAT_COPY = {
     previewLocation: 'Location',
     previewVoice: 'Voice message',
     readTick: 'Read',
+    /** Staff: tooltip on "Read" and "Sent", where the customer is not the only one who reads. */
+    readByCustomer: 'Read by the customer',
+    notReadByCustomer: 'Not read by the customer yet',
     replyingTo: 'Replying to {name}',
     /** The quoted message was removed. */
     replyUnavailable: 'Original message unavailable',
@@ -128,6 +131,8 @@ export const CHAT_COPY = {
     searchPlaceholder: 'Search messages',
     searchPrevious: 'Previous result',
     send: 'Send',
+    /** Staff: the other agents who have opened the chat this far. */
+    seenBy: 'Seen by {names}',
     sendingTick: 'Sending',
     sentTick: 'Sent',
     /** Tooltip on "Sent". */

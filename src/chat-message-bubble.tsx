@@ -1,8 +1,10 @@
 'use client';
 
-import { CheckOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, EllipsisOutlined, ExclamationCircleFilled, RollbackOutlined, SmileOutlined } from '@ant-design/icons';
+import { CheckOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, EllipsisOutlined, ExclamationCircleFilled, EyeOutlined, RollbackOutlined, SmileOutlined } from '@ant-design/icons';
 import { Avatar, Button, Dropdown, Tooltip } from 'antd';
 import { memo } from 'react';
+
+import type { ReactElement } from 'react';
 
 import type { ChatCopyKey } from './chat-text.ts';
 import type { ChatConversationKind, ChatFailureReason, ChatMessage } from './chat.type.ts';
@@ -60,8 +62,24 @@ export interface ChatMessageHandlers {
     onJump: (messageId: string) => void;
 }
 
+/** Tooltip lines. They open below: the toolbar takes the space above the bubble. */
+function MarkTooltip({ lines, children }: { lines: string[]; children: ReactElement }) {
+    return <Tooltip placement="bottom" title={<span className="whitespace-pre-line wrap-anywhere">{lines.join('\n')}</span>}>{children}</Tooltip>;
+}
+
+/** Staff, on a customer's message: another agent has opened the chat this far. Who, on hover. */
+function SeenMark({ seenBy }: { seenBy: string }) {
+    const label = useChatText().text('seenBy', { names: seenBy });
+
+    return (
+        <MarkTooltip lines={[label]}>
+            <span role="img" aria-label={label} data-testid="seen-by" className="inline-flex text-xs"><EyeOutlined /></span>
+        </MarkTooltip>
+    );
+}
+
 /** Ticks on every message from my side (mine or a teammate's), and the word too on the last of each group. */
-function DeliveryStatus({ message, isRead, showLabel, onMine }: { message: ChatMessage; isRead: boolean; showLabel: boolean; onMine: boolean }) {
+function DeliveryStatus({ message, isRead, seenBy, showLabel, onMine }: { message: ChatMessage; isRead: boolean; seenBy: string; showLabel: boolean; onMine: boolean }) {
     const { text } = useChatText();
 
     if (message.delivery === 'sending') {
@@ -76,11 +94,13 @@ function DeliveryStatus({ message, isRead, showLabel, onMine }: { message: ChatM
         return null;
     }
 
-    return (
+    // For staff "Read" alone could mean a colleague, so once one has seen it the tooltip says who is who.
+    const lines = seenBy ? [text(isRead ? 'readByCustomer' : 'notReadByCustomer'), text('seenBy', { names: seenBy })] : [];
+    const mark = (
         <span
             role="img"
-            aria-label={text(isRead ? 'readTick' : 'sentTick')}
-            title={text(isRead ? 'readTick' : 'sentTickHint')}
+            aria-label={lines.length > 0 ? lines.join('. ') : text(isRead ? 'readTick' : 'sentTick')}
+            title={lines.length > 0 ? undefined : text(isRead ? 'readTick' : 'sentTickHint')}
             data-testid={isRead ? 'tick-read' : 'tick-sent'}
             // My bubble can be the accent colour itself (classic), so use a colour made for it. A
             // teammate's bubble is light, where that colour would fade: bold is enough there.
@@ -93,6 +113,8 @@ function DeliveryStatus({ message, isRead, showLabel, onMine }: { message: ChatM
             {showLabel && <span aria-hidden>{text(isRead ? 'readTick' : 'sentTick')}</span>}
         </span>
     );
+
+    return lines.length > 0 ? <MarkTooltip lines={lines}>{mark}</MarkTooltip> : mark;
 }
 
 interface ChatMessageBubbleProps extends ChatMessageHandlers {
@@ -104,6 +126,8 @@ interface ChatMessageBubbleProps extends ChatMessageHandlers {
     isHighlighted: boolean;
     peerLastReadAt?: string | undefined;
     peerLastReadSequence?: string | undefined;
+    /** Staff: names of the other agents who have seen it. One string, so an unchanged bubble doesn't render again. */
+    seenBy?: string | undefined;
     meId: string;
     query?: string | undefined;
 }
@@ -117,6 +141,7 @@ function ChatMessageBubbleComponent({
     isHighlighted,
     peerLastReadAt,
     peerLastReadSequence,
+    seenBy = '',
     meId,
     query,
     onReply,
@@ -240,7 +265,8 @@ function ChatMessageBubbleComponent({
                     <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px] leading-none opacity-75">
                         {message.editedAt && !isDeleted && <span>{text('edited')}</span>}
                         <time dateTime={message.createdAt}>{time}</time>
-                        {isOnMySide && !isDeleted && <DeliveryStatus message={message} isRead={isReadByPeer(message, peerLastReadAt, peerLastReadSequence)} showLabel={isGroupEnd} onMine={isOnMySide} />}
+                        {seenBy && effectiveRole === 'customer' && !isDeleted && <SeenMark seenBy={seenBy} />}
+                        {isOnMySide && !isDeleted && <DeliveryStatus message={message} isRead={isReadByPeer(message, peerLastReadAt, peerLastReadSequence)} seenBy={seenBy} showLabel={isGroupEnd} onMine={isOnMySide} />}
                     </div>
 
                     {hasToolbar && (

@@ -18,7 +18,7 @@ const START = Date.parse('2026-12-27T03:00:00.000Z');
 const LIST = 'GetChatV2ConversationsWithReceipts';
 const ALERTS = 'GetChatV2StaffAlerts';
 /** The first question about what the backend supports. */
-const LOOK = 'GetChatV2CapabilitiesStaffAlertsSendKey';
+const LOOK = 'GetChatV2CapabilitiesStaffReaders';
 const FLAGS = {
     reply: true, reactions: true, reactionEmojis: ['👍'], staffStart: true, inboxSearch: true, readReceipts: true, customerUnread: true,
     followerNames: true, inboxOrderSearch: true, customerId: true, welcomeLines: true, welcomeLinesFallback: true,
@@ -190,6 +190,7 @@ class FakeBackend {
         switch (name) {
             case LOOK:
                 return this.staffAlerts === 'unknown' ? failed('GRAPHQL_VALIDATION_FAILED') : ok('chatV2Capabilities', { ...FLAGS, staffAlerts: this.staffAlerts });
+            case 'GetChatV2CapabilitiesStaffAlertsSendKey':
             case 'GetChatV2CapabilitiesStaffAlerts':
             case 'GetChatV2CapabilitiesSendKey':
                 return failed('GRAPHQL_VALIDATION_FAILED');
@@ -661,7 +662,7 @@ describe('ChatV2Transport with staffAlerts', () => {
 
         it.each([
             ['the first answer says so', true, [ALERTS]],
-            ['a backend that lacks the newest field says so', 'unknown', [ALERTS, LOOK, 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt']],
+            ['a backend that lacks the newest field says so', 'unknown', [ALERTS, LOOK, 'GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt']],
         ] as const)('asks nothing more on connect when %s', async (_name, staffAlerts, asked) => {
             backend.staffAlerts = staffAlerts;
             backend.override.set(asked.at(-1)!, () => failed('UNAUTHENTICATED'));

@@ -3382,7 +3382,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.listConversations();
 
         const capOps = backend.calls.map(call => call.operationName).filter(name => name.startsWith('GetChatV2Capabilities'));
-        expect(capOps).toEqual(['GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
+        expect(capOps).toEqual(['GetChatV2CapabilitiesStaffReaders', 'GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull', 'GetChatV2Capabilities']);
 
         let conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
@@ -3426,7 +3426,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         const conversations = await transport.listConversations();
 
-        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId']);
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesStaffReaders', 'GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId']);
         const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId'))).toBe(true);
@@ -3449,7 +3449,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         const conversations = await transport.listConversations();
 
-        expect(backend.looks).toEqual(['GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt']);
+        expect(backend.looks).toEqual(['GetChatV2CapabilitiesStaffReaders', 'GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt']);
         const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence doneAt'))).toBe(true);
@@ -3491,7 +3491,7 @@ describe('ChatV2Transport for staff', () => {
         await transport.connect(ME);
         const conversations = await transport.listConversations();
 
-        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines']);
+        expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName)).toEqual(['GetChatV2CapabilitiesStaffReaders', 'GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines']);
         const conversationCalls = backend.answered.filter(call => call.query?.includes('doneThroughSequence'));
         expect(conversationCalls.length).toBeGreaterThan(0);
         expect(conversationCalls.every(call => call.query?.includes('doneThroughSequence followerNames following customerId welcomeLines'))).toBe(true);
@@ -3521,7 +3521,7 @@ describe('ChatV2Transport for staff', () => {
         const inboxCalls = backend.calls.filter(call => call.operationName === 'GetChatV2ConversationsWithReceipts');
         expect(inboxCalls.map(call => call.query?.includes('followerNames'))).toEqual([true, false]);
         expect(backend.calls.filter(call => call.operationName.startsWith('GetChatV2Capabilities')).map(call => call.operationName))
-            .toEqual(['GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
+            .toEqual(['GetChatV2CapabilitiesStaffReaders', 'GetChatV2CapabilitiesStaffAlertsSendKey', 'GetChatV2CapabilitiesStaffAlerts', 'GetChatV2CapabilitiesSendKey', 'GetChatV2CapabilitiesDoneAt', 'GetChatV2CapabilitiesWelcomeFallback', 'GetChatV2CapabilitiesWelcomeLines', 'GetChatV2CapabilitiesCustomerId', 'GetChatV2CapabilitiesOrderSearch', 'GetChatV2CapabilitiesFollowers', 'GetChatV2CapabilitiesFull']);
 
         // Later queries leave the new fields out from the start.
         backend.calls.length = 0;

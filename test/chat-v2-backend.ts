@@ -72,6 +72,7 @@ export const LEVELS = [
     'doneAt',
     'staffAlerts',
     'messageSendKey',
+    'staffReaders',
 ] as const;
 type ReleasedLevel = typeof LEVELS[number];
 /**
@@ -82,7 +83,7 @@ export type Level = ReleasedLevel | 'production' | 'sendKeyOnly';
 
 /** The newest level that this one has everything of. */
 const baseOf = (level: Level): ReleasedLevel => (level === 'production' || level === 'sendKeyOnly' ? 'doneAt' : level);
-const hasSendKey = (level: Level) => level === 'messageSendKey' || level === 'sendKeyOnly';
+const hasSendKey = (level: Level) => level === 'messageSendKey' || level === 'staffReaders' || level === 'sendKeyOnly';
 
 /** The capability query that came with each level, and the field a backend before it rejects. */
 const PROBES: Array<{ level: Exclude<Level, 'production'>; name: string; field: string; type: string }> = [
@@ -98,6 +99,7 @@ const PROBES: Array<{ level: Exclude<Level, 'production'>; name: string; field: 
         ['sendKeyOnly', 'SendKey', 'messageSendKey'],
         ['staffAlerts', 'StaffAlerts', 'staffAlerts'],
         ['messageSendKey', 'StaffAlertsSendKey', 'staffAlerts'],
+        ['staffReaders', 'StaffReaders', 'staffReaders'],
     ] as const).map(([level, suffix, field]) => ({ level, name: `GetChatV2Capabilities${suffix}`, field, type: 'T_ChatV2Capabilities' })),
 ];
 
@@ -120,6 +122,7 @@ function capabilitiesOf(level: Level, isProduction: boolean) {
         ...added('doneAt', { doneAt: true }),
         ...added('staffAlerts', { staffAlerts: true }),
         ...(hasSendKey(level) ? { messageSendKey: true } : {}),
+        ...added('staffReaders', { staffReaders: true }),
     };
 }
 
@@ -158,8 +161,10 @@ type T_ChatV2Conversation {
   ${flag('customerId', 'customerId: String')}
   ${welcome('welcomeLines', 'welcomeLines: [String!]')}
   ${flag('doneAt', 'doneAt: String')}
+  ${flag('staffReaders', 'staffReaders: [T_ChatV2StaffReader!]')}
   ${flag('staffAlerts', 'followVersion: Int! agentUnreadCount: Int agentUnreadVersion: Float revision: Int alert: T_ChatV2Alert lastMessage: T_ChatV2LastMessage')}
 }
+${flag('staffReaders', 'type T_ChatV2StaffReader { agentId: String! name: String! lastReadSequence: String! }')}
 type T_ChatV2ConversationPage { items: [T_ChatV2Conversation!]! nextCursor: String }
 type T_ChatV2Attachment { ${attachment} }
 type T_ChatV2Message {
@@ -224,6 +229,7 @@ type T_ChatV2Capabilities {
   ${flag('doneAt', 'doneAt: Boolean!')}
   ${flag('staffAlerts', 'staffAlerts: Boolean!')}
   ${hasSendKey(level) ? 'messageSendKey: Boolean!' : ''}
+  ${flag('staffReaders', 'staffReaders: Boolean!')}
 }
 input Input_ChatV2Capabilities { audience: E_ChatV2Audience! }
 input Input_ChatV2MessagesByIds { audience: E_ChatV2Audience! conversationId: String! ids: [String!]! }
@@ -382,7 +388,7 @@ export class FakeBackend {
             const isKnown = LEVELS.indexOf(baseOf(probe.level)) <= LEVELS.indexOf(baseOf(level)) && (!hasSendKey(probe.level) || hasSendKey(level));
 
             this.on(probe.name, () => (isKnown
-                ? ok('chatV2Capabilities', { ...capabilitiesOf(probe.level, level === 'production'), ...(['staffAlerts', 'messageSendKey'].includes(probe.level) ? { staffAlerts: this.hasAlertsOn } : {}) })
+                ? ok('chatV2Capabilities', { ...capabilitiesOf(probe.level, level === 'production'), ...(['staffAlerts', 'messageSendKey', 'staffReaders'].includes(probe.level) ? { staffAlerts: this.hasAlertsOn } : {}) })
                 : graphqlError('GRAPHQL_VALIDATION_FAILED', `Cannot query field "${probe.field}" on type "${probe.type}".`)));
         });
     }
